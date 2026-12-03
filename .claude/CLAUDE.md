@@ -150,6 +150,7 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `metrics.ts` - Prometheus metrics (`/metrics`, admin-only unless `METRICS_PUBLIC=true`)
   - `health.ts` - Liveness/readiness probes (`/health/live`, `/health/ready`)
   - `lib/run-cost.ts` - Compute-unit cost attribution for runs
+  - `lib/safe-http.ts` - SSRF-safe outbound HTTP for user-supplied URLs (webhook test dispatch); BYTE-IDENTICAL copy of the runner's `safe-http.ts`, enforced by a test in each package
   - `webhooks/apply-template.ts` - Apify-compatible webhook payload templating (kept in sync with the runner's copy)
 
 - **Storage Layer** (`src/storage/`):
@@ -186,6 +187,7 @@ Docker orchestration service:
   - `heartbeat.ts` - Publishes runner metrics to Redis every 30s (`runner:heartbeat:{runnerId}`, TTL 90s)
   - `proxy-resolver.ts` / `proxy-crypto.ts` - Three-tier proxy resolution (actor → user → platform) with AES-256-GCM credential decryption (`PROXY_ENCRYPTION_KEY`, required in production)
   - `webhook-template.ts` - Webhook payload templating + retry processor (KEEP-IN-SYNC copy of the API's `webhooks/apply-template.ts`)
+  - `safe-http.ts` - SSRF-safe outbound HTTP used for every webhook delivery (DNS resolved once, every address checked, connection pinned to the checked IP, manual redirects re-checked per hop, timeout + body cap). Byte-identical to the API's `lib/safe-http.ts`; the shared vectors live in `test/safe-http.suite.ts`
   - `wait.ts` - Readiness/wait helpers
 
 ### Database Schema

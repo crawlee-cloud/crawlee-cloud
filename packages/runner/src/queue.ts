@@ -23,6 +23,7 @@ import { applyWebhookTemplate } from './webhook-template.js';
 import { resolveProxy, type ResolvedProxy } from './proxy-resolver.js';
 import { mintRunToken, revokeRunTokens, waitForRunTokensTable } from './run-token.js';
 import { resolveRunImage } from './image-guard.js';
+import { publicErrorMessage, safeRequest, SafeRequestError } from './safe-http.js';
 
 const { Pool } = pg;
 
@@ -1173,58 +1174,6 @@ export async function maybeRetryRun(
 }
 
 /**
- * Check if a URL targets a private/internal network address.
- * Blocks RFC 1918, link-local, loopback, and metadata endpoints.
- * KEEP IN SYNC with `isPrivateUrl` in `packages/api/src/routes/webhooks.ts`
- * (the webhook test endpoint uses a twin of this guard).
- */
-export function isPrivateUrl(urlString: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return true; // Invalid URLs are blocked
-  }
-
-  const hostname = parsed.hostname;
-
-  // Block loopback
-  // URL.hostname keeps the brackets around IPv6 literals ('[::1]'), so
-  // both forms must be matched or IPv6-loopback URLs bypass the guard.
-  if (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1' ||
-    hostname === '[::1]'
-  ) {
-    return true;
-  }
-
-  // Block link-local / cloud metadata (169.254.x.x)
-  if (hostname.startsWith('169.254.')) {
-    return true;
-  }
-
-  // Block RFC 1918 private ranges
-  const parts = hostname.split('.').map(Number);
-  if (parts.length === 4 && parts.every((p) => !isNaN(p))) {
-    const [a, b] = parts as [number, number, number, number];
-    // 127.0.0.0/8 loopback
-    if (a === 127) return true;
-    // 10.0.0.0/8
-    if (a === 10) return true;
-    // 172.16.0.0/12
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    // 192.168.0.0/16
-    if (a === 192 && b === 168) return true;
-    // 0.0.0.0
-    if (parts.every((p) => p === 0)) return true;
-  }
-
-  return false;
-}
-
-/**
  * Attempt a single webhook delivery.
  */
 export async function attemptWebhookDelivery(
@@ -1313,27 +1262,17 @@ export async function attemptWebhookDelivery(
 
     console.log(`Delivering webhook ${webhook.id} to ${webhook.request_url}`);
 
-    if (isPrivateUrl(webhook.request_url)) {
-      await db.query(
-        `UPDATE webhook_deliveries
-         SET status = 'FAILED', attempt_count = attempt_count + 1,
-             request_body = $1,
-             response_body = 'Webhook URL targets a private/internal network address',
-             finished_at = NOW(), next_retry_at = NULL
-         WHERE id = $2`,
-        [requestBodyForStorage, deliveryId]
-      );
-      return;
-    }
-
-    const response = await fetch(webhook.request_url, {
+    // SSRF-safe dispatch (see safe-http.ts): resolves + pins the receiver's
+    // address, blocks internal ranges on every redirect hop, and caps the
+    // response body at RESPONSE_BODY_STORAGE_CAP. The 30s timeout is the
+    // overall deadline (DNS + redirects + body) that claimWebhookRetries'
+    // 600s claim horizon is sized against.
+    const response = await safeRequest(webhook.request_url, {
       method: 'POST',
       headers,
       body: rawBody,
-      signal: AbortSignal.timeout(30_000),
+      timeoutMs: 30_000,
     });
-
-    const responseBody = await response.text().catch(() => '');
 
     if (response.ok) {
       // Success
@@ -1344,39 +1283,41 @@ export async function attemptWebhookDelivery(
              response_status = $2, response_body = $3,
              finished_at = NOW(), next_retry_at = NULL
          WHERE id = $4`,
-        [requestBodyForStorage, response.status, responseBody.slice(0, 1024), deliveryId]
+        [requestBodyForStorage, response.status, response.body, deliveryId]
       );
     } else {
       // HTTP error — schedule retry
       await scheduleRetry(
         deliveryId,
         response.status,
-        responseBody.slice(0, 1024),
+        response.body,
         requestBodyForStorage,
         RETRY_DELAYS,
         db
       );
     }
   } catch (err) {
-    // Network error — schedule retry. requestBodyForStorage may be null if
-    // the exception fired before we built it (e.g., template rendering
-    // threw), in which case `null` is honest: nothing was sent.
-    //
-    // Defensive `String(err instanceof Error ? err.message : err)`: any
-    // value can be `throw`n in JS — a string, null, a plain object — and
-    // a bare `(err as Error).message.slice()` crashes on those. A crash
-    // here would leave the delivery stuck PENDING forever (no UPDATE
-    // fires, retry loop never runs). The wrapped form is cheap and keeps
-    // the delivery moving toward a terminal state regardless of what
-    // the upstream throw looked like.
-    await scheduleRetry(
-      deliveryId,
-      null,
-      String(err instanceof Error ? err.message : err).slice(0, 1024),
-      requestBodyForStorage,
-      RETRY_DELAYS,
-      db
-    );
+    // Only a fixed, detail-free message is ever persisted: raw error text
+    // (DNS / socket errors) can name internal hosts, IPs and ports, and
+    // response_body is shown in the dashboard.
+    const message = publicErrorMessage(err);
+    if (err instanceof SafeRequestError && err.permanent) {
+      // Forbidden destination or unusable URL: retrying cannot help.
+      await db.query(
+        `UPDATE webhook_deliveries
+         SET status = 'FAILED', attempt_count = attempt_count + 1,
+             request_body = $1,
+             response_status = NULL, response_body = $2,
+             finished_at = NOW(), next_retry_at = NULL
+         WHERE id = $3`,
+        [requestBodyForStorage, message, deliveryId]
+      );
+      return;
+    }
+    // Transient failure (timeout, connection error, template rendering
+    // threw...) — schedule retry. requestBodyForStorage is null if the
+    // exception fired before we rendered it: honest, nothing was sent.
+    await scheduleRetry(deliveryId, null, message, requestBodyForStorage, RETRY_DELAYS, db);
   }
 }
 
