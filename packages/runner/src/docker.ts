@@ -15,6 +15,7 @@ import { config } from './config.js';
 import { getDiskUsageRatio } from './heartbeat.js';
 import { waitWithTimeout } from './wait.js';
 import { logClientErrors } from './client-errors.js';
+import { isUnderPrefix, resolveRegistryAuth } from './registry-auth.js';
 
 let warnedAboutDarwinTranslate = false;
 
@@ -580,19 +581,10 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   };
 }
 
-/** Registry auth for docker pull */
-function getRegistryAuth():
-  | { authconfig?: { username: string; password: string; serveraddress: string } }
-  | undefined {
-  if (!config.imageRegistry || !config.imageRegistryToken) return undefined;
-  const serveraddress = config.imageRegistry.split('/')[0] || '';
-  return {
-    authconfig: {
-      username: config.imageRegistryUser || 'github',
-      password: config.imageRegistryToken,
-      serveraddress,
-    },
-  };
+/** Registry auth for docker pull, resolved per image (see registry-auth.ts). */
+async function getRegistryAuth(image: string) {
+  const authconfig = await resolveRegistryAuth(image, { env: config });
+  return authconfig ? { authconfig } : undefined;
 }
 
 /** A single JSON frame from docker's pull progress stream. */
@@ -689,7 +681,8 @@ async function pullImageIfNeeded(
   runId: string,
   isAborted?: () => boolean
 ): Promise<void> {
-  const isRegistryImage = config.imageRegistry && image.includes(config.imageRegistry);
+  const isRegistryImage =
+    Boolean(config.imageRegistry) && isUnderPrefix(image, config.imageRegistry);
 
   // For local images, skip pull if already present
   if (!isRegistryImage) {
@@ -707,7 +700,8 @@ async function pullImageIfNeeded(
   console.log(`Pulling image ${image}...`);
   await writeLifecycleLog(runId, 'INFO', `Pulling image ${image}...`);
 
-  const auth = getRegistryAuth();
+  // Resolved at pull time, so credential-helper tokens (ECR, GCP) are fresh.
+  const auth = await getRegistryAuth(image);
 
   const pullOnce = () =>
     new Promise<void>((resolve, reject) => {
