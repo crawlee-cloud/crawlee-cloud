@@ -179,7 +179,8 @@ Docker orchestration service:
   - Injects Apify SDK environment variables (`APIFY_TOKEN`, `APIFY_API_BASE_URL`, etc.)
   - Streams logs to Redis during execution
   - Enforces memory limits and timeouts
-  - Merges env vars: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag)
+  - Merges env vars: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag); reserved platform vars (`APIFY_*` except a small allowlist, some `CRAWLEE_*`) can't be overridden (`mergeActorEnv`)
+  - Gives each container a per-run token (`run-token.ts`, `run_tokens` table) instead of the runner's own key
 
 - **Supporting Modules** (`src/`):
   - `heartbeat.ts` - Publishes runner metrics to Redis every 30s (`runner:heartbeat:{runnerId}`, TTL 90s)
@@ -270,7 +271,7 @@ Tests use Vitest with workspace configuration:
 Actors use standard Apify SDK with environment variable overrides:
 
 - `APIFY_API_BASE_URL` - Points to local API server
-- `APIFY_TOKEN` - User's API key
+- `APIFY_TOKEN` - Per-run token (`cpr_`): acts as the run's owner, limited to actor routes, valid only while the run is RUNNING (see `packages/api/src/auth/run-tokens.ts`)
 - `APIFY_ACTOR_RUN_ID` - Current run ID
 - `APIFY_DEFAULT_DATASET_ID` - Default dataset for `Actor.pushData()`
 - `APIFY_DEFAULT_KEY_VALUE_STORE_ID` - Default KV store

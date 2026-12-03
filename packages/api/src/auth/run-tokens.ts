@@ -1,0 +1,148 @@
+/**
+ * Run-scoped API tokens.
+ *
+ * The runner mints one token per run (packages/runner/src/run-token.ts)
+ * and passes it to the actor container as APIFY_TOKEN. This module
+ * validates it and decides what it may do.
+ *
+ * A valid run token authenticates as the run's OWNER with role 'user', so
+ * every existing owner check (`user_id = request.user.id`) applies: the
+ * actor sees the owner's storages, runs and actors and nothing else, and
+ * storages it creates belong to the owner. On top of that it is limited
+ * to RUN_TOKEN_SCOPE below (default deny), which leaves out user and
+ * API-key management, admin/system endpoints, schedules, webhooks, actor
+ * and build management, and the runner-only stats ingest.
+ *
+ * A token is accepted only while all of these hold:
+ *   - its row exists (the runner deletes it when the container is gone;
+ *     revokeRunTokens() does the same for API callers),
+ *   - expires_at is in the future (run timeout + grace, set at mint),
+ *   - its run is RUNNING — so abort, Actor.fail() via PUT, the scaler's
+ *     zombie reaper and normal completion all end it immediately, even if
+ *     the runner died before revoking.
+ *
+ * Validation is one indexed query per request and is never cached, so
+ * revocation and status changes take effect on the next request on every
+ * replica.
+ *
+ * KEEP-IN-SYNC with packages/runner/src/run-token.ts: prefix and hashing
+ * (SHA-256 hex of the raw token).
+ */
+import { createHash } from 'node:crypto';
+import { pool } from '../db/index.js';
+
+export const RUN_TOKEN_PREFIX = 'cpr_';
+
+export function hashRunToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+/** Owner and run of a currently valid run token, or null. */
+export async function validateRunToken(
+  token: string
+): Promise<{ userId: string; runId: string } | null> {
+  const result = await pool.query<{ user_id: string; run_id: string }>(
+    `SELECT t.user_id, t.run_id
+       FROM run_tokens t
+       JOIN runs r ON r.id = t.run_id
+      WHERE t.token_sha256 = $1
+        AND t.expires_at > NOW()
+        AND r.status = 'RUNNING'`,
+    [hashRunToken(token)]
+  );
+  const row = result.rows[0];
+  return row ? { userId: row.user_id, runId: row.run_id } : null;
+}
+
+/**
+ * Revoke every token of a run. Returns how many were removed. Safe to call
+ * for runs that never had one.
+ */
+export async function revokeRunTokens(runId: string): Promise<number> {
+  const result = await pool.query('DELETE FROM run_tokens WHERE run_id = $1', [runId]);
+  return result.rowCount ?? 0;
+}
+
+type Scope = 'any' | 'own-run';
+
+/**
+ * Routes a run token may call, keyed by `METHOD route-pattern` (Fastify's
+ * routeOptions.url). 'own-run' routes additionally require `:runId` to be
+ * the token's own run. Everything else is refused with 403.
+ */
+const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
+  const m = new Map<string, Scope>();
+  const add = (methods: string[], url: string, scope: Scope = 'any') => {
+    for (const method of methods) m.set(`${method} ${url}`, scope);
+  };
+
+  // Storages: full access within the owner's storages (Actor.pushData,
+  // Actor.openDataset/KeyValueStore/RequestQueue, crawler queue locking).
+  add(['GET', 'POST'], '/v2/datasets');
+  add(['GET', 'DELETE'], '/v2/datasets/:datasetId');
+  add(['GET', 'POST'], '/v2/datasets/:datasetId/items');
+  add(['GET', 'POST'], '/v2/key-value-stores');
+  add(['GET', 'DELETE'], '/v2/key-value-stores/:storeId');
+  add(['GET'], '/v2/key-value-stores/:storeId/keys');
+  add(['GET', 'PUT', 'DELETE'], '/v2/key-value-stores/:storeId/records/:key');
+  add(['GET', 'POST'], '/v2/request-queues');
+  add(['GET', 'DELETE'], '/v2/request-queues/:queueId');
+  add(['GET'], '/v2/request-queues/:queueId/head');
+  add(['POST'], '/v2/request-queues/:queueId/head/lock');
+  add(['POST'], '/v2/request-queues/:queueId/requests');
+  add(['POST'], '/v2/request-queues/:queueId/requests/batch');
+  add(['GET', 'PUT'], '/v2/request-queues/:queueId/requests/:requestId');
+  add(['PUT', 'DELETE'], '/v2/request-queues/:queueId/requests/:requestId/lock');
+
+  // Runs: read the owner's runs (Actor.call / waitForFinish on child
+  // runs), abort them, read their logs and outputs. Status updates and
+  // log writes only for the token's own run.
+  add(['GET'], '/v2/actor-runs');
+  add(['GET'], '/v2/actor-runs/:runId');
+  add(['PUT'], '/v2/actor-runs/:runId', 'own-run');
+  add(['POST'], '/v2/actor-runs/:runId/abort');
+  add(['GET'], '/v2/actor-runs/:runId/log');
+  add(['GET'], '/v2/actor-runs/:runId/logs');
+  add(['GET'], '/v2/actor-runs/:runId/logs/raw');
+  add(['POST'], '/v2/actor-runs/:runId/logs', 'own-run');
+  add(['GET'], '/v2/actor-runs/:runId/dataset/items');
+  add(['GET'], '/v2/actor-runs/:runId/key-value-store/records/:key');
+
+  // Actors: read and start the owner's actors (Actor.call / Actor.start);
+  // no create/update/delete, versions or builds.
+  for (const seg of ['acts', 'actors']) {
+    add(['GET'], `/v2/${seg}`);
+    add(['GET'], `/v2/${seg}/:actorId`);
+    add(['GET', 'POST'], `/v2/${seg}/:actorId/runs`);
+    add(['POST'], `/v2/${seg}/:actorId/run-sync`);
+    add(['GET'], `/v2/${seg}/:actorId/builds/default`);
+    add(['GET'], `/v2/${seg}/:actorId/builds/:buildId`);
+  }
+  add(['GET'], '/v2/actor-builds/:buildId');
+
+  // The owner's profile (SDK proxy-password fallback) and limits; not PUT.
+  add(['GET'], '/v2/users/me');
+  add(['GET'], '/v2/users/me/limits');
+  return m;
+})();
+
+/**
+ * Whether a run token for `tokenRunId` may call `method routeUrl`.
+ * `routeUrl` is the matched route pattern (empty when no route matched).
+ */
+export function isRunTokenRouteAllowed(
+  method: string,
+  routeUrl: string | undefined,
+  params: unknown,
+  tokenRunId: string
+): boolean {
+  if (!routeUrl) return false;
+  // Fastify answers HEAD with the GET handler.
+  const verb = method.toUpperCase() === 'HEAD' ? 'GET' : method.toUpperCase();
+  const scope = RUN_TOKEN_SCOPE.get(`${verb} ${routeUrl}`);
+  if (!scope) return false;
+  if (scope === 'own-run') {
+    return (params as { runId?: unknown } | undefined)?.runId === tokenRunId;
+  }
+  return true;
+}

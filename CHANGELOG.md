@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Per-run tokens for Actor containers (behaviour change)** — every container used to receive the runner's service key, which belongs to the admin user, as `APIFY_TOKEN`. Any Actor could read it from its environment and act as the admin, and every storage an Actor created was owned by the admin. The runner now creates a token per run (`cpr_` prefix, only its SHA-256 stored in the new `run_tokens` table) and deletes it when the container exits. The API accepts it as the run's owner, only while the run is `RUNNING` and before its hard expiry (run timeout + 1 hour), and only on the routes an Actor needs: storages, the owner's runs and Actors, and `GET /v2/users/me`. API keys, user settings, schedules, webhooks, Actor management and admin endpoints return `403`. See [Run tokens](docs/api.md#run-tokens). No configuration is needed; the API's migration creates the table, and a run whose token can't be created fails instead of falling back to a shared key, so upgrade the API (migrations) before the runners.
+- **Actor and runtime env can't override platform variables (behaviour change)** — `APIFY_TOKEN`, `APIFY_ACTOR_RUN_ID`, `APIFY_API_BASE_URL`, `APIFY_DEFAULT_*_ID`, `APIFY_MEMORY_MBYTES` and every other `APIFY_*` variable, plus the Crawlee aliases of the storage IDs, storage dir and memory, are now ignored when set in an Actor's env vars or with `-e`; the run log lists any that were dropped. `APIFY_HEADLESS`, `APIFY_LOG_LEVEL` and `APIFY_PROXY_*` can still be set.
+- **`APIFY_USER_ID` is the run's owner** instead of `anonymous`.
+
 ### API
 
 - **`APIFY_CU_PRICE` defaults to `0.20` (behaviour change)** — the "same run on Apify" estimate used `$0.40` per compute unit, which was Apify's Starter rate when the cost card shipped. Apify now lists `$0.20` on Free and Starter, `$0.16` on Scale and `$0.13` on Business, so the default overstated the Apify side by 2x. If you never set `APIFY_CU_PRICE`, the Apify estimate and the savings percentage on finished and future runs drop accordingly (the figure is computed on read, not stored). Set the variable to keep another rate.

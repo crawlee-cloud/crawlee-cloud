@@ -750,6 +750,72 @@ async function pullImageIfNeeded(
 }
 
 /**
+ * Platform-set variables that actor env (actor.json / default run options)
+ * and runtime env (`crc call -e`, run-start `envVars`) may override. These
+ * only tune the actor's own behaviour; everything else the platform sets
+ * is identity, credentials or limits.
+ * - APIFY_HEADLESS: documented as a user knob (docs/runner.md).
+ * - APIFY_PROXY_*: per-actor proxy credentials predate the three-tier
+ *   proxy resolution and are still set this way.
+ * - APIFY_LOG_LEVEL: not set by the platform; listed so the APIFY_* deny
+ *   rule below doesn't strip the SDK's standard log-level knob.
+ */
+export const USER_OVERRIDABLE_PLATFORM_ENV: ReadonlySet<string> = new Set([
+  'APIFY_HEADLESS',
+  'APIFY_LOG_LEVEL',
+  'APIFY_PROXY_PASSWORD',
+  'APIFY_PROXY_HOSTNAME',
+  'APIFY_PROXY_PORT',
+]);
+
+/**
+ * Crawlee-prefixed aliases of values the platform controls. Other CRAWLEE_*
+ * variables are crawler tuning (log level, concurrency, ...) and pass.
+ */
+const RESERVED_CRAWLEE_ENV: ReadonlySet<string> = new Set([
+  'CRAWLEE_STORAGE_DIR',
+  'CRAWLEE_DEFAULT_DATASET_ID',
+  'CRAWLEE_DEFAULT_KEY_VALUE_STORE_ID',
+  'CRAWLEE_DEFAULT_REQUEST_QUEUE_ID',
+  'CRAWLEE_MEMORY_MBYTES',
+]);
+
+/**
+ * Whether a variable is reserved for the platform: every APIFY_* variable
+ * except USER_OVERRIDABLE_PLATFORM_ENV, plus the Crawlee aliases above.
+ * Deny-by-prefix so new platform variables are protected by default.
+ */
+export function isReservedPlatformEnvKey(key: string): boolean {
+  if (USER_OVERRIDABLE_PLATFORM_ENV.has(key)) return false;
+  return key.startsWith('APIFY_') || RESERVED_CRAWLEE_ENV.has(key);
+}
+
+/**
+ * Merge a run's environment: platform < actor env < runtime env, with
+ * reserved platform variables dropped from the user-supplied layers so
+ * they can't replace the run token, run/storage IDs, API URL or limits.
+ * Returns the dropped keys so the caller can tell the user why.
+ */
+export function mergeActorEnv(
+  platformEnv: Record<string, string>,
+  actorEnv: Record<string, string>,
+  runtimeEnv: Record<string, string>
+): { env: Record<string, string>; blocked: string[] } {
+  const blocked = new Set<string>();
+  const userEnv: Record<string, string> = {};
+  for (const layer of [actorEnv, runtimeEnv]) {
+    for (const [key, value] of Object.entries(layer)) {
+      if (isReservedPlatformEnvKey(key)) {
+        blocked.add(key);
+      } else {
+        userEnv[key] = value;
+      }
+    }
+  }
+  return { env: { ...platformEnv, ...userEnv }, blocked: [...blocked] };
+}
+
+/**
  * Build Apify-compatible environment variables for a run.
  */
 export function buildActorEnv(options: {

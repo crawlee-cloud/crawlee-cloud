@@ -11,6 +11,7 @@ import { config } from './config.js';
 import {
   executeRun,
   buildActorEnv,
+  mergeActorEnv,
   stopRun,
   writeLifecycleLog,
   clampMemoryToHost,
@@ -19,7 +20,8 @@ import {
 import { getAvailableMemoryMb, getDiskUsageRatio } from './heartbeat.js';
 import { logClientErrors, logPoolErrors } from './client-errors.js';
 import { applyWebhookTemplate } from './webhook-template.js';
-import { resolveProxy } from './proxy-resolver.js';
+import { resolveProxy, type ResolvedProxy } from './proxy-resolver.js';
+import { mintRunToken, revokeRunTokens, waitForRunTokensTable } from './run-token.js';
 
 const { Pool } = pg;
 
@@ -174,6 +176,10 @@ export async function initJobQueue(): Promise<void> {
   );
 
   redis = logClientErrors(new Redis(config.redisUrl), 'redis');
+
+  // Containers authenticate with per-run tokens; don't claim anything
+  // until the API's migration has created their table.
+  await waitForRunTokensTable(pool);
 
   // Fetch runner API key from Redis (created by API's setupAdminUser)
   runnerApiKey = await redis.get(RUNNER_API_KEY_REDIS_KEY);
@@ -525,10 +531,11 @@ async function processRun(run: RunJob): Promise<void> {
       ? (JSON.parse(runtimeEnvVarsJson) as unknown as Record<string, string>)
       : {};
 
-    // Resolve token: prefer runner API key from Redis, fall back to config
-    const token = runnerApiKey ?? config.apiToken;
+    // The runner's own key is for the runner process's API calls only
+    // (stats ingest, failure-log archive). It must never reach a container:
+    // the actor gets a per-run token below. Re-fetch in case the API
+    // created the key after this runner started.
     if (!runnerApiKey) {
-      // Try fetching again in case the API created it after we started
       runnerApiKey = await redis.get(RUNNER_API_KEY_REDIS_KEY);
     }
 
@@ -548,40 +555,50 @@ async function processRun(run: RunJob): Promise<void> {
         : `Proxy credentials: ${proxy.source}`
     );
 
-    // Build environment variables
-    const baseEnv = buildActorEnv({
-      runId: run.id,
-      actorId: run.actor_id,
-      apiBaseUrl: config.apiBaseUrl,
-      token: runnerApiKey ?? token,
-      defaultDatasetId: run.default_dataset_id,
-      defaultKeyValueStoreId: run.default_key_value_store_id,
-      defaultRequestQueueId: run.default_request_queue_id,
-      // Host-clamped: the actor SDK sizes its heap/autoscaling from
-      // APIFY_MEMORY_MBYTES, so it must see the limit the container will
-      // actually be enforced at, not the unsatisfiable requested value.
-      memoryMbytes: effectiveMemoryMb,
-      timeoutSecs: run.timeout_secs,
-      proxyPassword: proxy.password,
-      proxyHostname: proxy.hostname,
-      proxyPort: proxy.port,
-    });
+    // Per-run token: acts as the run's owner, only while the run is
+    // RUNNING. Fail closed — a mint failure (no owner, run_tokens table not
+    // migrated yet) fails the run; there is no fallback to a shared key.
+    const runToken = await mintRunToken(pool, run);
 
-    // Merge: base env < actor env (from actor.json) < runtime env (from -e flag)
-    const env = { ...baseEnv, ...actorEnvVars, ...runtimeEnvVars };
-
-    // Execute container
-    const result = await executeRun({
-      runId: run.id,
-      actorId: run.actor_id,
-      image,
-      env,
+    const { env, blocked } = assembleContainerEnv({
+      run,
+      runToken,
       memoryMb: effectiveMemoryMb,
-      timeoutSecs: run.timeout_secs,
-      // Checked after the image pull, before container start — an abort
-      // arriving mid-pull has no container for stopRun to stop.
-      isAborted: () => abortedRunIds.has(run.id),
+      proxy,
+      actorEnv: actorEnvVars,
+      runtimeEnv: runtimeEnvVars,
     });
+    if (blocked.length > 0) {
+      await writeLifecycleLog(
+        run.id,
+        'WARN',
+        `Ignored environment variables reserved for the platform: ${blocked.sort().join(', ')}`
+      );
+    }
+
+    // Execute container. The token is revoked as soon as the container is
+    // gone, whatever the outcome; the API also refuses it once the run
+    // leaves RUNNING, which covers abort and Actor.fail() mid-run.
+    let result: Awaited<ReturnType<typeof executeRun>>;
+    try {
+      result = await executeRun({
+        runId: run.id,
+        actorId: run.actor_id,
+        image,
+        env,
+        memoryMb: effectiveMemoryMb,
+        timeoutSecs: run.timeout_secs,
+        // Checked after the image pull, before container start — an abort
+        // arriving mid-pull has no container for stopRun to stop.
+        isAborted: () => abortedRunIds.has(run.id),
+      });
+    } finally {
+      await revokeRunTokens(pool, run.id).catch((err: unknown) => {
+        // Not fatal: the token is already unusable once the run is
+        // terminal, and expires_at bounds it regardless.
+        console.warn(`[${run.id}] Failed to revoke run token: ${(err as Error).message}`);
+      });
+    }
 
     // Determine final status
     let status: string;
@@ -733,6 +750,51 @@ async function processRun(run: RunJob): Promise<void> {
       });
     }
   }
+}
+
+/**
+ * The container environment for a run: platform variables (with the
+ * per-run token as APIFY_TOKEN and the owner as APIFY_USER_ID) merged with
+ * actor and runtime env, reserved platform variables protected (see
+ * mergeActorEnv). Pure, exported for tests.
+ */
+export function assembleContainerEnv(params: {
+  run: Pick<
+    RunJob,
+    | 'id'
+    | 'actor_id'
+    | 'user_id'
+    | 'default_dataset_id'
+    | 'default_key_value_store_id'
+    | 'default_request_queue_id'
+    | 'timeout_secs'
+  >;
+  runToken: string;
+  memoryMb: number;
+  proxy: Pick<ResolvedProxy, 'password' | 'hostname' | 'port'>;
+  actorEnv: Record<string, string>;
+  runtimeEnv: Record<string, string>;
+}): { env: Record<string, string>; blocked: string[] } {
+  const { run, proxy } = params;
+  const platformEnv = buildActorEnv({
+    runId: run.id,
+    actorId: run.actor_id,
+    userId: run.user_id,
+    apiBaseUrl: config.apiBaseUrl,
+    token: params.runToken,
+    defaultDatasetId: run.default_dataset_id,
+    defaultKeyValueStoreId: run.default_key_value_store_id,
+    defaultRequestQueueId: run.default_request_queue_id,
+    // Host-clamped: the actor SDK sizes its heap/autoscaling from
+    // APIFY_MEMORY_MBYTES, so it must see the limit the container will
+    // actually be enforced at, not the unsatisfiable requested value.
+    memoryMbytes: params.memoryMb,
+    timeoutSecs: run.timeout_secs,
+    proxyPassword: proxy.password,
+    proxyHostname: proxy.hostname,
+    proxyPort: proxy.port,
+  });
+  return mergeActorEnv(platformEnv, params.actorEnv, params.runtimeEnv);
 }
 
 /**
