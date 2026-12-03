@@ -234,9 +234,18 @@ export function planImageFetch(input: {
     return { runRef: `${stripTagAndDigest(input.ref)}@${digest}`, mode: 'digest', useRegistryAuth };
   }
   if (input.imageId) {
-    return { runRef: input.ref, mode: 'verify-id', expectedId: input.imageId, useRegistryAuth };
+    return {
+      runRef: withExplicitTag(input.ref),
+      mode: 'verify-id',
+      expectedId: input.imageId,
+      useRegistryAuth,
+    };
   }
-  return { runRef: input.ref, mode: underRegistry ? 'always-pull' : 'tag-cache', useRegistryAuth };
+  return {
+    runRef: withExplicitTag(input.ref),
+    mode: underRegistry ? 'always-pull' : 'tag-cache',
+    useRegistryAuth,
+  };
 }
 
 /**
@@ -265,6 +274,17 @@ async function localId(deps: ImageDeps, ref: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * `name` → `name:latest`. A reference with an explicit tag is always looked
+ * up by name; without one, Docker may resolve a hex-like name as an image ID
+ * and hit another repository's cached image.
+ */
+export function withExplicitTag(ref: string): string {
+  if (ref.includes('@')) return ref;
+  const lastColon = ref.lastIndexOf(':');
+  return lastColon > ref.lastIndexOf('/') ? ref : `${ref}:latest`;
 }
 
 /** Make the plan's image available locally, honouring its cache policy. */

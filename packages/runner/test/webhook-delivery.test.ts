@@ -50,7 +50,12 @@ const WEBHOOK = {
   headers: null,
 };
 
-function stubFetch(response: { ok: boolean; status: number; body?: string }) {
+function stubFetch(response: {
+  ok: boolean;
+  status: number;
+  body?: string;
+  privateTarget?: boolean;
+}) {
   safeRequestMock.mockReset();
   safeRequestMock.mockResolvedValue({
     ok: response.ok,
@@ -58,6 +63,7 @@ function stubFetch(response: { ok: boolean; status: number; body?: string }) {
     body: response.body ?? '',
     truncated: false,
     url: WEBHOOK.request_url,
+    privateTarget: response.privateTarget ?? false,
   });
   return safeRequestMock;
 }
@@ -102,6 +108,18 @@ describe('attemptWebhookDelivery', () => {
     expect(params[1]).toBe(200);
     expect(params[2]).toBe('received');
     expect(params[3]).toBe('dlv-1');
+  });
+
+  it('does not store the body of a receiver reached through the private allowlist', async () => {
+    stubFetch({ ok: true, status: 200, body: 'internal service data', privateTarget: true });
+    const db = mockPool();
+
+    await attemptWebhookDelivery('dlv-1', WEBHOOK, RUN, 'ACTOR.RUN.SUCCEEDED', db);
+
+    const [sql, params] = db.query.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain("status = 'DELIVERED'");
+    expect(params[1]).toBe(200);
+    expect(params[2]).toBe('');
   });
 
   it('merges custom webhook headers into the request', async () => {

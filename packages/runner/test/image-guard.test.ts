@@ -275,6 +275,23 @@ describe('planImageFetch', () => {
     );
   });
 
+  it('looks cached images up with an explicit tag, never as a bare (ID-like) name', () => {
+    expect(
+      planImageFetch({ ref: 'crawlee-cloud/actor-x', imageRegistry: '', isPublic: false }).runRef
+    ).toBe('crawlee-cloud/actor-x:latest');
+    expect(planImageFetch({ ref: 'node:20', imageRegistry: '', isPublic: true }).runRef).toBe(
+      'node:20'
+    );
+    expect(
+      planImageFetch({
+        ref: 'localhost:5000/a',
+        imageRegistry: '',
+        isPublic: false,
+        imageId: 'sha256:x',
+      }).runRef
+    ).toBe('localhost:5000/a:latest');
+  });
+
   it('only sends registry credentials to repositories under IMAGE_REGISTRY', () => {
     const auth = (ref: string) =>
       planImageFetch({ ref, imageRegistry: registry, isPublic: false }).useRegistryAuth;

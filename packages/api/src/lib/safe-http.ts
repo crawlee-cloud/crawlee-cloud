@@ -84,6 +84,11 @@ export interface SafeResponse {
   truncated: boolean;
   /** Final URL after redirects. */
   url: string;
+  /**
+   * True when any hop dialled an address that was only reachable through
+   * allowPrivate. Callers must not show such a response body to tenants.
+   */
+  privateTarget: boolean;
 }
 
 export type SafeRequestErrorReason =
@@ -216,11 +221,26 @@ export function isBlockedIp(ip: string): boolean {
   return true;
 }
 
+// The allowlist can never open these, whatever the operator lists:
+// "this network", loopback, link-local (cloud metadata), multicast and
+// reserved/broadcast. For IPv6 it can only open unique-local fc00::/7, so no
+// IPv4-embedding form (mapped, compatible, NAT64, 6to4, Teredo) gets through.
+const NEVER_ALLOW_V4 = new net.BlockList();
+NEVER_ALLOW_V4.addSubnet('0.0.0.0', 8, 'ipv4');
+NEVER_ALLOW_V4.addSubnet('127.0.0.0', 8, 'ipv4');
+NEVER_ALLOW_V4.addSubnet('169.254.0.0', 16, 'ipv4');
+NEVER_ALLOW_V4.addSubnet('224.0.0.0', 4, 'ipv4');
+NEVER_ALLOW_V4.addSubnet('240.0.0.0', 4, 'ipv4');
+const ALLOWABLE_V6 = new net.BlockList();
+ALLOWABLE_V6.addSubnet('fc00::', 7, 'ipv6');
+const MIN_PREFIX = { ipv4: 8, ipv6: 32 } as const;
+
 /**
  * Parses a comma-separated CIDR list (WEBHOOK_ALLOW_PRIVATE_CIDRS) into an
  * allowlist. Empty input → undefined (nothing allowed). Throws on a malformed
- * entry or a /0 prefix, so a typo fails at startup instead of silently
- * allowing or blocking everything.
+ * entry, a prefix shorter than /8 (IPv4) or /32 (IPv6), an IPv4 range in a
+ * never-allowed block, or an IPv6 range outside fc00::/7, so a mistake fails
+ * at startup instead of silently opening too much.
  */
 export function parsePrivateAllowlist(value: string | undefined): net.BlockList | undefined {
   const entries = (value ?? '')
@@ -230,28 +250,25 @@ export function parsePrivateAllowlist(value: string | undefined): net.BlockList 
   if (entries.length === 0) return undefined;
   const list = new net.BlockList();
   for (const entry of entries) {
-    const [addr, prefixRaw] = entry.split('/');
-    const family = net.isIPv4(addr ?? '') ? 'ipv4' : net.isIPv6(addr ?? '') ? 'ipv6' : null;
+    const invalid = () => new Error(`Invalid CIDR in private-address allowlist: "${entry}"`);
+    const [addr = '', prefixRaw, ...rest] = entry.split('/');
+    const family = net.isIPv4(addr) ? 'ipv4' : net.isIPv6(addr) ? 'ipv6' : null;
+    if (!family || rest.length > 0) throw invalid();
     const max = family === 'ipv4' ? 32 : 128;
+    if (prefixRaw !== undefined && !/^\d+$/.test(prefixRaw)) throw invalid();
     const prefix = prefixRaw === undefined ? max : Number(prefixRaw);
-    if (!family || !/^\d+$/.test(prefixRaw ?? String(max)) || prefix < 1 || prefix > max) {
-      throw new Error(`Invalid CIDR in private-address allowlist: "${entry}"`);
-    }
-    list.addSubnet(addr!, prefix, family);
+    if (prefix < MIN_PREFIX[family] || prefix > max) throw invalid();
+    if (family === 'ipv4' && NEVER_ALLOW_V4.check(addr, 'ipv4')) throw invalid();
+    if (family === 'ipv6' && !ALLOWABLE_V6.check(addr, 'ipv6')) throw invalid();
+    list.addSubnet(addr, prefix, family);
   }
   return list;
 }
 
-// IPv4-mapped / -compatible IPv6 (::ffff:a.b.c.d, ::a.b.c.d). BlockList
-// matches these against IPv4 entries; never let the allowlist open them.
-const EMBEDDED_V4 = new net.BlockList();
-EMBEDDED_V4.addSubnet('::ffff:0:0', 96, 'ipv6');
-EMBEDDED_V4.addSubnet('::', 96, 'ipv6');
-
 function isAllowedPrivate(ip: string, allow: net.BlockList | undefined): boolean {
   if (!allow) return false;
-  if (net.isIPv4(ip)) return allow.check(ip, 'ipv4');
-  if (net.isIPv6(ip)) return !EMBEDDED_V4.check(ip, 'ipv6') && allow.check(ip, 'ipv6');
+  if (net.isIPv4(ip)) return !NEVER_ALLOW_V4.check(ip, 'ipv4') && allow.check(ip, 'ipv4');
+  if (net.isIPv6(ip)) return ALLOWABLE_V6.check(ip, 'ipv6') && allow.check(ip, 'ipv6');
   return false;
 }
 
@@ -428,9 +445,11 @@ export async function safeRequest(
     let headers: Record<string, string> = { ...(options.headers ?? {}) };
     let body = options.body;
     let current = parseTarget(rawUrl);
+    let privateTarget = false;
 
     for (let hop = 0; ; hop++) {
       const pinned = await resolveAndCheck(current.hostname, resolveHost, options.allowPrivate);
+      if (isBlockedIp(pinned.address)) privateTarget = true;
       if (controller.signal.aborted) throw new SafeRequestError('TIMEOUT');
       const dial = options.dialAddress ? options.dialAddress(pinned) : pinned;
 
@@ -458,6 +477,7 @@ export async function safeRequest(
           body: result.body,
           truncated: result.truncated,
           url: current.url.toString(),
+          privateTarget,
         };
       }
 

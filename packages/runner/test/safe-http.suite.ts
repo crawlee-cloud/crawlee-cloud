@@ -35,7 +35,14 @@ interface SafeHttpModule {
       dialAddress?: (pinned: ResolvedAddress) => ResolvedAddress;
       allowPrivate?: BlockList;
     }
-  ) => Promise<{ status: number; ok: boolean; body: string; truncated: boolean; url: string }>;
+  ) => Promise<{
+    status: number;
+    ok: boolean;
+    body: string;
+    truncated: boolean;
+    url: string;
+    privateTarget: boolean;
+  }>;
   SafeRequestError: new (...args: never[]) => Error & { reason: string; permanent: boolean };
   publicErrorMessage: (err: unknown) => string;
   RESPONSE_BODY_STORAGE_CAP: number;
@@ -506,14 +513,26 @@ export function runSafeHttpSuite(name: string, load: () => Promise<SafeHttpModul
         expect(mod.parsePrivateAllowlist(' , ')).toBeUndefined();
       });
 
-      it('rejects malformed entries and /0 so a typo fails at startup', () => {
-        for (const bad of ['10.0.0.0/33', 'nope', '10.0.0.0/x', '0.0.0.0/0', '::/0', '10.0.0.0/']) {
-          expect(() => mod.parsePrivateAllowlist(bad)).toThrow(/Invalid CIDR/);
-        }
+      it.each([
+        ['malformed', 'nope'],
+        ['bad prefix', '10.0.0.0/x'],
+        ['empty prefix', '10.0.0.0/'],
+        ['prefix too long', '10.0.0.0/33'],
+        ['IPv4 wider than /8', '10.0.0.0/7'],
+        ['everything', '0.0.0.0/0'],
+        ['loopback', '127.0.0.0/8'],
+        ['link-local / metadata', '169.254.169.254/32'],
+        ['multicast', '224.0.0.0/8'],
+        ['IPv6 wider than /32', 'fd00::/8'],
+        ['IPv6 outside fc00::/7', '2001:db8::/32'],
+        ['IPv6 loopback', '::1/128'],
+        ['IPv4-mapped IPv6', '::ffff:10.0.0.0/104'],
+      ])('rejects %s (%s) at startup', (_label, entry) => {
+        expect(() => mod.parsePrivateAllowlist(entry)).toThrow(/Invalid CIDR/);
       });
 
-      it('lets a listed private range through, pinned to the checked address', async () => {
-        const allowPrivate = mod.parsePrivateAllowlist('10.20.0.0/16, fd00::/8');
+      it('lets a listed private range through, pinned, and flags the response as private', async () => {
+        const allowPrivate = mod.parsePrivateAllowlist('10.20.0.0/16, fd12:3456::/32');
         const dialAddress = dialLocal();
         const res = await mod.safeRequest(`http://receiver.internal:${port}/`, {
           resolveHost: resolverFor({ 'receiver.internal': ['10.20.3.4'] }),
@@ -521,12 +540,22 @@ export function runSafeHttpSuite(name: string, load: () => Promise<SafeHttpModul
           allowPrivate,
         });
         expect(res.ok).toBe(true);
+        expect(res.privateTarget).toBe(true);
         expect(dialAddress).toHaveBeenCalledWith({ address: '10.20.3.4', family: 4 });
+      });
+
+      it('marks public deliveries as not private', async () => {
+        const res = await mod.safeRequest(`http://hooks.example.com:${port}/`, {
+          resolveHost: resolverFor({ 'hooks.example.com': [PUBLIC_IP] }),
+          dialAddress: dialLocal(),
+          allowPrivate: mod.parsePrivateAllowlist('10.20.0.0/16'),
+        });
+        expect(res.privateTarget).toBe(false);
       });
 
       it('still blocks private addresses outside the listed ranges', async () => {
         const allowPrivate = mod.parsePrivateAllowlist('10.20.0.0/16');
-        for (const ip of ['10.21.0.1', '169.254.169.254', '127.0.0.1']) {
+        for (const ip of ['10.21.0.1', '169.254.169.254', '127.0.0.1', '::ffff:10.20.3.4']) {
           const err = await mod
             .safeRequest('http://x.internal/', {
               resolveHost: resolverFor({ 'x.internal': [ip] }),
@@ -536,14 +565,6 @@ export function runSafeHttpSuite(name: string, load: () => Promise<SafeHttpModul
           expect(err).toBeInstanceOf(mod.SafeRequestError);
           expect(err.reason).toBe('BLOCKED');
         }
-      });
-
-      it('does not let an IPv4-mapped IPv6 address slip past an IPv4 entry', async () => {
-        const allowPrivate = mod.parsePrivateAllowlist('169.254.0.0/16');
-        const err = await mod
-          .safeRequest('http://[::ffff:169.254.169.254]/', { allowPrivate })
-          .catch((e) => e);
-        expect(err.reason).toBe('BLOCKED');
       });
     });
 
