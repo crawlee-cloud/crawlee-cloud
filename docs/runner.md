@@ -213,14 +213,27 @@ The API server can automatically provision and destroy runner VMs based on queue
 
 ### Cloud / registry credentials
 
-| Variable               | Default   | Description                                                                                                                       |
-| ---------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `DO_TOKEN`             | _(empty)_ | DigitalOcean API token. `DIGITALOCEAN_TOKEN` is accepted as an alias.                                                             |
-| `IMAGE_REGISTRY`       | _(empty)_ | Registry to pull actor images from (e.g. `ghcr.io/your-org`). Without it, runners require local image builds.                     |
-| `IMAGE_REGISTRY_USER`  | _(empty)_ | Username for the registry login.                                                                                                  |
-| `IMAGE_REGISTRY_TOKEN` | _(empty)_ | Token / password for the registry login.                                                                                          |
-| `GHCR_TOKEN`           | _(empty)_ | GitHub Container Registry PAT. Inlined into the runner's cloud-init so it can `docker login ghcr.io` before pulling actor images. |
-| `GHCR_REPO`            | _(empty)_ | GHCR repository slug used for image lookups.                                                                                      |
+| Variable               | Default     | Description                                                                                                                       |
+| ---------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `DO_TOKEN`             | _(empty)_   | DigitalOcean API token. `DIGITALOCEAN_TOKEN` is accepted as an alias.                                                             |
+| `IMAGE_REGISTRY`       | _(empty)_   | Registry to pull actor images from (e.g. `ghcr.io/your-org`). Without it, runners require local image builds.                     |
+| `IMAGE_REGISTRY_USER`  | _(empty)_   | Username for the registry login.                                                                                                  |
+| `IMAGE_REGISTRY_TOKEN` | _(empty)_   | Token / password for the registry login.                                                                                          |
+| `DOCKER_CONFIG`        | `~/.docker` | Directory of the Docker client config the runner reads for other registries (see below).                                          |
+| `GHCR_TOKEN`           | _(empty)_   | GitHub Container Registry PAT. Inlined into the runner's cloud-init so it can `docker login ghcr.io` before pulling actor images. |
+| `GHCR_REPO`            | _(empty)_   | GHCR repository slug used for image lookups.                                                                                      |
+
+#### How the runner finds registry credentials
+
+For each image it pulls, the runner looks up credentials for that image's own registry host, in this order:
+
+1. `IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`, only for images under the `IMAGE_REGISTRY` path (for `ghcr.io/acme`: `ghcr.io/acme/...`, not `ghcr.io/acme-other/...`).
+2. Docker's client config (`$DOCKER_CONFIG/config.json`, default `~/.docker/config.json` of the user running the runner):
+   - a `credHelpers` entry for the host, e.g. `{"credHelpers": {"123.dkr.ecr.eu-west-1.amazonaws.com": "ecr-login"}}`;
+   - otherwise `credsStore`, or an `auths` entry written by `docker login`.
+3. No credentials: an anonymous pull.
+
+Credential helpers run at every pull, so short-lived tokens (ECR, GCP Artifact Registry) never go stale. Install the helper binary (`docker-credential-<name>`) on the runner host's `PATH`. When the runner itself runs in a container, mount the config directory and set `DOCKER_CONFIG`. Credentials and helper output are never logged.
 
 ### Security flags
 
