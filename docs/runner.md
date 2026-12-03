@@ -18,7 +18,7 @@ The Runner executes Actors in isolated Docker containers.
 | Variable                     | Description                                                                                                                                                                                    | Default                                                       |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
 | `API_BASE_URL`               | API server URL                                                                                                                                                                                 | `http://localhost:3000`                                       |
-| `API_TOKEN`                  | Fallback authentication token. At runtime the runner prefers the auto-provisioned key stored in Redis at `runner:api-key`; this value is only used until/unless that key is available.         | `runner-token`                                                |
+| `API_TOKEN`                  | Unused. Actor containers get a per-run token and the runner uses the auto-provisioned key stored in Redis at `runner:api-key`; kept so existing configurations still load.                     | `runner-token`                                                |
 | `DATABASE_URL`               | PostgreSQL connection string                                                                                                                                                                   | `postgresql://postgres:postgres@localhost:5432/crawlee_cloud` |
 | `REDIS_URL`                  | Redis connection string                                                                                                                                                                        | `redis://localhost:6379`                                      |
 | `DOCKER_SOCKET`              | Docker socket path                                                                                                                                                                             | `/var/run/docker.sock`                                        |
@@ -60,10 +60,10 @@ The runner authenticates with the API server using an auto-provisioned API key:
 
 1. During startup, the API server creates a `cp_`-prefixed API key dedicated to the runner.
 2. This key is stored in Redis at `runner:api-key`.
-3. On initialization, the runner fetches the key from Redis and uses it as the `APIFY_TOKEN` injected into Actor containers.
+3. On initialization, the runner fetches the key from Redis and uses it for its own API calls (crawler-stats ingest, failure-log archive).
 4. If the runner starts before the API server is ready, it retries fetching the key on each run.
 
-This removes the need for a hardcoded token and ensures the runner always has a valid credential.
+This key never enters an Actor container. Each container instead gets a per-run token as `APIFY_TOKEN`: the runner creates it in the `run_tokens` table when it starts the run and deletes it when the container exits. The API accepts it only while the run is `RUNNING`, as the run's owner, on the routes an Actor needs (see [Run tokens](./api.md#run-tokens)). If the token can't be created (for example the run has no owner, or the API hasn't run its migrations yet), the run fails instead of falling back to a shared key.
 
 ---
 
@@ -110,7 +110,7 @@ The Runner injects these variables into Actor containers:
 | `APIFY_USER_ID`                    | Owner of the run (`anonymous` when unknown)                                                          |
 | `APIFY_API_BASE_URL`               | Points to your API server                                                                            |
 | `APIFY_API_PUBLIC_BASE_URL`        | Public API URL (same value as `APIFY_API_BASE_URL`)                                                  |
-| `APIFY_TOKEN`                      | Authentication token                                                                                 |
+| `APIFY_TOKEN`                      | Per-run token, valid only while the run is `RUNNING`                                                 |
 | `APIFY_DEFAULT_DATASET_ID`         | Default dataset for `pushData`                                                                       |
 | `APIFY_DEFAULT_KEY_VALUE_STORE_ID` | Default KV store                                                                                     |
 | `APIFY_DEFAULT_REQUEST_QUEUE_ID`   | Default request queue                                                                                |
@@ -126,7 +126,7 @@ The Runner injects these variables into Actor containers:
 | `APIFY_PROXY_HOSTNAME`             | Proxy hostname — only set when configured                                                            |
 | `APIFY_PROXY_PORT`                 | Proxy port — only set when configured                                                                |
 
-Environment variables are merged in order: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag).
+Environment variables are merged in order: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag), except for variables reserved for the platform. Actor and runtime env can't set any `APIFY_*` variable, nor `CRAWLEE_STORAGE_DIR`, `CRAWLEE_DEFAULT_DATASET_ID`, `CRAWLEE_DEFAULT_KEY_VALUE_STORE_ID`, `CRAWLEE_DEFAULT_REQUEST_QUEUE_ID` or `CRAWLEE_MEMORY_MBYTES`; such variables are dropped and listed in a `WARN` line of the run log. The exceptions, which users may set, are `APIFY_HEADLESS`, `APIFY_LOG_LEVEL`, `APIFY_PROXY_PASSWORD`, `APIFY_PROXY_HOSTNAME` and `APIFY_PROXY_PORT`. Other `CRAWLEE_*` variables pass through.
 
 ---
 

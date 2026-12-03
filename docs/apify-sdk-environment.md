@@ -39,7 +39,7 @@ When the runner starts an Actor container, it injects the full Apify SDK environ
 | `APIFY_USER_ID`                    | Owning user's ID (`anonymous` if unknown)                    |
 | `APIFY_API_BASE_URL`               | URL of the Crawlee Cloud API                                 |
 | `APIFY_API_PUBLIC_BASE_URL`        | Same as `APIFY_API_BASE_URL`                                 |
-| `APIFY_TOKEN`                      | API token the Actor uses for storage calls                   |
+| `APIFY_TOKEN`                      | Per-run token; acts as the run's owner while it runs         |
 | `APIFY_DEFAULT_DATASET_ID`         | Default dataset for `Actor.pushData()`                       |
 | `APIFY_DEFAULT_KEY_VALUE_STORE_ID` | Default KV store for `Actor.getInput()` / `Actor.setValue()` |
 | `APIFY_DEFAULT_REQUEST_QUEUE_ID`   | Default request queue                                        |
