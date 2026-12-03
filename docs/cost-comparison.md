@@ -64,8 +64,8 @@ self-hosting pays when selfhosted_monthly < apify_monthly
 A worked example with round numbers, to show the shape rather than to predict your bill:
 
 - 2,000 compute units a month at `$0.16` is `$320` on Apify, before proxy and storage.
-- One 8 GB runner at `$0.071` an hour, left on all month (730 hours), is about `$52`. Add `$45` for a small managed Postgres, Redis and object storage: about `$97`.
-- That leaves about `$223` a month. If keeping the stack healthy takes you three hours a month, self-hosting pays as long as an hour of your time is worth less than about `$74` here. At ten hours a month the threshold drops to about `$22`.
+- One 8 GB runner at `$0.071` an hour, left on all month (730 hours), is about `$52`. Add about `$85` for the rest of the [DigitalOcean template](../deploy/README.md#cost): API and dashboard on App Platform (`$50`), managed Postgres (`$15.15`), Valkey (`$15`) and object storage (`$5`). That is about `$137`.
+- That leaves about `$183` a month. If keeping the stack healthy takes you three hours a month, self-hosting pays as long as an hour of your time is worth less than about `$61` here. At ten hours a month the threshold drops to about `$18`.
 
 If the last line does not come out in your favour, Apify Cloud is the better choice, and that is a fine answer.
 
