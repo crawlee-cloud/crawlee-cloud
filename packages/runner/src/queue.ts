@@ -23,7 +23,12 @@ import { applyWebhookTemplate } from './webhook-template.js';
 import { resolveProxy, type ResolvedProxy } from './proxy-resolver.js';
 import { mintRunToken, revokeRunTokens, waitForRunTokensTable } from './run-token.js';
 import { resolveRunImage } from './image-guard.js';
-import { publicErrorMessage, safeRequest, SafeRequestError } from './safe-http.js';
+import {
+  parsePrivateAllowlist,
+  publicErrorMessage,
+  safeRequest,
+  SafeRequestError,
+} from './safe-http.js';
 
 const { Pool } = pg;
 
@@ -1272,6 +1277,7 @@ export async function attemptWebhookDelivery(
       headers,
       body: rawBody,
       timeoutMs: 30_000,
+      allowPrivate: webhookPrivateAllowlist(),
     });
 
     if (response.ok) {
@@ -1474,4 +1480,16 @@ export async function notifyNewRun(runId: string, redisClient: Redis = redis): P
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let cachedWebhookAllowlist:
+  | { raw: string; list: ReturnType<typeof parsePrivateAllowlist> }
+  | undefined;
+/** WEBHOOK_ALLOW_PRIVATE_CIDRS, parsed once (throws on a malformed entry). */
+function webhookPrivateAllowlist(): ReturnType<typeof parsePrivateAllowlist> {
+  const raw = config.webhookAllowPrivateCidrs;
+  if (cachedWebhookAllowlist?.raw !== raw) {
+    cachedWebhookAllowlist = { raw, list: parsePrivateAllowlist(raw) };
+  }
+  return cachedWebhookAllowlist.list;
 }

@@ -12,7 +12,8 @@ import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
 import { authenticate } from '../auth/middleware.js';
 import { applyWebhookTemplate } from '../webhooks/apply-template.js';
-import { publicErrorMessage, safeRequest } from '../lib/safe-http.js';
+import { parsePrivateAllowlist, publicErrorMessage, safeRequest } from '../lib/safe-http.js';
+import { config } from '../config.js';
 
 /**
  * Redaction + length cap for the rendered webhook body before persisting
@@ -822,6 +823,7 @@ async function deliverTestWebhook(
       headers,
       body: rawBody,
       timeoutMs: 10_000,
+      allowPrivate: parsePrivateAllowlist(config.webhookAllowPrivateCidrs),
     });
     responseStatus = response.status;
     responseBody = response.body;

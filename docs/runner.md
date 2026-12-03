@@ -184,10 +184,10 @@ When an image is set, the first matching rule decides:
 
 The API applies the rule to every request that sets an image (`POST /v2/acts` create and upsert, `PUT /v2/acts/:id`). A rejected image returns `403 insufficient-permissions`, and an unparseable reference returns `400`. In both cases nothing is written. The runner applies the same rule when it claims a run, to the run owner and the resolved image. That includes the name-based fallback used when no image is set, which never passes through the API. The runner records first claims the same way the API does, under the same per-repository lock. A disallowed run fails with `Image not allowed: …`. If the ownership table is missing because the API migrations have not run, the runner refuses every non-public image.
 
-| Variable                 | Description                                                                                                                                                                                                                                    | Default   |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
-| `ALLOWED_IMAGE_PREFIXES` | Comma-separated public base-image prefixes any user may run, e.g. `apify,docker.io/library`. A prefix without a registry host means Docker Hub. Matches only on `/` boundaries.                                                                | _(empty)_ |
-| `IMAGE_OWNER_PREFIX`     | Per-user namespace template, e.g. `registry.example.com/{username}`. When set, users can only claim new repositories inside their own namespace. This closes the first-claim gap on a shared registry. Recommended for multi-user deployments. | _(empty)_ |
+| Variable                 | Description                                                                                                                                                                                                                                                                                             | Default   |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `ALLOWED_IMAGE_PREFIXES` | Comma-separated public base-image prefixes any user may run, e.g. `apify,docker.io/library`. A prefix without a registry host means Docker Hub. Matches only on `/` boundaries.                                                                                                                         | _(empty)_ |
+| `IMAGE_OWNER_PREFIX`     | Per-user namespace template, e.g. `registry.example.com/{username}`. **Recommended for any install with more than one user.** When set, users can only claim new repositories inside their own namespace. This closes the first-claim gap on a shared registry. Recommended for multi-user deployments. | _(empty)_ |
 
 Set both variables to the same values on the API and on every runner. The API also reads `IMAGE_REGISTRY` (as given to runners) to recognise the registry fallback image.
 
@@ -212,6 +212,14 @@ Proxy credentials are resolved per run in three tiers: actor-level, then user-le
 ## Webhook Delivery
 
 On run completion the runner delivers webhooks with Apify-compatible payloads. Custom `payload_template` strings go through a template engine (`{{key}}` substitution with dot-notation lookups) that is kept byte-identical to the API's "test webhook" path, so a template verified in the dashboard behaves the same in production. Failed deliveries are picked up by a retry processor that runs every 10 seconds.
+
+**Private destinations are blocked.** Delivery resolves the webhook host itself, refuses the request if any resolved address is loopback, private, link-local, CGNAT or otherwise non-public, and connects to exactly the address it checked. Redirects (at most 3) are re-checked on every hop. A blocked destination fails at once, without retries, with a generic error message.
+
+If your webhook receivers live on your own network (a Docker service name or a LAN host), allow those ranges explicitly on the API **and** every runner:
+
+| Variable                      | Description                                                                                                                                                                                                                                                                                                       | Default   |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `WEBHOOK_ALLOW_PRIVATE_CIDRS` | Comma-separated CIDRs webhooks may reach even though they are non-public, e.g. `172.18.0.0/16,10.20.0.0/16`. A malformed entry or a `/0` stops the process at startup. IPv4-mapped IPv6 forms are never allowed through it. Keep it as narrow as possible: anything listed is reachable by every user's webhooks. | _(empty)_ |
 
 ---
 

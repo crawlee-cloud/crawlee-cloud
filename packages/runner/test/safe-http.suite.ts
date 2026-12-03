@@ -11,7 +11,7 @@
  * `dialAddress` seam, which only runs AFTER the pinned address is checked.
  */
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, BlockList } from 'node:net';
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
 
 interface ResolvedAddress {
@@ -21,6 +21,7 @@ interface ResolvedAddress {
 
 interface SafeHttpModule {
   isBlockedIp: (ip: string) => boolean;
+  parsePrivateAllowlist: (value: string | undefined) => BlockList | undefined;
   safeRequest: (
     url: string,
     options?: {
@@ -32,6 +33,7 @@ interface SafeHttpModule {
       maxRedirects?: number;
       resolveHost?: (hostname: string) => Promise<ResolvedAddress[]>;
       dialAddress?: (pinned: ResolvedAddress) => ResolvedAddress;
+      allowPrivate?: BlockList;
     }
   ) => Promise<{ status: number; ok: boolean; body: string; truncated: boolean; url: string }>;
   SafeRequestError: new (...args: never[]) => Error & { reason: string; permanent: boolean };
@@ -495,6 +497,53 @@ export function runSafeHttpSuite(name: string, load: () => Promise<SafeHttpModul
           'NETWORK'
         );
         expect(err.permanent).toBe(false);
+      });
+    });
+
+    describe('private-address allowlist (WEBHOOK_ALLOW_PRIVATE_CIDRS)', () => {
+      it('is off by default: empty input allows nothing', () => {
+        expect(mod.parsePrivateAllowlist(undefined)).toBeUndefined();
+        expect(mod.parsePrivateAllowlist(' , ')).toBeUndefined();
+      });
+
+      it('rejects malformed entries and /0 so a typo fails at startup', () => {
+        for (const bad of ['10.0.0.0/33', 'nope', '10.0.0.0/x', '0.0.0.0/0', '::/0', '10.0.0.0/']) {
+          expect(() => mod.parsePrivateAllowlist(bad)).toThrow(/Invalid CIDR/);
+        }
+      });
+
+      it('lets a listed private range through, pinned to the checked address', async () => {
+        const allowPrivate = mod.parsePrivateAllowlist('10.20.0.0/16, fd00::/8');
+        const dialAddress = dialLocal();
+        const res = await mod.safeRequest(`http://receiver.internal:${port}/`, {
+          resolveHost: resolverFor({ 'receiver.internal': ['10.20.3.4'] }),
+          dialAddress,
+          allowPrivate,
+        });
+        expect(res.ok).toBe(true);
+        expect(dialAddress).toHaveBeenCalledWith({ address: '10.20.3.4', family: 4 });
+      });
+
+      it('still blocks private addresses outside the listed ranges', async () => {
+        const allowPrivate = mod.parsePrivateAllowlist('10.20.0.0/16');
+        for (const ip of ['10.21.0.1', '169.254.169.254', '127.0.0.1']) {
+          const err = await mod
+            .safeRequest('http://x.internal/', {
+              resolveHost: resolverFor({ 'x.internal': [ip] }),
+              allowPrivate,
+            })
+            .catch((e) => e);
+          expect(err).toBeInstanceOf(mod.SafeRequestError);
+          expect(err.reason).toBe('BLOCKED');
+        }
+      });
+
+      it('does not let an IPv4-mapped IPv6 address slip past an IPv4 entry', async () => {
+        const allowPrivate = mod.parsePrivateAllowlist('169.254.0.0/16');
+        const err = await mod
+          .safeRequest('http://[::ffff:169.254.169.254]/', { allowPrivate })
+          .catch((e) => e);
+        expect(err.reason).toBe('BLOCKED');
       });
     });
 

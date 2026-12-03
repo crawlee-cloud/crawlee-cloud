@@ -236,7 +236,8 @@ describe('Run-scoped tokens (integration)', () => {
     const res = await app.inject({ method: 'GET', url: '/v2/users/me', headers: auth(runToken) });
     expect(res.statusCode).toBe(200);
     expect(res.json().data.id).not.toBe('anonymous');
-    expect(res.json().data.email).toBe('owner-a@runtoken.test.local');
+    // The owner's email is not exposed to actor code.
+    expect(res.json().data).not.toHaveProperty('email');
   });
 
   it('stops working once the run reaches a terminal status', async () => {
