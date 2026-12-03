@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
+import type * as SafeHttp from '../src/lib/safe-http.js';
 
 // Mock authenticate middleware BEFORE importing routes
 vi.mock('../src/auth/middleware.js', () => ({
@@ -13,7 +14,23 @@ vi.mock('../src/auth/middleware.js', () => ({
   },
 }));
 
-import { webhooksRoutes, isPrivateUrl } from '../src/routes/webhooks.js';
+// The SSRF-safe dispatcher has its own behavioural suite (safe-http.test.ts);
+// here it is mocked so route tests never open sockets.
+vi.mock('../src/lib/safe-http.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof SafeHttp>();
+  return { ...actual, safeRequest: vi.fn() };
+});
+
+import { webhooksRoutes } from '../src/routes/webhooks.js';
+import { safeRequest, SafeRequestError } from '../src/lib/safe-http.js';
+
+const dispatched = (status: number, body: string) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  body,
+  truncated: false,
+  url: 'https://example.com/hook',
+});
 
 const mockQuery = vi.fn();
 vi.mock('../src/db/index.js', () => ({
@@ -452,17 +469,11 @@ describe('Webhook Routes', () => {
   });
 
   describe('POST /v2/webhooks/:webhookId/test', () => {
-    // Stub global fetch so we don't actually hit any URL during tests.
-    const originalFetch = global.fetch;
-    let fetchMock: ReturnType<typeof vi.fn>;
+    // `fetchMock` is the mocked SSRF-safe dispatcher; no request leaves the test.
+    const fetchMock = vi.mocked(safeRequest);
 
     beforeEach(() => {
-      fetchMock = vi.fn();
-      global.fetch = fetchMock as unknown as typeof global.fetch;
-    });
-
-    afterAll(() => {
-      global.fetch = originalFetch;
+      fetchMock.mockReset();
     });
 
     it('returns DELIVERED with the response status when receiver accepts the test event', async () => {
@@ -479,11 +490,7 @@ describe('Webhook Routes', () => {
           ],
         }); // UPDATE ... RETURNING (final DELIVERED row)
 
-      fetchMock.mockResolvedValue({
-        ok: true,
-        status: 200,
-        text: async () => 'ok',
-      } as Response);
+      fetchMock.mockResolvedValue(dispatched(200, 'ok'));
 
       const response = await app.inject({
         method: 'POST',
@@ -497,9 +504,9 @@ describe('Webhook Routes', () => {
       expect(body.data.status).toBe('DELIVERED');
       expect(body.data.responseStatus).toBe(200);
       expect(fetchMock).toHaveBeenCalledOnce();
-      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      const [url, init] = fetchMock.mock.calls[0] as [string, { body: string }];
       expect(url).toBe('https://example.com/hook');
-      const payload = JSON.parse(init.body as string) as { test: boolean; eventType: string };
+      const payload = JSON.parse(init.body) as { test: boolean; eventType: string };
       // Test payload must self-identify so receivers can opt out of side effects.
       expect(payload.test).toBe(true);
       expect(payload.eventType).toBe('ACTOR.RUN.SUCCEEDED');
@@ -519,11 +526,7 @@ describe('Webhook Routes', () => {
           ],
         });
 
-      fetchMock.mockResolvedValue({
-        ok: false,
-        status: 503,
-        text: async () => 'service unavailable',
-      } as Response);
+      fetchMock.mockResolvedValue(dispatched(503, 'service unavailable'));
 
       const response = await app.inject({
         method: 'POST',
@@ -541,10 +544,14 @@ describe('Webhook Routes', () => {
       expect(body.data.responseBody).toBe('service unavailable');
     });
 
-    it('blocks private/loopback URLs without sending the request', async () => {
+    it('records a generic FAILED delivery when the dispatcher blocks the target', async () => {
+      // Real dispatcher: an IP-literal private target is refused before any
+      // DNS lookup or socket (proven in safe-http.test.ts).
+      const actual = await vi.importActual<typeof SafeHttp>('../src/lib/safe-http.js');
+      fetchMock.mockImplementation(actual.safeRequest);
       mockQuery
         .mockResolvedValueOnce({
-          rows: [createWebhookRow({ request_url: 'http://localhost:9999/hook' })],
+          rows: [createWebhookRow({ request_url: 'http://[::ffff:169.254.169.254]/latest' })],
         })
         .mockResolvedValueOnce({ rows: [createDeliveryRow({ status: 'PENDING' })] })
         .mockResolvedValueOnce({
@@ -563,9 +570,38 @@ describe('Webhook Routes', () => {
       });
 
       expect(response.statusCode).toBe(502);
-      // Critical: fetch must NOT be called for private targets — that's what
-      // makes the SSRF guard meaningful, not the resulting status row.
-      expect(fetchMock).not.toHaveBeenCalled();
+      const [sql, params] = mockQuery.mock.calls[2] as [string, unknown[]];
+      expect(sql).toContain('UPDATE webhook_deliveries');
+      expect(params[0]).toBe('FAILED');
+      expect(params[2]).toBeNull();
+      expect(params[3]).toBe('Webhook URL targets a private/internal network address');
+    });
+
+    it('stores only a generic message when delivery fails at the network level', async () => {
+      fetchMock.mockRejectedValue(new SafeRequestError('TIMEOUT'));
+      mockQuery
+        .mockResolvedValueOnce({ rows: [createWebhookRow()] })
+        .mockResolvedValueOnce({ rows: [createDeliveryRow({ status: 'PENDING' })] })
+        .mockResolvedValueOnce({ rows: [createDeliveryRow({ status: 'FAILED' })] });
+
+      await app.inject({ method: 'POST', url: '/v2/webhooks/webhook-1/test' });
+
+      const [, params] = mockQuery.mock.calls[2] as [string, unknown[]];
+      expect(params[0]).toBe('FAILED');
+      expect(params[3]).toBe('Webhook request timed out');
+    });
+
+    it('never stores raw error text, which can name internal hosts', async () => {
+      fetchMock.mockRejectedValue(new Error('connect ECONNREFUSED 10.0.0.7:5432'));
+      mockQuery
+        .mockResolvedValueOnce({ rows: [createWebhookRow()] })
+        .mockResolvedValueOnce({ rows: [createDeliveryRow({ status: 'PENDING' })] })
+        .mockResolvedValueOnce({ rows: [createDeliveryRow({ status: 'FAILED' })] });
+
+      await app.inject({ method: 'POST', url: '/v2/webhooks/webhook-1/test' });
+
+      const [, params] = mockQuery.mock.calls[2] as [string, unknown[]];
+      expect(params[3]).toBe('Webhook request failed');
     });
 
     it('returns 404 when the webhook is owned by a different user', async () => {
@@ -599,7 +635,7 @@ describe('Webhook Routes', () => {
             }),
           ],
         });
-      fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => 'ok' } as Response);
+      fetchMock.mockResolvedValue(dispatched(200, 'ok'));
 
       const response = await app.inject({
         method: 'POST',
@@ -610,8 +646,8 @@ describe('Webhook Routes', () => {
       expect(response.statusCode).toBe(200);
       const body = JSON.parse(response.body) as { data: { eventType: string } };
       expect(body.data.eventType).toBe('ACTOR.RUN.FAILED');
-      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-      const payload = JSON.parse(init.body as string) as { eventType: string };
+      const [, init] = fetchMock.mock.calls[0] as [string, { body: string }];
+      const payload = JSON.parse(init.body) as { eventType: string };
       expect(payload.eventType).toBe('ACTOR.RUN.FAILED');
     });
 
@@ -629,7 +665,7 @@ describe('Webhook Routes', () => {
         .mockResolvedValueOnce({
           rows: [createDeliveryRow({ status: 'DELIVERED', response_status: 200 })],
         });
-      fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => 'ok' } as Response);
+      fetchMock.mockResolvedValue(dispatched(200, 'ok'));
 
       await app.inject({
         method: 'POST',
@@ -637,8 +673,8 @@ describe('Webhook Routes', () => {
         payload: { eventType: 'ACTOR.RUN.SUCCEEDED' },
       });
 
-      const init = fetchMock.mock.calls[0]?.[1] as RequestInit;
-      const sent = JSON.parse(init.body as string) as Record<string, unknown>;
+      const init = fetchMock.mock.calls[0]?.[1] as { body: string };
+      const sent = JSON.parse(init.body) as Record<string, unknown>;
 
       // Top-level shape (Apify webhook docs)
       expect(sent).toMatchObject({
@@ -692,19 +728,15 @@ describe('Webhook Routes', () => {
           .mockResolvedValueOnce({
             rows: [createDeliveryRow({ status: 'DELIVERED', response_status: 200 })],
           });
-        fetchMock.mockResolvedValueOnce({
-          ok: true,
-          status: 200,
-          text: async () => 'ok',
-        } as Response);
+        fetchMock.mockResolvedValueOnce(dispatched(200, 'ok'));
 
         await app.inject({
           method: 'POST',
           url: '/v2/webhooks/webhook-1/test',
           payload: { eventType },
         });
-        const init = fetchMock.mock.calls.at(-1)?.[1] as RequestInit;
-        const sent = JSON.parse(init.body as string) as { resource: { exitCode: number | null } };
+        const init = fetchMock.mock.calls.at(-1)?.[1] as { body: string };
+        const sent = JSON.parse(init.body) as { resource: { exitCode: number | null } };
         expect(sent.resource.exitCode).toBe(expectedExit);
       }
     });
@@ -736,11 +768,7 @@ describe('Webhook Routes', () => {
               }),
             ],
           });
-        fetchMock.mockResolvedValueOnce({
-          ok: true,
-          status: 200,
-          text: async () => 'ok',
-        } as Response);
+        fetchMock.mockResolvedValueOnce(dispatched(200, 'ok'));
 
         const response = await app.inject({
           method: 'POST',
@@ -749,8 +777,8 @@ describe('Webhook Routes', () => {
         });
 
         expect(response.statusCode).toBe(200);
-        const init = fetchMock.mock.calls.at(-1)?.[1] as RequestInit;
-        const sentPayload = JSON.parse(init.body as string) as {
+        const init = fetchMock.mock.calls.at(-1)?.[1] as { body: string };
+        const sentPayload = JSON.parse(init.body) as {
           eventType: string;
           resource: { status: string };
         };
@@ -779,40 +807,5 @@ describe('Webhook Routes', () => {
       expect(body.error.message).toContain('ACTOR.RUN.SUCCEEDED');
       expect(fetchMock).not.toHaveBeenCalled();
     });
-  });
-});
-
-// Pure-helper tests for the SSRF guard used by the test-delivery endpoint.
-// KEEP IN SYNC with packages/runner/test/private-url.test.ts (the runner's
-// isPrivateUrl in queue.ts is the twin of this one).
-describe('isPrivateUrl', () => {
-  it('blocks loopback addresses, including bracketed IPv6', () => {
-    expect(isPrivateUrl('http://localhost:3000/hook')).toBe(true);
-    expect(isPrivateUrl('http://127.0.0.1/hook')).toBe(true);
-    // URL.hostname keeps brackets on IPv6 literals — '[::1]' must match.
-    expect(isPrivateUrl('http://[::1]:8080/hook')).toBe(true);
-  });
-
-  it('blocks the whole 127.0.0.0/8 loopback range, not just 127.0.0.1', () => {
-    expect(isPrivateUrl('http://127.0.0.2/hook')).toBe(true);
-    expect(isPrivateUrl('http://127.1.2.3/hook')).toBe(true);
-  });
-
-  it('blocks link-local / cloud metadata and RFC 1918 ranges', () => {
-    expect(isPrivateUrl('http://169.254.169.254/latest/meta-data')).toBe(true);
-    expect(isPrivateUrl('http://10.0.0.5/')).toBe(true);
-    expect(isPrivateUrl('http://172.16.0.1/')).toBe(true);
-    expect(isPrivateUrl('http://192.168.1.1/')).toBe(true);
-    expect(isPrivateUrl('http://0.0.0.0/')).toBe(true);
-  });
-
-  it('allows public IPs and hostnames', () => {
-    expect(isPrivateUrl('https://example.com/webhook')).toBe(false);
-    expect(isPrivateUrl('http://8.8.8.8/')).toBe(false);
-    expect(isPrivateUrl('http://128.0.0.1/')).toBe(false);
-  });
-
-  it('blocks unparseable URLs', () => {
-    expect(isPrivateUrl('not a url')).toBe(true);
   });
 });
