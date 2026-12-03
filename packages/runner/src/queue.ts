@@ -1279,6 +1279,9 @@ export async function attemptWebhookDelivery(
       timeoutMs: 30_000,
       allowPrivate: webhookPrivateAllowlist(),
     });
+    // Receivers reachable only through the operator's private allowlist are
+    // internal services: don't store (and show) their response body.
+    const storedBody = response.privateTarget ? '' : response.body;
 
     if (response.ok) {
       // Success
@@ -1289,14 +1292,14 @@ export async function attemptWebhookDelivery(
              response_status = $2, response_body = $3,
              finished_at = NOW(), next_retry_at = NULL
          WHERE id = $4`,
-        [requestBodyForStorage, response.status, response.body, deliveryId]
+        [requestBodyForStorage, response.status, storedBody, deliveryId]
       );
     } else {
       // HTTP error — schedule retry
       await scheduleRetry(
         deliveryId,
         response.status,
-        response.body,
+        storedBody,
         requestBodyForStorage,
         RETRY_DELAYS,
         db

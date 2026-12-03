@@ -69,6 +69,11 @@ export function parseImageRef(ref: string): ParsedImageRef | null {
   if (typeof ref !== 'string' || ref.length === 0 || ref.length > 512) return null;
   if (/\s/.test(ref)) return null;
 
+  // Docker resolves `sha256:<hex>` and a bare hex name (6–64 chars) as a
+  // local image ID, not a repository: such a reference would bypass the
+  // per-repository ownership check against the runner's image cache.
+  if (/^sha256:/i.test(ref) || /^[a-f0-9]{6,64}(:[^/]*)?$/i.test(ref)) return null;
+
   let name = ref;
   let digest: string | undefined;
   const at = name.indexOf('@');

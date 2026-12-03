@@ -826,7 +826,8 @@ async function deliverTestWebhook(
       allowPrivate: parsePrivateAllowlist(config.webhookAllowPrivateCidrs),
     });
     responseStatus = response.status;
-    responseBody = response.body;
+    // Internal receivers (private allowlist): don't echo their body back.
+    responseBody = response.privateTarget ? '' : response.body;
     ok = response.ok;
   } catch (err) {
     responseBody = publicErrorMessage(err);

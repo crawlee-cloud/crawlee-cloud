@@ -17,6 +17,22 @@ import {
 
 describe('parseImageRef', () => {
   it.each([
+    'abc123',
+    'deadbeefcafe',
+    `${'a'.repeat(64)}`,
+    'abc123:latest',
+    `sha256:${'a'.repeat(64)}`,
+    'SHA256:abcdef',
+  ])('rejects %s, which Docker can resolve as a local image ID', (ref) => {
+    expect(parseImageRef(ref)).toBeNull();
+  });
+
+  it('still accepts hex-looking names under a namespace or registry', () => {
+    expect(parseImageRef('acme/abc123')?.repository).toBe('docker.io/acme/abc123');
+    expect(parseImageRef('ghcr.io/org/deadbeef:v1')?.repository).toBe('ghcr.io/org/deadbeef');
+  });
+
+  it.each([
     ['node', 'docker.io/library/node', undefined, undefined],
     ['node:20', 'docker.io/library/node', '20', undefined],
     ['apify/actor-node:20', 'docker.io/apify/actor-node', '20', undefined],
