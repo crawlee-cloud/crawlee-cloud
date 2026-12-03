@@ -7,7 +7,15 @@ import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'fs-extra';
 import path from 'path';
 import os from 'os';
-import { validateActorJson, collectEnv, loadEnvFile, dropEmpty } from '../src/commands/push.js';
+import {
+  validateActorJson,
+  collectEnv,
+  loadEnvFile,
+  dropEmpty,
+  pickRepoDigest,
+  parseImageId,
+  parseRepoDigests,
+} from '../src/commands/push.js';
 
 describe('validateActorJson', () => {
   const valid = { actorSpecification: 1, name: 'my-actor', version: '0.1' };
@@ -136,5 +144,43 @@ describe('env-merge precedence (actor.json < --env-file < --env)', () => {
       FILE_ONLY: 'file',
       SHARED: 'cli',
     });
+  });
+});
+
+describe('image identity helpers', () => {
+  const D = `sha256:${'a'.repeat(64)}`;
+  const OTHER = `sha256:${'b'.repeat(64)}`;
+
+  it('pickRepoDigest returns the digest recorded for the pushed repository only', () => {
+    expect(
+      pickRepoDigest(
+        [`ghcr.io/other/actor-x@${OTHER}`, `ghcr.io/org/actor-x@${D}`],
+        'ghcr.io/org/actor-x:latest'
+      )
+    ).toBe(D);
+    expect(pickRepoDigest([`ghcr.io/other/actor-x@${OTHER}`], 'ghcr.io/org/actor-x:latest')).toBe(
+      undefined
+    );
+    expect(pickRepoDigest([], 'registry.local:5000/actor-x:v1')).toBe(undefined);
+    expect(
+      pickRepoDigest([`registry.local:5000/actor-x@${D}`], 'registry.local:5000/actor-x:v1')
+    ).toBe(D);
+    expect(pickRepoDigest([`ghcr.io/org/actor-x@sha256:bad`], 'ghcr.io/org/actor-x')).toBe(
+      undefined
+    );
+  });
+
+  it('parseImageId accepts only a sha256 image ID', () => {
+    expect(parseImageId(`${D}\n`)).toBe(D);
+    expect(parseImageId('')).toBe(undefined);
+    expect(parseImageId('Error: No such image')).toBe(undefined);
+  });
+
+  it('parseRepoDigests reads docker inspect JSON output', () => {
+    expect(parseRepoDigests(`["ghcr.io/org/actor-x@${D}"]\n`)).toEqual([
+      `ghcr.io/org/actor-x@${D}`,
+    ]);
+    expect(parseRepoDigests('null')).toEqual([]);
+    expect(parseRepoDigests('garbage')).toEqual([]);
   });
 });

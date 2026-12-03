@@ -168,6 +168,41 @@ Infrastructure failures also get a small retry floor: image-pull failures and mi
 
 ---
 
+## Actor Image Ownership
+
+An actor's image (`defaultRunOptions.image`, written by `crc push`) is pulled with the runner's registry credential and may reuse images cached on the runner host, so a user must not be able to point an actor at another user's image. Ownership is tracked per **repository** — the reference normalised to `registry/path`, with tag and digest stripped and Docker Hub's `docker.io/library/` made explicit — in the `image_repository_owners` table. Owning `ghcr.io/org/actor-x` covers every tag and digest of it.
+
+When an image is set, the first matching rule decides:
+
+1. **Public:** the repository is under a prefix in `ALLOWED_IMAGE_PREFIXES`. Anyone may use it and nobody can claim it.
+2. **Namespace:** the repository is under the caller's own prefix, `IMAGE_OWNER_PREFIX` with `{userId}` / `{username}` expanded.
+3. **Owner:** the caller is recorded as an owner of the repository.
+4. **Rejected:** another user is recorded as owner.
+5. **Fallback image:** the repository is the image the runner derives for an actor without one (`crawlee-cloud/actor-<name>` or `<IMAGE_REGISTRY>/actor-<name>`) and nobody has claimed it. Actor names are only unique per user, so it belongs to the user with the oldest image-less actor of that name. That user may use and claim it; anyone else is rejected.
+6. **Rejected:** `IMAGE_OWNER_PREFIX` is set, and the repository is outside the caller's namespace.
+7. **First claim:** otherwise the image is allowed, and the caller is recorded as its owner.
+
+The API applies the rule to every request that sets an image (`POST /v2/acts` create and upsert, `PUT /v2/acts/:id`). A rejected image returns `403 insufficient-permissions`, and an unparseable reference returns `400`. In both cases nothing is written. The runner applies the same rule when it claims a run, to the run owner and the resolved image. That includes the name-based fallback used when no image is set, which never passes through the API. The runner records first claims the same way the API does, under the same per-repository lock. A disallowed run fails with `Image not allowed: …`. If the ownership table is missing because the API migrations have not run, the runner refuses every non-public image.
+
+| Variable                 | Description                                                                                                                                                                                                                                    | Default   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `ALLOWED_IMAGE_PREFIXES` | Comma-separated public base-image prefixes any user may run, e.g. `apify,docker.io/library`. A prefix without a registry host means Docker Hub. Matches only on `/` boundaries.                                                                | _(empty)_ |
+| `IMAGE_OWNER_PREFIX`     | Per-user namespace template, e.g. `registry.example.com/{username}`. When set, users can only claim new repositories inside their own namespace. This closes the first-claim gap on a shared registry. Recommended for multi-user deployments. | _(empty)_ |
+
+Set both variables to the same values on the API and on every runner. The API also reads `IMAGE_REGISTRY` (as given to runners) to recognise the registry fallback image.
+
+**Upgrading.** The migration (`npm run db:migrate`) creates `image_repository_owners` once and grandfathers existing images. Every image currently set on an actor, and every image recorded on its successful deploy builds, becomes owned by that actor's owner. If several users already share a repository, it is grandfathered for each of them, and the migration logs a warning so you can review it. A single-user installation needs no configuration.
+
+**Digest pinning.** `crc push` reports the immutable identity of what it built. It sends `imageDigest` (the registry digest) after a push to a registry or GHCR, and `imageId` (the local image ID) for local and SSH builds. The digest is also recorded on the build (`imageDigest` in `/v2/acts/:id/builds`). The pin is write-only: actor responses leave `imageDigest` / `imageId` out of `defaultRunOptions`. Clients send the fetched options back as the base of their next write, so an echoed pin would keep runs on the previous build after the tag moved. Any write that replaces `defaultRunOptions` without them, such as an older CLI's push or a dashboard save, clears the pin.
+
+- **`imageDigest` recorded:** the runner runs `repository@digest`. It reuses a cached image only for that exact `repository@digest`. After the pull it tags the image `repository:sha256-<hex>`, so the dangling-image prune keeps it and disk-pressure eviction can still remove it.
+- **`imageId` recorded:** the runner reuses the cached tag only if its image ID matches. Otherwise it pulls once and refuses the run if the ID still differs.
+- **Neither recorded** (older CLI, or the image was set by hand): the runner keeps the previous behaviour. It pulls images under `IMAGE_REGISTRY` on every run, and runs other images from the local cache by tag. The ownership check still applies.
+
+The registry credential (`IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`) is sent only for repositories under `IMAGE_REGISTRY`, never to other hosts an image might name.
+
+---
+
 ## Proxy Resolution
 
 Proxy credentials are resolved per run in three tiers: actor-level, then user-level, then the platform default (`APIFY_PROXY_PASSWORD`). Stored credentials are encrypted with AES-256-GCM and decrypted using `PROXY_ENCRYPTION_KEY` (shared with the API server). The winning tier is logged to the run's lifecycle log for triage — never the credential itself — and the resolved values are injected into the container as `APIFY_PROXY_*` variables.

@@ -1,0 +1,204 @@
+/**
+ * Actor image ownership against real Postgres: one user can't point an
+ * actor at another user's image repository, first claims are atomic, and
+ * the migration grandfathers existing images.
+ */
+import { describe, it, expect, beforeAll, afterEach, afterAll } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import {
+  createTestApp,
+  runMigrations,
+  createTestUser,
+  cleanDatabase,
+  ensureS3Bucket,
+} from './setup.js';
+
+describe('image ownership (integration)', () => {
+  let app: FastifyInstance;
+  let alice: { userId: string; token: string };
+  let bob: { userId: string; token: string };
+
+  const push = (token: string, name: string, image: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/v2/acts',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { name, defaultRunOptions: { image } },
+    });
+
+  let previousAllowed: string;
+
+  beforeAll(async () => {
+    // config is a module singleton, already loaded by setup.js's imports.
+    const { config } = await import('../../src/config.js');
+    previousAllowed = config.allowedImagePrefixes;
+    config.allowedImagePrefixes = 'apify,docker.io/library';
+    await ensureS3Bucket();
+    app = await createTestApp();
+    await runMigrations();
+  });
+
+  afterEach(async () => {
+    await cleanDatabase();
+  });
+
+  afterAll(async () => {
+    await app.close();
+    const { config } = await import('../../src/config.js');
+    config.allowedImagePrefixes = previousAllowed;
+  });
+
+  async function users() {
+    alice = await createTestUser('alice@image.test');
+    bob = await createTestUser('bob@image.test');
+  }
+
+  it("rejects setting another user's image on create, upsert and update", async () => {
+    await users();
+    expect(
+      (await push(alice.token, 'scraper', 'ghcr.io/alice-org/actor-scraper:latest')).statusCode
+    ).toBe(201);
+
+    // Bob creates an actor pointing at Alice's image (any tag): rejected.
+    const steal = await push(bob.token, 'mine', 'ghcr.io/alice-org/actor-scraper:v2');
+    expect(steal.statusCode).toBe(403);
+    expect(steal.json().error.type).toBe('insufficient-permissions');
+
+    // Bob's own actor, then a PUT to Alice's image: rejected, unchanged.
+    const own = await push(bob.token, 'mine', 'ghcr.io/bob-org/actor-mine:latest');
+    expect(own.statusCode).toBe(201);
+    const bobActorId = own.json().data.id as string;
+    const put = await app.inject({
+      method: 'PUT',
+      url: `/v2/acts/${bobActorId}`,
+      headers: { authorization: `Bearer ${bob.token}` },
+      payload: {
+        defaultRunOptions: { image: 'ghcr.io/alice-org/actor-scraper@sha256:' + 'a'.repeat(64) },
+      },
+    });
+    expect(put.statusCode).toBe(403);
+    const get = await app.inject({
+      method: 'GET',
+      url: `/v2/acts/${bobActorId}`,
+      headers: { authorization: `Bearer ${bob.token}` },
+    });
+    expect(get.json().data.defaultRunOptions.image).toBe('ghcr.io/bob-org/actor-mine:latest');
+
+    // Alice keeps using her repository with a new tag.
+    expect(
+      (await push(alice.token, 'scraper', 'ghcr.io/alice-org/actor-scraper:v2')).statusCode
+    ).toBe(200);
+  });
+
+  it("rejects claiming the fallback image of another user's older image-less actor", async () => {
+    await users();
+    const create = (token: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/v2/acts',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { name: 'scraper' },
+      });
+    expect((await create(alice.token)).statusCode).toBe(201);
+    expect((await create(bob.token)).statusCode).toBe(201);
+
+    // The runner runs crawlee-cloud/actor-scraper:latest for both actors;
+    // Alice's is older, so it is hers.
+    expect(
+      (await push(bob.token, 'scraper', 'crawlee-cloud/actor-scraper:latest')).statusCode
+    ).toBe(403);
+    expect(
+      (await push(alice.token, 'scraper', 'crawlee-cloud/actor-scraper:latest')).statusCode
+    ).toBe(200);
+  });
+
+  it('lets anyone use allowlisted public images, without claiming them', async () => {
+    await users();
+    expect((await push(alice.token, 'a', 'apify/actor-node:20')).statusCode).toBe(201);
+    expect((await push(bob.token, 'b', 'apify/actor-node:20')).statusCode).toBe(201);
+    expect((await push(bob.token, 'c', 'node:20')).statusCode).toBe(201);
+    const { pool } = await import('../../src/db/index.js');
+    const claims = await pool.query(
+      `SELECT 1 FROM image_repository_owners WHERE repository LIKE 'docker.io/%'`
+    );
+    expect(claims.rowCount).toBe(0);
+  });
+
+  it('a concurrent first claim of one repository has exactly one winner', async () => {
+    await users();
+    const [a, b] = await Promise.all([
+      push(alice.token, 'x', 'registry.example.com/shared/actor-x:1'),
+      push(bob.token, 'x', 'registry.example.com/shared/actor-x:1'),
+    ]);
+    expect([a.statusCode, b.statusCode].sort()).toEqual([201, 403]);
+    const { pool } = await import('../../src/db/index.js');
+    const owners = await pool.query(
+      `SELECT user_id FROM image_repository_owners WHERE repository = 'registry.example.com/shared/actor-x'`
+    );
+    expect(owners.rowCount).toBe(1);
+  });
+
+  it('migration grandfathers existing images for their owners, shared ones for each user', async () => {
+    const { pool } = await import('../../src/db/index.js');
+    const { migrateImageOwnership } = await import('../../src/lib/image-ownership.js');
+    const schemaName = `imgmig_${Date.now().toString(36)}`;
+    const client = await pool.connect();
+    const warnings: string[] = [];
+    try {
+      // An isolated schema with just the tables the migration reads, so the
+      // real image_repository_owners table is left alone.
+      await client.query(`CREATE SCHEMA ${schemaName}`);
+      await client.query(`SET search_path TO ${schemaName}`);
+      await client.query(`
+        CREATE TABLE users (id VARCHAR(21) PRIMARY KEY);
+        CREATE TABLE actors (id VARCHAR(21) PRIMARY KEY, user_id VARCHAR(21), default_run_options JSONB);
+        CREATE TABLE actor_builds (id VARCHAR(21) PRIMARY KEY, actor_id VARCHAR(21), status TEXT, image_name TEXT);
+        INSERT INTO users VALUES ('u1'), ('u2');
+        INSERT INTO actors VALUES
+          ('a1', 'u1', '{"image": "ghcr.io/org/actor-one:latest"}'),
+          ('a2', 'u2', '{"image": "crawlee-cloud/actor-same:latest"}'),
+          ('a3', 'u1', '{"image": "crawlee-cloud/actor-same:latest"}'),
+          ('a4', NULL, '{"image": "ghcr.io/org/orphan:latest"}'),
+          ('a5', 'u2', '{"image": "Not Valid"}');
+        INSERT INTO actor_builds VALUES
+          ('b1', 'a1', 'SUCCEEDED', 'ghcr.io/org/actor-old:0.1'),
+          ('b2', 'a1', 'RUNNING', 'crawlee-cloud/generated:abc');
+      `);
+
+      await migrateImageOwnership(client, (m) => warnings.push(m));
+      const rows = await client.query<{ repository: string; user_id: string; source: string }>(
+        `SELECT repository, user_id, source FROM image_repository_owners ORDER BY repository, user_id`
+      );
+      expect(rows.rows).toEqual([
+        {
+          repository: 'docker.io/crawlee-cloud/actor-same',
+          user_id: 'u1',
+          source: 'grandfathered',
+        },
+        {
+          repository: 'docker.io/crawlee-cloud/actor-same',
+          user_id: 'u2',
+          source: 'grandfathered',
+        },
+        { repository: 'ghcr.io/org/actor-old', user_id: 'u1', source: 'grandfathered' },
+        { repository: 'ghcr.io/org/actor-one', user_id: 'u1', source: 'grandfathered' },
+      ]);
+      expect(warnings.some((w) => w.includes('actor-same') && w.includes('2 users'))).toBe(true);
+      expect(warnings.some((w) => w.includes('Not Valid'))).toBe(true);
+
+      // Runs once: a second call neither fails nor re-grandfathers.
+      await client.query(
+        `INSERT INTO actors VALUES ('a6', 'u2', '{"image": "ghcr.io/org/later:1"}')`
+      );
+      await migrateImageOwnership(client, () => undefined);
+      const later = await client.query(
+        `SELECT 1 FROM image_repository_owners WHERE repository = 'ghcr.io/org/later'`
+      );
+      expect(later.rowCount).toBe(0);
+    } finally {
+      await client.query(`SET search_path TO public`).catch(() => undefined);
+      await client.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => undefined);
+      client.release();
+    }
+  });
+});

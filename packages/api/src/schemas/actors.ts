@@ -124,6 +124,20 @@ export const CreateActorSchema = z.object({
       // `ghcr.io/org/repo/actor-foo:latest`). When set, the runner uses
       // this exact value and skips registry-based path construction.
       image: z.string().min(1).optional(),
+      // Immutable identity of `image`, reported by `crc push`:
+      //   imageDigest — registry manifest digest (RepoDigest) after a push;
+      //                 the runner then runs `repository@imageDigest`.
+      //   imageId     — local image ID for a build that was never pushed;
+      //                 the runner only reuses a cached image with this ID.
+      // Ownership is checked on `image`'s repository either way.
+      imageDigest: z
+        .string()
+        .regex(/^sha256:[a-f0-9]{64}$/, 'imageDigest must be sha256:<64 hex>')
+        .optional(),
+      imageId: z
+        .string()
+        .regex(/^sha256:[a-f0-9]{64}$/, 'imageId must be sha256:<64 hex>')
+        .optional(),
       // Per-actor env vars merged into every run's container environment.
       // Lower precedence than runtime `-e` overrides (which live in Redis
       // per-run); runtime overrides win on key conflict.

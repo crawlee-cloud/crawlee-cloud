@@ -31,6 +31,7 @@ import { redis } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
 import { resolveActor, ACTOR_NOT_FOUND, type ActorRow } from '../lib/resolve-actor.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
+import { authorizeImageForUser } from '../lib/image-ownership.js';
 
 /** ActorRow as returned by the queries below, with the owner's username. */
 type ActorRowWithUsername = ActorRow & { username: string | null };
@@ -175,6 +176,7 @@ async function recordBuildIfNew(
       [actorId, requestedRunOptions === undefined ? null : JSON.stringify(requestedRunOptions)]
     );
     const imageName = imageOf(locked.rows[0]?.default_run_options);
+    const imageDigest = imageDigestOf(locked.rows[0]?.default_run_options);
     if (!imageName) {
       await client.query('COMMIT');
       return;
@@ -192,9 +194,10 @@ async function recordBuildIfNew(
     const existing = await client.query<{
       id: string;
       image_name: string | null;
+      image_digest: string | null;
       version_id: string | null;
     }>(
-      `SELECT id, image_name, version_id FROM actor_builds
+      `SELECT id, image_name, image_digest, version_id FROM actor_builds
        WHERE actor_id = $1 AND status = 'SUCCEEDED'
        ORDER BY created_at DESC
        LIMIT 1`,
@@ -208,7 +211,10 @@ async function recordBuildIfNew(
       versionNumber === undefined && definitionJson !== null
         ? true
         : (last?.version_id ?? null) === versionId;
-    if (last && last.image_name === imageName && versionMatches) {
+    // A re-push of the same tag with different content (new digest) is a
+    // new build; an older CLI that reports no digest keeps the old dedup.
+    const digestMatches = (last?.image_digest ?? null) === imageDigest;
+    if (last && last.image_name === imageName && digestMatches && versionMatches) {
       if (definitionJson !== null) {
         // Keys missing from the request come from the row itself, or, if it
         // has no definition yet, from its carry-over source.
@@ -235,13 +241,14 @@ async function recordBuildIfNew(
       `WITH src AS (${carryOverSourceSql('$2', '$3', '$4')})
        INSERT INTO actor_builds
          (id, actor_id, version_id, status, image_name, started_at, finished_at, created_at,
-          actor_definition)
+          actor_definition, image_digest)
        VALUES ($1, $2::varchar, $3::varchar, 'SUCCEEDED', $4::text, clock_timestamp(), clock_timestamp(),
          clock_timestamp(),
          CASE WHEN $5::jsonb IS NULL THEN (SELECT actor_definition FROM src)
               ELSE ${definitionWithInheritedKeysSql('(SELECT actor_definition FROM src)', '$5')}
-         END)`,
-      [nanoid(), actorId, versionId, imageName, definitionJson]
+         END,
+         $6::text)`,
+      [nanoid(), actorId, versionId, imageName, definitionJson, imageDigest]
     );
 
     // Bubble the most-recent version up to the actor row so consumers
@@ -308,6 +315,41 @@ function imageOf(defaultRunOptions: unknown): string | undefined {
   if (!defaultRunOptions || typeof defaultRunOptions !== 'object') return undefined;
   const image = (defaultRunOptions as { image?: unknown }).image;
   return typeof image === 'string' && image.length > 0 ? image : undefined;
+}
+
+/**
+ * Enforce image ownership (src/lib/image-policy.ts) for a write that sets
+ * `defaultRunOptions.image`. Returns the error body to send (with the reply
+ * status already set) when the caller may not use the image, or null. Must
+ * run before the request writes anything.
+ */
+async function rejectUnownedImage(
+  userId: string,
+  defaultRunOptions: unknown,
+  reply: { status: (code: number) => unknown }
+): Promise<{ error: { type: string; message: string } } | null> {
+  const image = imageOf(defaultRunOptions);
+  if (!image) return null;
+  const result = await authorizeImageForUser(userId, image);
+  if (result.ok) return null;
+  reply.status(result.statusCode);
+  return result.body;
+}
+
+/**
+ * The immutable identity reported with the image (registry digest, else the
+ * local image ID), stored as the build's image_digest. Null when the CLI
+ * reported none (older CLI, or a dashboard edit).
+ */
+function imageDigestOf(defaultRunOptions: unknown): string | null {
+  if (!defaultRunOptions || typeof defaultRunOptions !== 'object') return null;
+  const { imageDigest, imageId } = defaultRunOptions as {
+    imageDigest?: unknown;
+    imageId?: unknown;
+  };
+  if (typeof imageDigest === 'string' && imageDigest) return imageDigest;
+  if (typeof imageId === 'string' && imageId) return imageId;
+  return null;
 }
 
 // actorDefinition is stored on a build row, and builds only exist for actors
@@ -440,6 +482,9 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       actorDefinition,
     } = CreateActorSchema.parse(request.body);
 
+    const imageDenied = await rejectUnownedImage(request.user!.id, defaultRunOptions, reply);
+    if (imageDenied) return imageDenied;
+
     // Three-state proxyPassword semantics matching PUT /v2/acts/:id:
     //   undefined → preserve existing (update) / null on insert
     //   null      → explicit clear
@@ -570,6 +615,13 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       reply.status(404);
       return ACTOR_NOT_FOUND;
     }
+
+    const imageDenied = await rejectUnownedImage(
+      request.user!.id,
+      updates.defaultRunOptions,
+      reply
+    );
+    if (imageDenied) return imageDenied;
 
     if (updates.actorDefinition !== undefined) {
       // A defaultRunOptions in the body replaces the stored one wholesale,
@@ -1066,6 +1118,19 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
   });
 };
 
+/**
+ * default_run_options as returned to clients: without the image pin
+ * (imageDigest / imageId). Write-only on purpose — clients (pre-digest
+ * `crc push`, the dashboard) send the fetched options back as the base of
+ * their next write, and an echoed pin would keep runs on the previous build
+ * after the tag moved. The pin is shown on the build (imageDigest) instead.
+ */
+function publicRunOptions(options: unknown): unknown {
+  if (!options || typeof options !== 'object') return options;
+  const { imageDigest: _digest, imageId: _id, ...rest } = options as Record<string, unknown>;
+  return rest;
+}
+
 function formatActor(row: ActorRowWithUsername) {
   return {
     id: row.id,
@@ -1075,7 +1140,7 @@ function formatActor(row: ActorRowWithUsername) {
     userId: row.user_id,
     title: row.title,
     description: row.description,
-    defaultRunOptions: row.default_run_options,
+    defaultRunOptions: publicRunOptions(row.default_run_options),
     maxRetries: row.max_retries,
     retryDelaySecs: row.retry_delay_secs,
     hasProxyOverride: row.proxy_password_encrypted !== null,
