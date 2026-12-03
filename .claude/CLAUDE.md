@@ -150,6 +150,7 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `metrics.ts` - Prometheus metrics (`/metrics`, admin-only unless `METRICS_PUBLIC=true`)
   - `health.ts` - Liveness/readiness probes (`/health/live`, `/health/ready`)
   - `lib/run-cost.ts` - Compute-unit cost attribution for runs
+  - `lib/safe-http.ts` - SSRF-safe outbound HTTP for user-supplied URLs (webhook test dispatch); BYTE-IDENTICAL copy of the runner's `safe-http.ts`, enforced by a test in each package
   - `webhooks/apply-template.ts` - Apify-compatible webhook payload templating (kept in sync with the runner's copy)
 
 - **Storage Layer** (`src/storage/`):
@@ -179,12 +180,14 @@ Docker orchestration service:
   - Injects Apify SDK environment variables (`APIFY_TOKEN`, `APIFY_API_BASE_URL`, etc.)
   - Streams logs to Redis during execution
   - Enforces memory limits and timeouts
-  - Merges env vars: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag)
+  - Merges env vars: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag); reserved platform vars (`APIFY_*` except a small allowlist, some `CRAWLEE_*`) can't be overridden (`mergeActorEnv`)
+  - Gives each container a per-run token (`run-token.ts`, `run_tokens` table) instead of the runner's own key
 
 - **Supporting Modules** (`src/`):
   - `heartbeat.ts` - Publishes runner metrics to Redis every 30s (`runner:heartbeat:{runnerId}`, TTL 90s)
   - `proxy-resolver.ts` / `proxy-crypto.ts` - Three-tier proxy resolution (actor → user → platform) with AES-256-GCM credential decryption (`PROXY_ENCRYPTION_KEY`, required in production)
   - `webhook-template.ts` - Webhook payload templating + retry processor (KEEP-IN-SYNC copy of the API's `webhooks/apply-template.ts`)
+  - `safe-http.ts` - SSRF-safe outbound HTTP used for every webhook delivery (DNS resolved once, every address checked, connection pinned to the checked IP, manual redirects re-checked per hop, timeout + body cap). Byte-identical to the API's `lib/safe-http.ts`; the shared vectors live in `test/safe-http.suite.ts`
   - `wait.ts` - Readiness/wait helpers
 
 ### Database Schema
@@ -270,7 +273,7 @@ Tests use Vitest with workspace configuration:
 Actors use standard Apify SDK with environment variable overrides:
 
 - `APIFY_API_BASE_URL` - Points to local API server
-- `APIFY_TOKEN` - User's API key
+- `APIFY_TOKEN` - Per-run token (`cpr_`): acts as the run's owner, limited to actor routes, valid only while the run is RUNNING (see `packages/api/src/auth/run-tokens.ts`)
 - `APIFY_ACTOR_RUN_ID` - Current run ID
 - `APIFY_DEFAULT_DATASET_ID` - Default dataset for `Actor.pushData()`
 - `APIFY_DEFAULT_KEY_VALUE_STORE_ID` - Default KV store

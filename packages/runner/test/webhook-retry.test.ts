@@ -8,6 +8,14 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type pg from 'pg';
 import type { Redis } from 'ioredis';
+import type * as SafeHttp from '../src/safe-http.js';
+
+vi.mock('../src/safe-http.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof SafeHttp>();
+  return { ...actual, safeRequest: vi.fn() };
+});
+
+import { safeRequest } from '../src/safe-http.js';
 import {
   scheduleRetry,
   maybeRetryRun,
@@ -327,10 +335,13 @@ describe('processWebhookRetries', () => {
   };
 
   it('redelivers a claimed retry end-to-end', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({ ok: true, status: 200, text: () => Promise.resolve('ok') })
-    );
+    vi.mocked(safeRequest).mockResolvedValue({
+      ok: true,
+      status: 200,
+      body: 'ok',
+      truncated: false,
+      url: WEBHOOK_ROW.request_url,
+    });
     const db = mockPool(
       { rows: [CLAIMED] }, // claimWebhookRetries
       { rows: [WEBHOOK_ROW] }, // webhook lookup
@@ -360,8 +371,8 @@ describe('processWebhookRetries', () => {
   });
 
   it('fails the delivery when its run row is gone', async () => {
-    const fetchMock = vi.fn();
-    vi.stubGlobal('fetch', fetchMock);
+    const fetchMock = vi.mocked(safeRequest);
+    fetchMock.mockReset();
     const db = mockPool(
       { rows: [CLAIMED] },
       { rows: [WEBHOOK_ROW] },
@@ -383,10 +394,15 @@ describe('processWebhookRetries', () => {
   // PENDING ACTOR.RUN.ABORTED row with next_retry_at = NOW() and this
   // processor is what sends it (api routes/runs.ts → queueAbortedWebhooks).
   it('delivers an API-queued ACTOR.RUN.ABORTED row for a run that never started', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue({ ok: true, status: 200, text: () => Promise.resolve('ok') });
-    vi.stubGlobal('fetch', fetchMock);
+    const fetchMock = vi.mocked(safeRequest);
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      body: 'ok',
+      truncated: false,
+      url: WEBHOOK_ROW.request_url,
+    });
     const abortedRun: RunJob = {
       ...RUN,
       status: 'ABORTED',

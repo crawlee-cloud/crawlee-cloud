@@ -18,7 +18,7 @@ The Runner executes Actors in isolated Docker containers.
 | Variable                     | Description                                                                                                                                                                                    | Default                                                       |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
 | `API_BASE_URL`               | API server URL                                                                                                                                                                                 | `http://localhost:3000`                                       |
-| `API_TOKEN`                  | Fallback authentication token. At runtime the runner prefers the auto-provisioned key stored in Redis at `runner:api-key`; this value is only used until/unless that key is available.         | `runner-token`                                                |
+| `API_TOKEN`                  | Unused. Actor containers get a per-run token and the runner uses the auto-provisioned key stored in Redis at `runner:api-key`; kept so existing configurations still load.                     | `runner-token`                                                |
 | `DATABASE_URL`               | PostgreSQL connection string                                                                                                                                                                   | `postgresql://postgres:postgres@localhost:5432/crawlee_cloud` |
 | `REDIS_URL`                  | Redis connection string                                                                                                                                                                        | `redis://localhost:6379`                                      |
 | `DOCKER_SOCKET`              | Docker socket path                                                                                                                                                                             | `/var/run/docker.sock`                                        |
@@ -60,10 +60,10 @@ The runner authenticates with the API server using an auto-provisioned API key:
 
 1. During startup, the API server creates a `cp_`-prefixed API key dedicated to the runner.
 2. This key is stored in Redis at `runner:api-key`.
-3. On initialization, the runner fetches the key from Redis and uses it as the `APIFY_TOKEN` injected into Actor containers.
+3. On initialization, the runner fetches the key from Redis and uses it for its own API calls (crawler-stats ingest, failure-log archive).
 4. If the runner starts before the API server is ready, it retries fetching the key on each run.
 
-This removes the need for a hardcoded token and ensures the runner always has a valid credential.
+This key never enters an Actor container. Each container instead gets a per-run token as `APIFY_TOKEN`: the runner creates it in the `run_tokens` table when it starts the run and deletes it when the container exits. The API accepts it only while the run is `RUNNING`, as the run's owner, on the routes an Actor needs (see [Run tokens](./api.md#run-tokens)). If the token can't be created (for example the run has no owner, or the API hasn't run its migrations yet), the run fails instead of falling back to a shared key.
 
 ---
 
@@ -110,7 +110,7 @@ The Runner injects these variables into Actor containers:
 | `APIFY_USER_ID`                    | Owner of the run (`anonymous` when unknown)                                                          |
 | `APIFY_API_BASE_URL`               | Points to your API server                                                                            |
 | `APIFY_API_PUBLIC_BASE_URL`        | Public API URL (same value as `APIFY_API_BASE_URL`)                                                  |
-| `APIFY_TOKEN`                      | Authentication token                                                                                 |
+| `APIFY_TOKEN`                      | Per-run token, valid only while the run is `RUNNING`                                                 |
 | `APIFY_DEFAULT_DATASET_ID`         | Default dataset for `pushData`                                                                       |
 | `APIFY_DEFAULT_KEY_VALUE_STORE_ID` | Default KV store                                                                                     |
 | `APIFY_DEFAULT_REQUEST_QUEUE_ID`   | Default request queue                                                                                |
@@ -126,7 +126,7 @@ The Runner injects these variables into Actor containers:
 | `APIFY_PROXY_HOSTNAME`             | Proxy hostname — only set when configured                                                            |
 | `APIFY_PROXY_PORT`                 | Proxy port — only set when configured                                                                |
 
-Environment variables are merged in order: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag).
+Environment variables are merged in order: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag), except for variables reserved for the platform. Actor and runtime env can't set any `APIFY_*` variable, nor `CRAWLEE_STORAGE_DIR`, `CRAWLEE_DEFAULT_DATASET_ID`, `CRAWLEE_DEFAULT_KEY_VALUE_STORE_ID`, `CRAWLEE_DEFAULT_REQUEST_QUEUE_ID` or `CRAWLEE_MEMORY_MBYTES`; such variables are dropped and listed in a `WARN` line of the run log. The exceptions, which users may set, are `APIFY_HEADLESS`, `APIFY_LOG_LEVEL`, `APIFY_PROXY_PASSWORD`, `APIFY_PROXY_HOSTNAME` and `APIFY_PROXY_PORT`. Other `CRAWLEE_*` variables pass through.
 
 ---
 
@@ -168,6 +168,41 @@ Infrastructure failures also get a small retry floor: image-pull failures and mi
 
 ---
 
+## Actor Image Ownership
+
+An actor's image (`defaultRunOptions.image`, written by `crc push`) is pulled with the runner's registry credential and may reuse images cached on the runner host, so a user must not be able to point an actor at another user's image. Ownership is tracked per **repository** — the reference normalised to `registry/path`, with tag and digest stripped and Docker Hub's `docker.io/library/` made explicit — in the `image_repository_owners` table. Owning `ghcr.io/org/actor-x` covers every tag and digest of it.
+
+When an image is set, the first matching rule decides:
+
+1. **Public:** the repository is under a prefix in `ALLOWED_IMAGE_PREFIXES`. Anyone may use it and nobody can claim it.
+2. **Namespace:** the repository is under the caller's own prefix, `IMAGE_OWNER_PREFIX` with `{userId}` / `{username}` expanded.
+3. **Owner:** the caller is recorded as an owner of the repository.
+4. **Rejected:** another user is recorded as owner.
+5. **Fallback image:** the repository is the image the runner derives for an actor without one (`crawlee-cloud/actor-<name>` or `<IMAGE_REGISTRY>/actor-<name>`) and nobody has claimed it. Actor names are only unique per user, so it belongs to the user with the oldest image-less actor of that name. That user may use and claim it; anyone else is rejected.
+6. **Rejected:** `IMAGE_OWNER_PREFIX` is set, and the repository is outside the caller's namespace.
+7. **First claim:** otherwise the image is allowed, and the caller is recorded as its owner.
+
+The API applies the rule to every request that sets an image (`POST /v2/acts` create and upsert, `PUT /v2/acts/:id`). A rejected image returns `403 insufficient-permissions`, and an unparseable reference returns `400`. In both cases nothing is written. The runner applies the same rule when it claims a run, to the run owner and the resolved image. That includes the name-based fallback used when no image is set, which never passes through the API. The runner records first claims the same way the API does, under the same per-repository lock. A disallowed run fails with `Image not allowed: …`. If the ownership table is missing because the API migrations have not run, the runner refuses every non-public image.
+
+| Variable                 | Description                                                                                                                                                                                                                                                                                             | Default   |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `ALLOWED_IMAGE_PREFIXES` | Comma-separated public base-image prefixes any user may run, e.g. `apify,docker.io/library`. A prefix without a registry host means Docker Hub. Matches only on `/` boundaries.                                                                                                                         | _(empty)_ |
+| `IMAGE_OWNER_PREFIX`     | Per-user namespace template, e.g. `registry.example.com/{username}`. **Recommended for any install with more than one user.** When set, users can only claim new repositories inside their own namespace. This closes the first-claim gap on a shared registry. Recommended for multi-user deployments. | _(empty)_ |
+
+Set both variables to the same values on the API and on every runner. The API also reads `IMAGE_REGISTRY` (as given to runners) to recognise the registry fallback image.
+
+**Upgrading.** The migration (`npm run db:migrate`) creates `image_repository_owners` once and grandfathers existing images. Every image currently set on an actor, and every image recorded on its successful deploy builds, becomes owned by that actor's owner. If several users already share a repository, it is grandfathered for each of them, and the migration logs a warning so you can review it. A single-user installation needs no configuration.
+
+**Digest pinning.** `crc push` reports the immutable identity of what it built. It sends `imageDigest` (the registry digest) after a push to a registry or GHCR, and `imageId` (the local image ID) for local and SSH builds. The digest is also recorded on the build (`imageDigest` in `/v2/acts/:id/builds`). The pin is write-only: actor responses leave `imageDigest` / `imageId` out of `defaultRunOptions`. Clients send the fetched options back as the base of their next write, so an echoed pin would keep runs on the previous build after the tag moved. Any write that replaces `defaultRunOptions` without them, such as an older CLI's push or a dashboard save, clears the pin.
+
+- **`imageDigest` recorded:** the runner runs `repository@digest`. It reuses a cached image only for that exact `repository@digest`. After the pull it tags the image `repository:sha256-<hex>`, so the dangling-image prune keeps it and disk-pressure eviction can still remove it.
+- **`imageId` recorded:** the runner reuses the cached tag only if its image ID matches. Otherwise it pulls once and refuses the run if the ID still differs.
+- **Neither recorded** (older CLI, or the image was set by hand): the runner keeps the previous behaviour. It pulls images under `IMAGE_REGISTRY` on every run, and runs other images from the local cache by tag. The ownership check still applies.
+
+The registry credential (`IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`) is sent only for repositories under `IMAGE_REGISTRY`, never to other hosts an image might name.
+
+---
+
 ## Proxy Resolution
 
 Proxy credentials are resolved per run in three tiers: actor-level, then user-level, then the platform default (`APIFY_PROXY_PASSWORD`). Stored credentials are encrypted with AES-256-GCM and decrypted using `PROXY_ENCRYPTION_KEY` (shared with the API server). The winning tier is logged to the run's lifecycle log for triage — never the credential itself — and the resolved values are injected into the container as `APIFY_PROXY_*` variables.
@@ -177,6 +212,14 @@ Proxy credentials are resolved per run in three tiers: actor-level, then user-le
 ## Webhook Delivery
 
 On run completion the runner delivers webhooks with Apify-compatible payloads. Custom `payload_template` strings go through a template engine (`{{key}}` substitution with dot-notation lookups) that is kept byte-identical to the API's "test webhook" path, so a template verified in the dashboard behaves the same in production. Failed deliveries are picked up by a retry processor that runs every 10 seconds.
+
+**Private destinations are blocked.** Delivery resolves the webhook host itself, refuses the request if any resolved address is loopback, private, link-local, CGNAT or otherwise non-public, and connects to exactly the address it checked. Redirects (at most 3) are re-checked on every hop. A blocked destination fails at once, without retries, with a generic error message.
+
+If your webhook receivers live on your own network (a Docker service name or a LAN host), allow those ranges explicitly on the API **and** every runner:
+
+| Variable                      | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Default   |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `WEBHOOK_ALLOW_PRIVATE_CIDRS` | Comma-separated CIDRs webhooks may reach even though they are non-public, e.g. `172.18.0.0/16,10.20.0.0/16`. Entries must be at least `/8` (IPv4) or `/32` (IPv6); IPv6 entries must be inside `fc00::/7`. Loopback, `0.0.0.0/8`, link-local (including the cloud metadata address `169.254.169.254`), multicast and reserved ranges can never be allowed. A bad entry stops the process at startup. Responses from these receivers are not stored or shown. Keep it narrow: anything listed is reachable by every user's webhooks. | _(empty)_ |
 
 ---
 
@@ -219,13 +262,13 @@ The API server can automatically provision and destroy runner VMs based on queue
 | `IMAGE_REGISTRY`       | _(empty)_   | Registry to pull actor images from (e.g. `ghcr.io/your-org`). Without it, runners require local image builds.                     |
 | `IMAGE_REGISTRY_USER`  | _(empty)_   | Username for the registry login.                                                                                                  |
 | `IMAGE_REGISTRY_TOKEN` | _(empty)_   | Token / password for the registry login.                                                                                          |
-| `DOCKER_CONFIG`        | `~/.docker` | Directory of the Docker client config the runner reads for other registries (see below).                                          |
+| `DOCKER_CONFIG`        | `~/.docker` | Directory of the Docker client config the runner reads for `IMAGE_REGISTRY` credentials (see below).                              |
 | `GHCR_TOKEN`           | _(empty)_   | GitHub Container Registry PAT. Inlined into the runner's cloud-init so it can `docker login ghcr.io` before pulling actor images. |
 | `GHCR_REPO`            | _(empty)_   | GHCR repository slug used for image lookups.                                                                                      |
 
 #### How the runner finds registry credentials
 
-For each image it pulls, the runner looks up credentials for that image's own registry host, in this order:
+Credentials are sent only for images under `IMAGE_REGISTRY` that are not public (`ALLOWED_IMAGE_PREFIXES`). Every other image is pulled anonymously, so a user can't point an actor at a private image the runner's credentials happen to reach. For an image that qualifies, the runner looks up credentials for its registry host, in this order:
 
 1. `IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`, only for images under the `IMAGE_REGISTRY` path (for `ghcr.io/acme`: `ghcr.io/acme/...`, not `ghcr.io/acme-other/...`).
 2. Docker's client config (`$DOCKER_CONFIG/config.json`, default `~/.docker/config.json` of the user running the runner):
@@ -233,7 +276,7 @@ For each image it pulls, the runner looks up credentials for that image's own re
    - otherwise `credsStore`, or an `auths` entry written by `docker login`.
 3. No credentials: an anonymous pull.
 
-Credential helpers run at every pull, so short-lived tokens (ECR, GCP Artifact Registry) never go stale. Install the helper binary (`docker-credential-<name>`) on the runner host's `PATH`. When the runner itself runs in a container, mount the config directory and set `DOCKER_CONFIG`. Credentials and helper output are never logged.
+Private images on another registry therefore need that registry set as `IMAGE_REGISTRY`. Credential helpers run at every pull, so short-lived tokens (ECR, GCP Artifact Registry) never go stale. Install the helper binary (`docker-credential-<name>`) on the runner host's `PATH`. When the runner itself runs in a container, mount the config directory and set `DOCKER_CONFIG`. Credentials and helper output are never logged.
 
 ### Security flags
 

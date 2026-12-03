@@ -13,6 +13,13 @@
 import { describe, it, expect, beforeAll, afterEach, afterAll, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { createTestApp, runMigrations, createTestUser, cleanDatabase } from './setup.js';
+import type * as SafeHttp from '../../../runner/src/safe-http.js';
+
+// The runner's SSRF-safe dispatcher is mocked: no DNS or sockets in this test.
+vi.mock('../../../runner/src/safe-http.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof SafeHttp>();
+  return { ...actual, safeRequest: vi.fn() };
+});
 
 describe('Run-event webhooks are scoped to the run owner (integration)', () => {
   let app: FastifyInstance;
@@ -94,12 +101,16 @@ describe('Run-event webhooks are scoped to the run owner (integration)', () => {
     const { runId, ownGlobal } = await seed('ACTOR.RUN.SUCCEEDED');
     const { pool, query } = await import('../../src/db/index.js');
     await query(`UPDATE runs SET status = 'SUCCEEDED', finished_at = NOW() WHERE id = $1`, [runId]);
-    const fetchMock = vi.fn().mockResolvedValue({
+    const { safeRequest } = await import('../../../runner/src/safe-http.js');
+    const fetchMock = vi.mocked(safeRequest);
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({
       ok: true,
       status: 200,
-      text: () => Promise.resolve(''),
+      body: '',
+      truncated: false,
+      url: 'https://consumer.example.com/hook',
     });
-    vi.stubGlobal('fetch', fetchMock);
 
     const { triggerWebhooks } = await import('../../../runner/src/queue.js');
     await triggerWebhooks(runId, 'SUCCEEDED', pool);

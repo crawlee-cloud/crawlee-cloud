@@ -15,7 +15,9 @@ import { config } from './config.js';
 import { getDiskUsageRatio } from './heartbeat.js';
 import { waitWithTimeout } from './wait.js';
 import { logClientErrors } from './client-errors.js';
-import { isUnderPrefix, resolveRegistryAuth } from './registry-auth.js';
+import { resolveRegistryAuth } from './registry-auth.js';
+import { ensureImage, planImageFetch, ImageMismatchError } from './image-guard.js';
+import { parseImageRef, parseImagePrefixList, isPublicImage } from './image-policy.js';
 
 let warnedAboutDarwinTranslate = false;
 
@@ -65,7 +67,12 @@ export function translateLocalhostForContainer(
 export interface RunOptions {
   runId: string;
   actorId: string;
+  /** Image reference, already ownership-checked for the run owner. */
   image: string;
+  /** Registry digest recorded by `crc push`: run `repository@imageDigest`. */
+  imageDigest?: string;
+  /** Local image ID recorded by `crc push` (unpushed builds). */
+  imageId?: string;
 
   // Environment variables to inject (Apify-compatible)
   env: Record<string, string>;
@@ -376,7 +383,21 @@ export function clampMemoryToHost(
  * Execute an Actor in a Docker container.
  */
 export async function executeRun(options: RunOptions): Promise<RunResult> {
-  const { runId, actorId, image, env, timeoutSecs = config.defaultTimeoutSecs } = options;
+  const { runId, actorId, env, timeoutSecs = config.defaultTimeoutSecs } = options;
+
+  // Which reference actually runs (digest-pinned when crc push recorded a
+  // digest) and how the local cache may be used — see image-guard.ts.
+  const parsedImage = parseImageRef(options.image);
+  const fetchPlan = planImageFetch({
+    ref: options.image,
+    imageDigest: options.imageDigest,
+    imageId: options.imageId,
+    imageRegistry: config.imageRegistry,
+    isPublic:
+      !!parsedImage &&
+      isPublicImage(parsedImage, parseImagePrefixList(config.allowedImagePrefixes)),
+  });
+  const image = fetchPlan.runRef;
 
   // Defensive re-clamp: queue.ts already clamps before building the actor
   // env, but this is the single point where the limit reaches Docker, so
@@ -404,8 +425,22 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
 
   // Pull image if not exists
   try {
-    await pullImageIfNeeded(image, runId, options.isAborted);
+    await ensureImage(
+      {
+        inspect: (ref) => docker.getImage(ref).inspect(),
+        pull: (ref, useRegistryAuth) => pullImage(ref, runId, useRegistryAuth, options.isAborted),
+        log: (level, message) => writeLifecycleLog(runId, level, message),
+        tagPinned: tagPinnedImage,
+      },
+      fetchPlan
+    );
   } catch (err) {
+    // Not an infrastructure failure: no "Image pull failed" prefix, so the
+    // infra retry floor doesn't re-run it on another host.
+    if (err instanceof ImageMismatchError) {
+      await writeLifecycleLog(runId, 'ERROR', err.message);
+      throw err;
+    }
     console.error(`[${runId}] Failed to pull image:`, err);
     await writeLifecycleLog(runId, 'ERROR', `Failed to pull image: ${String(err)}`);
     // Re-prefix by failure SITE, not message shape: followPull only tags
@@ -673,35 +708,38 @@ export async function pullWithRetries(
 }
 
 /**
- * Pull Docker image if not already present.
- * When IMAGE_REGISTRY is configured, always pulls to get the latest version.
+ * Tag a digest-pinned image `repo:sha256-<hex>`. An image pulled only by
+ * digest has no tag, so the periodic dangling-image prune would delete it
+ * between runs (forcing a re-pull every time) and disk-pressure eviction,
+ * which walks tags, would never see it. The tag names the digest it points
+ * at; cache lookups still go through `repo@digest`, never this tag.
  */
-async function pullImageIfNeeded(
+async function tagPinnedImage(digestRef: string): Promise<void> {
+  const [repo, digest] = digestRef.split('@');
+  if (!repo || !digest) return;
+  await docker.getImage(digestRef).tag({ repo, tag: digest.replace(':', '-') });
+}
+
+/**
+ * Pull a Docker image. Cache reuse is decided by ensureImage (image-guard.ts);
+ * this only pulls. The registry credential is sent only when the plan says
+ * the image is under IMAGE_REGISTRY: the daemon forwards X-Registry-Auth to
+ * whatever registry the reference names, so sending it unconditionally would
+ * hand the token to any host an actor's image points at.
+ */
+async function pullImage(
   image: string,
   runId: string,
+  useRegistryAuth: boolean,
   isAborted?: () => boolean
 ): Promise<void> {
-  const isRegistryImage =
-    Boolean(config.imageRegistry) && isUnderPrefix(image, config.imageRegistry);
-
-  // For local images, skip pull if already present
-  if (!isRegistryImage) {
-    try {
-      await docker.getImage(image).inspect();
-      console.log(`Image ${image} already exists`);
-      await writeLifecycleLog(runId, 'INFO', `Image ${image} already exists locally`);
-      return;
-    } catch {
-      // Image not found locally — will try to pull
-    }
-  }
-
-  // Pull image (always pull for registry images to get latest)
   console.log(`Pulling image ${image}...`);
   await writeLifecycleLog(runId, 'INFO', `Pulling image ${image}...`);
 
-  // Resolved at pull time, so credential-helper tokens (ECR, GCP) are fresh.
-  const auth = await getRegistryAuth(image);
+  // Only under IMAGE_REGISTRY and never for public images (planImageFetch);
+  // resolved at pull time from env or Docker credential helpers, so
+  // short-lived tokens (ECR, GCP) are fresh. Other registries get no credentials.
+  const auth = useRegistryAuth ? await getRegistryAuth(image) : undefined;
 
   const pullOnce = () =>
     new Promise<void>((resolve, reject) => {
@@ -747,6 +785,72 @@ async function pullImageIfNeeded(
 
   console.log(`Image ${image} pulled successfully`);
   await writeLifecycleLog(runId, 'INFO', `Image ${image} pulled successfully`);
+}
+
+/**
+ * Platform-set variables that actor env (actor.json / default run options)
+ * and runtime env (`crc call -e`, run-start `envVars`) may override. These
+ * only tune the actor's own behaviour; everything else the platform sets
+ * is identity, credentials or limits.
+ * - APIFY_HEADLESS: documented as a user knob (docs/runner.md).
+ * - APIFY_PROXY_*: per-actor proxy credentials predate the three-tier
+ *   proxy resolution and are still set this way.
+ * - APIFY_LOG_LEVEL: not set by the platform; listed so the APIFY_* deny
+ *   rule below doesn't strip the SDK's standard log-level knob.
+ */
+export const USER_OVERRIDABLE_PLATFORM_ENV: ReadonlySet<string> = new Set([
+  'APIFY_HEADLESS',
+  'APIFY_LOG_LEVEL',
+  'APIFY_PROXY_PASSWORD',
+  'APIFY_PROXY_HOSTNAME',
+  'APIFY_PROXY_PORT',
+]);
+
+/**
+ * Crawlee-prefixed aliases of values the platform controls. Other CRAWLEE_*
+ * variables are crawler tuning (log level, concurrency, ...) and pass.
+ */
+const RESERVED_CRAWLEE_ENV: ReadonlySet<string> = new Set([
+  'CRAWLEE_STORAGE_DIR',
+  'CRAWLEE_DEFAULT_DATASET_ID',
+  'CRAWLEE_DEFAULT_KEY_VALUE_STORE_ID',
+  'CRAWLEE_DEFAULT_REQUEST_QUEUE_ID',
+  'CRAWLEE_MEMORY_MBYTES',
+]);
+
+/**
+ * Whether a variable is reserved for the platform: every APIFY_* variable
+ * except USER_OVERRIDABLE_PLATFORM_ENV, plus the Crawlee aliases above.
+ * Deny-by-prefix so new platform variables are protected by default.
+ */
+export function isReservedPlatformEnvKey(key: string): boolean {
+  if (USER_OVERRIDABLE_PLATFORM_ENV.has(key)) return false;
+  return key.startsWith('APIFY_') || RESERVED_CRAWLEE_ENV.has(key);
+}
+
+/**
+ * Merge a run's environment: platform < actor env < runtime env, with
+ * reserved platform variables dropped from the user-supplied layers so
+ * they can't replace the run token, run/storage IDs, API URL or limits.
+ * Returns the dropped keys so the caller can tell the user why.
+ */
+export function mergeActorEnv(
+  platformEnv: Record<string, string>,
+  actorEnv: Record<string, string>,
+  runtimeEnv: Record<string, string>
+): { env: Record<string, string>; blocked: string[] } {
+  const blocked = new Set<string>();
+  const userEnv: Record<string, string> = {};
+  for (const layer of [actorEnv, runtimeEnv]) {
+    for (const [key, value] of Object.entries(layer)) {
+      if (isReservedPlatformEnvKey(key)) {
+        blocked.add(key);
+      } else {
+        userEnv[key] = value;
+      }
+    }
+  }
+  return { env: { ...platformEnv, ...userEnv }, blocked: [...blocked] };
 }
 
 /**
@@ -912,6 +1016,8 @@ export async function cleanupDocker(
         let evictedTags = 0;
         let evictedMb = 0;
         for (const image of images) {
+          // Digest-pinned pulls are tagged `repo:sha256-<hex>` after the
+          // pull (see tagPinnedImage), so they are covered here too.
           for (const tag of image.RepoTags ?? []) {
             if (!tag.startsWith(prefix)) continue;
             try {
