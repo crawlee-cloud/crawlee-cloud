@@ -53,6 +53,18 @@ export interface Config {
 
   /** $/compute-unit for the "same run on Apify" estimate (1 CU = 1 GB × 1 h). */
   apifyCuPrice: number;
+
+  // Actor image ownership (see src/lib/image-policy.ts). Both optional; the
+  // runner reads the same two variables and must be configured identically.
+  /** ALLOWED_IMAGE_PREFIXES: public base-image prefixes anyone may run. */
+  allowedImagePrefixes: string;
+  /** IMAGE_OWNER_PREFIX: per-user namespace template ({userId}, {username}). */
+  imageOwnerPrefix: string;
+  /**
+   * IMAGE_REGISTRY, as given to runners: identifies the runner's fallback
+   * image `<IMAGE_REGISTRY>/actor-<name>` for actors without an image.
+   */
+  imageRegistry: string;
 }
 
 const isDevelopment = process.env.NODE_ENV !== 'production';
@@ -169,4 +181,8 @@ export const config: Config = {
 
   // Run cost analysis — Apify Starter-plan CU rate by default.
   apifyCuPrice: envFloat('APIFY_CU_PRICE', 0.2),
+
+  allowedImagePrefixes: envOptional('ALLOWED_IMAGE_PREFIXES') ?? '',
+  imageOwnerPrefix: envOptional('IMAGE_OWNER_PREFIX') ?? '',
+  imageRegistry: envOptional('IMAGE_REGISTRY') ?? '',
 };

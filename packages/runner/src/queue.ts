@@ -22,6 +22,7 @@ import { logClientErrors, logPoolErrors } from './client-errors.js';
 import { applyWebhookTemplate } from './webhook-template.js';
 import { resolveProxy, type ResolvedProxy } from './proxy-resolver.js';
 import { mintRunToken, revokeRunTokens, waitForRunTokensTable } from './run-token.js';
+import { resolveRunImage } from './image-guard.js';
 
 const { Pool } = pg;
 
@@ -125,6 +126,8 @@ interface ActorRow {
   name: string;
   default_run_options: {
     image?: string;
+    imageDigest?: string;
+    imageId?: string;
     envVars?: Record<string, string>;
   } | null;
 }
@@ -509,21 +512,11 @@ async function processRun(run: RunJob): Promise<void> {
     const actor = actorResult.rows[0];
     const actorEnvVars = actor.default_run_options?.envVars ?? {};
 
-    // Resolve image: actor config → registry → local convention
-    let image: string;
-    if (actor.default_run_options?.image) {
-      image = actor.default_run_options.image;
-    } else if (config.imageRegistry) {
-      // Pull from configured registry. The `actor-` prefix matches what
-      // `crc push` writes (see cli/src/commands/push.ts) — both the local
-      // (`crawlee-cloud/actor-NAME`) and GHCR (`ghcr.io/REPO/actor-NAME`)
-      // push paths use it. Without the prefix here, runners would 404 on
-      // every pull from a configured registry.
-      image = `${config.imageRegistry}/actor-${actor.name}:latest`;
-    } else {
-      // Local convention
-      image = `crawlee-cloud/actor-${actor.name}:latest`;
-    }
+    // Resolve the image (actor config → registry → local convention) and
+    // re-check ownership for the run owner before anything is pulled —
+    // including the name-based fallbacks, which never pass through the
+    // API's check (two users' actors can share a name). See image-guard.ts.
+    const { image, imageDigest, imageId } = await resolveRunImage(actor, run.user_id, pool, config);
 
     // Fetch runtime env vars from Redis (set by CLI -e flag)
     const runtimeEnvVarsJson = await redis.get(`run:${run.id}:envVars`);
@@ -585,6 +578,8 @@ async function processRun(run: RunJob): Promise<void> {
         runId: run.id,
         actorId: run.actor_id,
         image,
+        imageDigest,
+        imageId,
         env,
         memoryMb: effectiveMemoryMb,
         timeoutSecs: run.timeout_secs,

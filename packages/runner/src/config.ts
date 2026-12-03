@@ -25,6 +25,12 @@ export interface Config {
   imageRegistryUser: string;
   imageRegistryToken: string;
 
+  // Actor image ownership (image-policy.ts). Must match the API's values.
+  // ALLOWED_IMAGE_PREFIXES: public base-image prefixes anyone may run.
+  allowedImagePrefixes: string;
+  // IMAGE_OWNER_PREFIX: per-user namespace template ({userId}, {username}).
+  imageOwnerPrefix: string;
+
   // Container defaults
   defaultMemoryMb: number;
   defaultTimeoutSecs: number;
@@ -126,6 +132,9 @@ export const config: Config = {
   imageRegistry: env('IMAGE_REGISTRY', ''),
   imageRegistryUser: env('IMAGE_REGISTRY_USER', ''),
   imageRegistryToken: env('IMAGE_REGISTRY_TOKEN', ''),
+
+  allowedImagePrefixes: env('ALLOWED_IMAGE_PREFIXES', ''),
+  imageOwnerPrefix: env('IMAGE_OWNER_PREFIX', ''),
 
   defaultMemoryMb: envInt('DEFAULT_MEMORY_MB', 1024),
   defaultTimeoutSecs: envInt('DEFAULT_TIMEOUT_SECS', 3600),

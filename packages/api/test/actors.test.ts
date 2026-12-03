@@ -14,6 +14,12 @@ vi.mock('../src/auth/middleware.js', () => ({
   },
 }));
 
+// Image ownership has its own suite (actors-image-ownership.test.ts); here it
+// always allows, so the ordered mockQuery queues below only see actor SQL.
+vi.mock('../src/lib/image-ownership.js', () => ({
+  authorizeImageForUser: vi.fn().mockResolvedValue({ ok: true, reason: 'owner' }),
+}));
+
 import { actorsRoutes } from '../src/routes/actors.js';
 import { CreateActorSchema, UpdateActorSchema } from '../src/schemas/actors.js';
 
@@ -367,6 +373,31 @@ describe('Actor Routes', () => {
       expect(response.statusCode).toBe(200);
       const body = JSON.parse(response.body);
       expect(body.data.id).toBe('actor-1');
+    });
+
+    it('never echoes the recorded imageDigest / imageId back in defaultRunOptions', async () => {
+      // A pre-digest CLI re-sends the fetched defaultRunOptions as its push
+      // baseline with a new image: an echoed pin would keep running the
+      // previous build. The pin is visible on the build (imageDigest).
+      mockQuery.mockResolvedValueOnce({
+        rows: [
+          createActorRow({
+            default_run_options: {
+              image: 'ghcr.io/a/b:latest',
+              imageDigest: `sha256:${'1'.repeat(64)}`,
+              imageId: `sha256:${'2'.repeat(64)}`,
+              timeoutSecs: 60,
+            },
+          }),
+        ],
+      });
+
+      const response = await app.inject({ method: 'GET', url: '/v2/acts/actor-1' });
+
+      expect(response.json().data.defaultRunOptions).toEqual({
+        image: 'ghcr.io/a/b:latest',
+        timeoutSecs: 60,
+      });
     });
 
     it('should return 404 for non-existent actor', async () => {
@@ -774,6 +805,77 @@ describe('Actor Routes', () => {
         /ORDER BY COALESCE\(version_id = \$3::varchar, false\) DESC,\s+COALESCE\(image_name = \$4::text, false\) DESC,\s+created_at DESC/
       );
       expect(params[4]).toBeNull();
+    });
+
+    it('records the pushed image digest on the new build row', async () => {
+      const digest = `sha256:${'e'.repeat(64)}`;
+      const dro = { image: IMAGE, imageDigest: digest };
+      const row = createActorRow({ default_run_options: dro });
+      mockQuery
+        .mockResolvedValueOnce({ rows: [row] }) // resolveActor
+        .mockResolvedValueOnce({ rows: [row] }) // UPDATE actors
+        .mockResolvedValueOnce({ rows: [{ default_run_options: dro }] }) // actor row lock
+        .mockResolvedValueOnce({ rows: [] }) // no previous build
+        .mockResolvedValueOnce({ rows: [] });
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/acts/actor-1',
+        payload: { defaultRunOptions: dro },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const [sql, params] = mockQuery.mock.calls[4] as [string, unknown[]];
+      expect(sql).toContain('INSERT INTO actor_builds');
+      expect(sql).toContain('image_digest');
+      expect(params).toContain(digest);
+    });
+
+    it('a re-push of the same tag with a new digest records a new build', async () => {
+      const dro = { image: IMAGE, imageDigest: `sha256:${'f'.repeat(64)}` };
+      const row = createActorRow({ default_run_options: dro });
+      mockQuery
+        .mockResolvedValueOnce({ rows: [row] }) // resolveActor
+        .mockResolvedValueOnce({ rows: [row] }) // UPDATE actors
+        .mockResolvedValueOnce({ rows: [{ default_run_options: dro }] }) // actor row lock
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              id: 'build-1',
+              image_name: IMAGE,
+              image_digest: `sha256:${'0'.repeat(64)}`,
+              version_id: null,
+            },
+          ],
+        })
+        .mockResolvedValueOnce({ rows: [] });
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/acts/actor-1',
+        payload: { defaultRunOptions: dro },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const [sql] = mockQuery.mock.calls[4] as [string];
+      expect(sql).toContain('INSERT INTO actor_builds');
+    });
+
+    it('rejects a malformed imageDigest / imageId', () => {
+      for (const bad of ['sha256:xyz', 'md5:abc', `sha256:${'A'.repeat(64)}`]) {
+        expect(
+          CreateActorSchema.safeParse({
+            name: 'x',
+            defaultRunOptions: { image: IMAGE, imageDigest: bad },
+          }).success
+        ).toBe(false);
+        expect(
+          CreateActorSchema.safeParse({
+            name: 'x',
+            defaultRunOptions: { image: IMAGE, imageId: bad },
+          }).success
+        ).toBe(false);
+      }
     });
 
     it('records the build on one transaction that locks the actor row first', async () => {

@@ -6,6 +6,7 @@
  */
 
 import { pool } from './index.js';
+import { migrateImageOwnership } from '../lib/image-ownership.js';
 
 export const schema = `
 -- Datasets
@@ -485,11 +486,21 @@ CREATE TABLE IF NOT EXISTS run_tokens (
   expires_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_run_tokens_run ON run_tokens(run_id);
+
+-- image_repository_owners (actor image ownership) is created and backfilled
+-- by migrateImageOwnership() in src/lib/image-ownership.ts, after this
+-- schema: grandfathering needs the TypeScript image-reference parser.
 `;
 
 export async function migrate(): Promise<void> {
   console.log('Running database migrations...');
   await pool.query(schema);
+  const client = await pool.connect();
+  try {
+    await migrateImageOwnership(client);
+  } finally {
+    client.release();
+  }
   console.log('Migrations completed successfully');
 }
 

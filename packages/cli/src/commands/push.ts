@@ -210,6 +210,25 @@ export const pushCommand = new Command('push')
       }
     }
 
+    // ---- Image identity (digest / image ID) for the runners ----
+    const imageIdentity = await resolveImageIdentity(
+      runtimeImage,
+      buildMode === 'ghcr' || (!!config.registryUrl && buildMode === 'local'),
+      cwd,
+      buildMode === 'remote'
+        ? { host: options.remote as string, sshKey: options.sshKey as string | undefined }
+        : undefined
+    );
+    if (imageIdentity.imageDigest) {
+      console.log(chalk.dim(`Digest: ${imageIdentity.imageDigest}`));
+    } else if (imageIdentity.imageId) {
+      console.log(chalk.dim(`Image ID: ${imageIdentity.imageId}`));
+    } else {
+      console.log(
+        chalk.yellow('⚠️  Could not determine the image digest; runners will use the tag as-is.')
+      );
+    }
+
     // ---- Register/update actor (upsert) ----
     const registerSpinner = ora('Registering with platform...').start();
 
@@ -242,6 +261,8 @@ export const pushCommand = new Command('push')
         timeoutSecs?: number;
         memoryMbytes?: number;
         image?: string;
+        imageDigest?: string;
+        imageId?: string;
         envVars?: Record<string, string>;
       } = {};
       const lookupRes = await fetch(
@@ -299,6 +320,11 @@ export const pushCommand = new Command('push')
         defaultRunOptions: {
           ...existingDefaultRunOptions, // dashboard state baseline
           image: runtimeImage, // always asserted (this push's build)
+          // Also always asserted — an undefined value drops the previous
+          // push's digest/ID from the baseline, which would otherwise pin
+          // runs to the old build.
+          imageDigest: imageIdentity.imageDigest,
+          imageId: imageIdentity.imageId,
           envVars: Object.keys(mergedEnvVars).length > 0 ? mergedEnvVars : undefined,
           // Optional Apify-spec fields — only override when actor.json
           // explicitly declares them.
@@ -532,6 +558,113 @@ export function dropEmpty(map: Record<string, string | undefined>): Record<strin
     if (v !== undefined && v !== '') out[k] = v;
   }
   return out;
+}
+
+const SHA256_RE = /^sha256:[a-f0-9]{64}$/;
+
+/** The reference without its tag (and digest), as written. */
+function repositoryOf(imageRef: string): string {
+  const name = imageRef.split('@')[0]!;
+  const lastColon = name.lastIndexOf(':');
+  return lastColon > name.lastIndexOf('/') ? name.slice(0, lastColon) : name;
+}
+
+/**
+ * The registry digest of `imageRef` from `docker image inspect`'s
+ * RepoDigests — only the entry for that same repository, never another
+ * repository the local image also happens to be pushed to.
+ */
+export function pickRepoDigest(repoDigests: string[], imageRef: string): string | undefined {
+  const repo = repositoryOf(imageRef);
+  for (const entry of repoDigests) {
+    const at = entry.lastIndexOf('@');
+    if (at === -1 || entry.slice(0, at) !== repo) continue;
+    const digest = entry.slice(at + 1);
+    if (SHA256_RE.test(digest)) return digest;
+  }
+  return undefined;
+}
+
+/** `docker image inspect --format '{{json .RepoDigests}}'` output. */
+export function parseRepoDigests(output: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(output.trim());
+    return Array.isArray(parsed) ? parsed.filter((d): d is string => typeof d === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** `docker image inspect --format '{{.Id}}'` output, if it is an image ID. */
+export function parseImageId(output: string): string | undefined {
+  const id = output.trim();
+  return SHA256_RE.test(id) ? id : undefined;
+}
+
+/**
+ * The immutable identity of the image this push registers, reported to the
+ * platform so runners run exactly this build:
+ *   - pushed to a registry → imageDigest (the runner runs repo@digest);
+ *   - local or remote (SSH) build only → imageId (the runner only reuses a
+ *     cached image with this ID).
+ * Best effort: when docker can't tell, nothing is reported and the runner
+ * falls back to the tag, as with older CLIs.
+ */
+async function resolveImageIdentity(
+  runtimeImage: string,
+  pushed: boolean,
+  cwd: string,
+  remote?: { host: string; sshKey?: string }
+): Promise<{ imageDigest?: string; imageId?: string }> {
+  try {
+    if (pushed) {
+      const out = await captureCommand(
+        'docker',
+        ['image', 'inspect', '--format', '{{json .RepoDigests}}', runtimeImage],
+        cwd
+      );
+      const imageDigest = pickRepoDigest(parseRepoDigests(out), runtimeImage);
+      return imageDigest ? { imageDigest } : {};
+    }
+    const out = remote
+      ? await captureCommand(
+          'ssh',
+          [
+            ...(remote.sshKey ? ['-i', remote.sshKey] : []),
+            remote.host,
+            `docker image inspect --format '{{.Id}}' ${runtimeImage}`,
+          ],
+          cwd
+        )
+      : await captureCommand(
+          'docker',
+          ['image', 'inspect', '--format', '{{.Id}}', runtimeImage],
+          cwd
+        );
+    const imageId = parseImageId(out);
+    return imageId ? { imageId } : {};
+  } catch {
+    return {};
+  }
+}
+
+function captureCommand(cmd: string, args: string[], cwd: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { cwd, stdio: 'pipe' });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (data: Buffer) => {
+      stdout += data.toString();
+    });
+    child.stderr?.on('data', (data: Buffer) => {
+      stderr += data.toString();
+    });
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(stderr || `Command failed with code ${String(code)}`));
+    });
+  });
 }
 
 function runCommand(cmd: string, args: string[], cwd: string): Promise<void> {
