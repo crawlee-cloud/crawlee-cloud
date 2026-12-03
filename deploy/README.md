@@ -50,13 +50,16 @@ The script will:
 
 ### Cost
 
-| Component                      | Size         | Monthly     |
-| ------------------------------ | ------------ | ----------- |
-| App Platform (API + Dashboard) | basic-s x2   | ~$12        |
-| PostgreSQL (managed)           | 1 vCPU / 1GB | ~$15        |
-| Redis/Valkey (managed)         | 1 vCPU / 1GB | ~$15        |
-| Runner Droplet                 | 1 vCPU / 2GB | ~$12        |
-| **Total**                      |              | **~$54/mo** |
+| Component                    | Size                              | Monthly       |
+| ---------------------------- | --------------------------------- | ------------- |
+| App Platform: API            | `apps-s-1vcpu-2gb` (1 vCPU, 2 GB) | $25.00        |
+| App Platform: Dashboard      | `apps-s-1vcpu-2gb` (1 vCPU, 2 GB) | $25.00        |
+| PostgreSQL (managed, 1 node) | `db-s-1vcpu-1gb`                  | $15.15        |
+| Valkey (managed, 1 node)     | `db-s-1vcpu-1gb`                  | $15.00        |
+| Runner Droplet               | `s-1vcpu-2gb`                     | $12.00        |
+| **Total**                    |                                   | **$92.15/mo** |
+
+Prices from DigitalOcean's catalogue (`doctl apps tier instance-size list`, `doctl compute size list`), checked 2026-12-03; they exclude bandwidth overage and backups. The App Platform services can autoscale: each extra API instance adds $25/mo. The older `basic-s` size ($20) is marked for deprecation by DigitalOcean and can't run more than one instance.
 
 ### Architecture
 

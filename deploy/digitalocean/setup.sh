@@ -195,7 +195,7 @@ services:
     dockerfile_path: docker/Dockerfile.api
     http_port: 3000
     instance_count: 1
-    instance_size_slug: basic-s
+    instance_size_slug: apps-s-1vcpu-2gb
     health_check:
       http_path: /health
     routes:
@@ -253,7 +253,7 @@ services:
     dockerfile_path: docker/Dockerfile.dashboard
     http_port: 3001
     instance_count: 1
-    instance_size_slug: basic-s
+    instance_size_slug: apps-s-1vcpu-2gb
     routes:
       - path: /dashboard
     envs:
