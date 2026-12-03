@@ -30,6 +30,8 @@ export interface Config {
   allowedImagePrefixes: string;
   // IMAGE_OWNER_PREFIX: per-user namespace template ({userId}, {username}).
   imageOwnerPrefix: string;
+  // WEBHOOK_ALLOW_PRIVATE_CIDRS: opt-in private ranges webhooks may reach.
+  webhookAllowPrivateCidrs: string;
 
   // Container defaults
   defaultMemoryMb: number;
@@ -135,6 +137,7 @@ export const config: Config = {
 
   allowedImagePrefixes: env('ALLOWED_IMAGE_PREFIXES', ''),
   imageOwnerPrefix: env('IMAGE_OWNER_PREFIX', ''),
+  webhookAllowPrivateCidrs: env('WEBHOOK_ALLOW_PRIVATE_CIDRS', ''),
 
   defaultMemoryMb: envInt('DEFAULT_MEMORY_MB', 1024),
   defaultTimeoutSecs: envInt('DEFAULT_TIMEOUT_SECS', 3600),

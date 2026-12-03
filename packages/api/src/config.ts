@@ -60,6 +60,8 @@ export interface Config {
   allowedImagePrefixes: string;
   /** IMAGE_OWNER_PREFIX: per-user namespace template ({userId}, {username}). */
   imageOwnerPrefix: string;
+  /** WEBHOOK_ALLOW_PRIVATE_CIDRS: opt-in private ranges webhooks may reach. */
+  webhookAllowPrivateCidrs: string;
   /**
    * IMAGE_REGISTRY, as given to runners: identifies the runner's fallback
    * image `<IMAGE_REGISTRY>/actor-<name>` for actors without an image.
@@ -184,5 +186,6 @@ export const config: Config = {
 
   allowedImagePrefixes: envOptional('ALLOWED_IMAGE_PREFIXES') ?? '',
   imageOwnerPrefix: envOptional('IMAGE_OWNER_PREFIX') ?? '',
+  webhookAllowPrivateCidrs: envOptional('WEBHOOK_ALLOW_PRIVATE_CIDRS') ?? '',
   imageRegistry: envOptional('IMAGE_REGISTRY') ?? '',
 };
