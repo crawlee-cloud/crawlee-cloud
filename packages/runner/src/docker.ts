@@ -788,44 +788,104 @@ async function pullImage(
 }
 
 /**
- * Platform-set variables that actor env (actor.json / default run options)
- * and runtime env (`crc call -e`, run-start `envVars`) may override. These
- * only tune the actor's own behaviour; everything else the platform sets
- * is identity, credentials or limits.
+ * APIFY_* variables that actor env (actor.json / default run options) and
+ * runtime env (`crc call -e`, run-start `envVars`) may set. They only tune
+ * the SDK's own behaviour; every other APIFY_* variable is identity,
+ * credentials, URLs or limits and stays the platform's.
  * - APIFY_HEADLESS: documented as a user knob (docs/runner.md).
  * - APIFY_PROXY_*: per-actor proxy credentials predate the three-tier
  *   proxy resolution and are still set this way.
- * - APIFY_LOG_LEVEL: not set by the platform; listed so the APIFY_* deny
- *   rule below doesn't strip the SDK's standard log-level knob.
+ * - The rest are the SDK's standard settings (@apify/consts APIFY_ENV_VARS)
+ *   that Apify lets actor authors set: browser path, logging, state
+ *   persistence, Xvfb, purge, input-secret decryption, warnings.
  */
 export const USER_OVERRIDABLE_PLATFORM_ENV: ReadonlySet<string> = new Set([
   'APIFY_HEADLESS',
   'APIFY_LOG_LEVEL',
+  'APIFY_LOG_FORMAT',
   'APIFY_PROXY_PASSWORD',
   'APIFY_PROXY_HOSTNAME',
   'APIFY_PROXY_PORT',
+  'APIFY_CHROME_EXECUTABLE_PATH',
+  'APIFY_XVFB',
+  'APIFY_PERSIST_STATE_INTERVAL_MILLIS',
+  'APIFY_SYSTEM_INFO_INTERVAL_MILLIS',
+  'APIFY_PURGE_ON_START',
+  'APIFY_LOCAL_STORAGE_DIR',
+  'APIFY_DISABLE_OUTDATED_WARNING',
+  'APIFY_SDK_LATEST_VERSION',
+  'APIFY_INPUT_SECRETS_PRIVATE_KEY_FILE',
+  'APIFY_INPUT_SECRETS_PRIVATE_KEY_PASSPHRASE',
+  'APIFY_METAMORPH_AFTER_SLEEP_MILLIS',
 ]);
 
 /**
- * Crawlee-prefixed aliases of values the platform controls. Other CRAWLEE_*
- * variables are crawler tuning (log level, concurrency, ...) and pass.
+ * Aliases of values the platform controls that it doesn't set itself.
+ * Newer SDKs read ACTOR_* before the APIFY_* names (@apify/consts
+ * ACTOR_ENV_VARS), so these would silently replace the run ID, storages,
+ * limits or URLs. ACTOR_* isn't denied by prefix: it's a common prefix for
+ * actors' own settings. Other CRAWLEE_* variables are crawler tuning.
  */
-const RESERVED_CRAWLEE_ENV: ReadonlySet<string> = new Set([
+const RESERVED_ALIAS_ENV: ReadonlySet<string> = new Set([
   'CRAWLEE_STORAGE_DIR',
   'CRAWLEE_DEFAULT_DATASET_ID',
   'CRAWLEE_DEFAULT_KEY_VALUE_STORE_ID',
   'CRAWLEE_DEFAULT_REQUEST_QUEUE_ID',
   'CRAWLEE_MEMORY_MBYTES',
+  'ACTOR_ID',
+  'ACTOR_RUN_ID',
+  'ACTOR_TASK_ID',
+  'ACTOR_BUILD_ID',
+  'ACTOR_BUILD_NUMBER',
+  'ACTOR_BUILD_TAGS',
+  'ACTOR_FULL_NAME',
+  'ACTOR_DEFAULT_DATASET_ID',
+  'ACTOR_DEFAULT_KEY_VALUE_STORE_ID',
+  'ACTOR_DEFAULT_REQUEST_QUEUE_ID',
+  'ACTOR_STORAGES_JSON',
+  'ACTOR_INPUT_KEY',
+  'ACTOR_MEMORY_MBYTES',
+  'ACTOR_TIMEOUT_AT',
+  'ACTOR_STARTED_AT',
+  'ACTOR_EVENTS_WEBSOCKET_URL',
+  'ACTOR_WEB_SERVER_PORT',
+  'ACTOR_WEB_SERVER_URL',
+  'ACTOR_STANDBY_PORT',
+  'ACTOR_STANDBY_URL',
+  'ACTOR_MAX_PAID_DATASET_ITEMS',
+  'ACTOR_MAX_TOTAL_CHARGE_USD',
+  'ACTOR_PERMISSION_LEVEL',
+  'ACTOR_MCP_CONNECTOR_BASE_URL',
 ]);
 
 /**
- * Whether a variable is reserved for the platform: every APIFY_* variable
- * except USER_OVERRIDABLE_PLATFORM_ENV, plus the Crawlee aliases above.
- * Deny-by-prefix so new platform variables are protected by default.
+ * The ACTOR_* twin of a platform APIFY_* variable: APIFY_ACTOR_RUN_ID →
+ * ACTOR_RUN_ID, APIFY_DEFAULT_DATASET_ID → ACTOR_DEFAULT_DATASET_ID.
  */
-export function isReservedPlatformEnvKey(key: string): boolean {
+function actorTwin(key: string): string | null {
+  if (key.startsWith('APIFY_ACTOR_')) return key.slice('APIFY_'.length);
+  if (key.startsWith('APIFY_')) return `ACTOR_${key.slice('APIFY_'.length)}`;
+  return null;
+}
+
+/**
+ * Whether a variable is reserved for the platform: every APIFY_* variable
+ * except USER_OVERRIDABLE_PLATFORM_ENV (deny-by-prefix, so new platform
+ * variables are protected by default), the aliases above, and — given the
+ * platform env of a run — every variable the platform sets plus its
+ * ACTOR_* twin.
+ */
+export function isReservedPlatformEnvKey(
+  key: string,
+  platformEnv: Record<string, string> = {}
+): boolean {
   if (USER_OVERRIDABLE_PLATFORM_ENV.has(key)) return false;
-  return key.startsWith('APIFY_') || RESERVED_CRAWLEE_ENV.has(key);
+  if (key.startsWith('APIFY_') || RESERVED_ALIAS_ENV.has(key)) return true;
+  for (const platformKey of Object.keys(platformEnv)) {
+    if (USER_OVERRIDABLE_PLATFORM_ENV.has(platformKey)) continue;
+    if (platformKey === key || actorTwin(platformKey) === key) return true;
+  }
+  return false;
 }
 
 /**
@@ -843,7 +903,7 @@ export function mergeActorEnv(
   const userEnv: Record<string, string> = {};
   for (const layer of [actorEnv, runtimeEnv]) {
     for (const [key, value] of Object.entries(layer)) {
-      if (isReservedPlatformEnvKey(key)) {
+      if (isReservedPlatformEnvKey(key, platformEnv)) {
         blocked.add(key);
       } else {
         userEnv[key] = value;

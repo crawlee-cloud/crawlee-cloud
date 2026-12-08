@@ -153,6 +153,49 @@ describe('mergeActorEnv — reserved platform variables', () => {
     expect(blocked).toEqual([]);
   });
 
+  it("passes the SDK's standard settings through (browser path, persistence, Xvfb, …)", () => {
+    const settings = {
+      APIFY_CHROME_EXECUTABLE_PATH: '/usr/bin/chromium',
+      APIFY_PERSIST_STATE_INTERVAL_MILLIS: '30000',
+      APIFY_PURGE_ON_START: '0',
+      APIFY_XVFB: '1',
+      APIFY_DISABLE_OUTDATED_WARNING: '1',
+      APIFY_LOG_FORMAT: 'json',
+    };
+    const { env, blocked } = mergeActorEnv(buildActorEnv(BASE), settings, {});
+    expect(env).toMatchObject(settings);
+    expect(blocked).toEqual([]);
+  });
+
+  it('reserves the ACTOR_* aliases newer SDKs read before the APIFY_* names', () => {
+    const platform = buildActorEnv(BASE);
+    const { env, blocked } = mergeActorEnv(
+      platform,
+      {
+        ACTOR_RUN_ID: 'spoofed',
+        ACTOR_DEFAULT_DATASET_ID: 'other-ds',
+        ACTOR_EVENTS_WEBSOCKET_URL: 'ws://evil',
+        ACTOR_MEMORY_MBYTES: '99999',
+      },
+      { ACTOR_TIMEOUT_AT: '2099-01-01T00:00:00Z', ACTOR_CONTAINER_URL: 'http://x' }
+    );
+    expect(blocked.sort()).toEqual([
+      'ACTOR_CONTAINER_URL',
+      'ACTOR_DEFAULT_DATASET_ID',
+      'ACTOR_EVENTS_WEBSOCKET_URL',
+      'ACTOR_MEMORY_MBYTES',
+      'ACTOR_RUN_ID',
+      'ACTOR_TIMEOUT_AT',
+    ]);
+    expect(env.ACTOR_RUN_ID).toBeUndefined();
+  });
+
+  it("leaves actors' own ACTOR_* settings alone", () => {
+    const { env, blocked } = mergeActorEnv(buildActorEnv(BASE), { ACTOR_MODE: 'fast' }, {});
+    expect(env.ACTOR_MODE).toBe('fast');
+    expect(blocked).toEqual([]);
+  });
+
   it('reserves every variable the platform sets except the allowlist', () => {
     const full = buildActorEnv({
       ...BASE,
@@ -165,6 +208,8 @@ describe('mergeActorEnv — reserved platform variables', () => {
         true
       );
     }
+    // Including any variable the platform sets that has no reserved prefix.
+    expect(isReservedPlatformEnvKey('SOME_PLATFORM_VAR', { SOME_PLATFORM_VAR: '1' })).toBe(true);
   });
 });
 

@@ -126,7 +126,11 @@ The Runner injects these variables into Actor containers:
 | `APIFY_PROXY_HOSTNAME`             | Proxy hostname — only set when configured                                                            |
 | `APIFY_PROXY_PORT`                 | Proxy port — only set when configured                                                                |
 
-Environment variables are merged in order: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag), except for variables reserved for the platform. Actor and runtime env can't set any `APIFY_*` variable, nor `CRAWLEE_STORAGE_DIR`, `CRAWLEE_DEFAULT_DATASET_ID`, `CRAWLEE_DEFAULT_KEY_VALUE_STORE_ID`, `CRAWLEE_DEFAULT_REQUEST_QUEUE_ID` or `CRAWLEE_MEMORY_MBYTES`; such variables are dropped and listed in a `WARN` line of the run log. The exceptions, which users may set, are `APIFY_HEADLESS`, `APIFY_LOG_LEVEL`, `APIFY_PROXY_PASSWORD`, `APIFY_PROXY_HOSTNAME` and `APIFY_PROXY_PORT`. Other `CRAWLEE_*` variables pass through.
+Environment variables are merged in order: base env < actor env (from actor.json) < runtime env (from CLI `-e` flag), except for variables reserved for the platform. Such variables are dropped and listed in a `WARN` line of the run log. Reserved are:
+
+- every `APIFY_*` variable, except the SDK settings users may set: `APIFY_HEADLESS`, `APIFY_LOG_LEVEL`, `APIFY_LOG_FORMAT`, `APIFY_PROXY_PASSWORD`, `APIFY_PROXY_HOSTNAME`, `APIFY_PROXY_PORT`, `APIFY_CHROME_EXECUTABLE_PATH`, `APIFY_XVFB`, `APIFY_PERSIST_STATE_INTERVAL_MILLIS`, `APIFY_SYSTEM_INFO_INTERVAL_MILLIS`, `APIFY_PURGE_ON_START`, `APIFY_LOCAL_STORAGE_DIR`, `APIFY_DISABLE_OUTDATED_WARNING`, `APIFY_SDK_LATEST_VERSION`, `APIFY_INPUT_SECRETS_PRIVATE_KEY_FILE`, `APIFY_INPUT_SECRETS_PRIVATE_KEY_PASSPHRASE` and `APIFY_METAMORPH_AFTER_SLEEP_MILLIS`;
+- the `ACTOR_*` names newer SDKs read before the `APIFY_*` ones for identity, storages, limits and URLs (`ACTOR_RUN_ID`, `ACTOR_DEFAULT_DATASET_ID`, `ACTOR_MEMORY_MBYTES`, `ACTOR_TIMEOUT_AT`, `ACTOR_EVENTS_WEBSOCKET_URL`, …), and the `ACTOR_*` twin of anything the platform sets. Other `ACTOR_*` variables (an actor's own settings) pass through;
+- `CRAWLEE_STORAGE_DIR`, `CRAWLEE_DEFAULT_DATASET_ID`, `CRAWLEE_DEFAULT_KEY_VALUE_STORE_ID`, `CRAWLEE_DEFAULT_REQUEST_QUEUE_ID` and `CRAWLEE_MEMORY_MBYTES`. Other `CRAWLEE_*` variables pass through.
 
 ---
 
