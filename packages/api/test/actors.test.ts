@@ -861,6 +861,37 @@ describe('Actor Routes', () => {
       expect(sql).toContain('INSERT INTO actor_builds');
     });
 
+    it('a dashboard save of the same image (no digest) after a pinned push records no build', async () => {
+      // The dashboard sends the fetched options back, which never carry the pin.
+      const dro = { image: IMAGE, memoryMbytes: 2048 };
+      const row = createActorRow({ default_run_options: dro });
+      mockQuery
+        .mockResolvedValueOnce({ rows: [row] }) // resolveActor
+        .mockResolvedValueOnce({ rows: [row] }) // UPDATE actors
+        .mockResolvedValueOnce({ rows: [{ default_run_options: dro }] }) // actor row lock
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              id: 'build-1',
+              image_name: IMAGE,
+              image_digest: `sha256:${'0'.repeat(64)}`,
+              version_id: null,
+            },
+          ],
+        })
+        .mockResolvedValue({ rows: [] });
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/acts/actor-1',
+        payload: { defaultRunOptions: dro },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const sqls = mockQuery.mock.calls.map(([sql]) => String(sql));
+      expect(sqls.some((sql) => sql.includes('INSERT INTO actor_builds'))).toBe(false);
+    });
+
     it('rejects a malformed imageDigest / imageId', () => {
       for (const bad of ['sha256:xyz', 'md5:abc', `sha256:${'A'.repeat(64)}`]) {
         expect(

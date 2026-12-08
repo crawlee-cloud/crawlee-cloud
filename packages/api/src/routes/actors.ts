@@ -212,8 +212,11 @@ async function recordBuildIfNew(
         ? true
         : (last?.version_id ?? null) === versionId;
     // A re-push of the same tag with different content (new digest) is a
-    // new build; an older CLI that reports no digest keeps the old dedup.
-    const digestMatches = (last?.image_digest ?? null) === imageDigest;
+    // new build. A write that reports no digest (older CLI, dashboard save
+    // of the same image) can't tell, so it keeps the name-only dedup —
+    // otherwise every dashboard save after a pinned push recorded a
+    // phantom build. (Only the dedup: the pin itself is not carried over.)
+    const digestMatches = imageDigest === null || (last?.image_digest ?? null) === imageDigest;
     if (last && last.image_name === imageName && digestMatches && versionMatches) {
       if (definitionJson !== null) {
         // Keys missing from the request come from the row itself, or, if it
