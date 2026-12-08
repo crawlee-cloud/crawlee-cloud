@@ -94,4 +94,4 @@ jobs:
           API_SECRET: integration-test-secret-at-least-32-characters
           CORS_ORIGINS: http://localhost:3000
           NODE_ENV: test
-        run: npx vitest run --config vitest.integration.config.ts
+        run: npm run test:integration --workspace=@crawlee-cloud/api
