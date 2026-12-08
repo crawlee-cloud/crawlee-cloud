@@ -98,8 +98,8 @@ databases:
     cluster_name: crawlee-cloud-db
     version: '16'
 
-  - engine: REDIS
+  - engine: VALKEY
     name: redis
     production: true
     cluster_name: crawlee-cloud-redis
-    version: '7'
+    version: '8'
