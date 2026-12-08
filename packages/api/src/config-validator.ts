@@ -10,6 +10,8 @@
 
 import { config } from './config.js';
 import constants from './security-constants.json' with { type: 'json' };
+import { parsePrivateAllowlist } from './lib/safe-http.js';
+import { imageOwnerPrefixProblem } from './lib/image-policy.js';
 
 const WEAK_SECRETS: string[] = constants.weakSecrets;
 const INSECURE_DB_PASSWORDS: string[] = constants.insecureDbPasswords;
@@ -122,5 +124,26 @@ export function enforceSecurityConfig(): void {
 
   if (result.warnings.length === 0 && result.valid) {
     console.log('[OK] Security configuration validated');
+  }
+}
+
+/**
+ * Settings that are wrong rather than insecure: refuse to start in every
+ * environment, since the API would otherwise run and fail later on each
+ * webhook delivery or image check. KEEP-IN-SYNC with the runner's
+ * assertPlatformConfig() (packages/runner/src/startup-checks.ts).
+ */
+export function assertPlatformConfig(): void {
+  const problems: string[] = [];
+  try {
+    parsePrivateAllowlist(config.webhookAllowPrivateCidrs);
+  } catch (err) {
+    problems.push(`WEBHOOK_ALLOW_PRIVATE_CIDRS: ${(err as Error).message}`);
+  }
+  const prefixProblem = imageOwnerPrefixProblem(config.imageOwnerPrefix);
+  if (prefixProblem) problems.push(prefixProblem);
+  if (problems.length > 0) {
+    for (const problem of problems) console.error(`[CONFIG ERROR] ${problem}`);
+    throw new Error(`Invalid configuration: ${problems.join('; ')}`);
   }
 }

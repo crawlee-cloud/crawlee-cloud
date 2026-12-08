@@ -21,7 +21,7 @@ import { getAvailableMemoryMb, getDiskUsageRatio } from './heartbeat.js';
 import { logClientErrors, logPoolErrors } from './client-errors.js';
 import { applyWebhookTemplate } from './webhook-template.js';
 import { resolveProxy, type ResolvedProxy } from './proxy-resolver.js';
-import { mintRunToken, revokeRunTokens, waitForRunTokensTable } from './run-token.js';
+import { mintRunToken, revokeRunTokens, waitForPlatformSchema } from './run-token.js';
 import { resolveRunImage } from './image-guard.js';
 import {
   parsePrivateAllowlist,
@@ -186,9 +186,9 @@ export async function initJobQueue(): Promise<void> {
 
   redis = logClientErrors(new Redis(config.redisUrl), 'redis');
 
-  // Containers authenticate with per-run tokens; don't claim anything
-  // until the API's migration has created their table.
-  await waitForRunTokensTable(pool);
+  // Don't claim anything until the API's migration has created the run
+  // token and image ownership tables (both checks fail closed).
+  await waitForPlatformSchema(pool);
 
   // Fetch runner API key from Redis (created by API's setupAdminUser)
   runnerApiKey = await redis.get(RUNNER_API_KEY_REDIS_KEY);

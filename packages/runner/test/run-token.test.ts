@@ -7,7 +7,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import {
-  waitForRunTokensTable,
+  waitForPlatformSchema,
   mintRunToken,
   revokeRunTokens,
   RUN_TOKEN_PREFIX,
@@ -74,12 +74,13 @@ describe('revokeRunTokens', () => {
   });
 });
 
-describe('waitForRunTokensTable', () => {
-  it('returns at once when the table exists', async () => {
+describe('waitForPlatformSchema', () => {
+  it('returns at once when the tables exist', async () => {
     const query = vi.fn().mockResolvedValue({ rows: [{ exists: true }] });
-    await waitForRunTokensTable({ query } as unknown as pg.Pool, { intervalMs: 1 });
+    await waitForPlatformSchema({ query } as unknown as pg.Pool, { intervalMs: 1 });
     expect(query).toHaveBeenCalledTimes(1);
     expect(query.mock.calls[0][0]).toMatch(/to_regclass\('run_tokens'\)/);
+    expect(query.mock.calls[0][0]).toMatch(/to_regclass\('image_repository_owners'\)/);
   });
 
   it('waits (instead of failing runs) until the API has migrated', async () => {
@@ -89,7 +90,7 @@ describe('waitForRunTokensTable', () => {
       .mockRejectedValueOnce(new Error('connection refused'))
       .mockResolvedValueOnce({ rows: [{ exists: true }] });
     const log = vi.fn();
-    await waitForRunTokensTable({ query } as unknown as pg.Pool, { intervalMs: 1, log });
+    await waitForPlatformSchema({ query } as unknown as pg.Pool, { intervalMs: 1, log });
     expect(query).toHaveBeenCalledTimes(3);
     expect(log).toHaveBeenCalled();
   });

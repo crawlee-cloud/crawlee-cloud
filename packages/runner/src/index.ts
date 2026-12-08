@@ -26,8 +26,15 @@ import {
 } from './queue.js';
 import { startHeartbeat, stopHeartbeat } from './heartbeat.js';
 import { logClientErrors } from './client-errors.js';
+import { platformConfigProblems } from './startup-checks.js';
 
 async function main() {
+  const configProblems = platformConfigProblems(config);
+  if (configProblems.length > 0) {
+    for (const problem of configProblems) console.error(`[CONFIG ERROR] ${problem}`);
+    process.exit(1);
+  }
+
   console.log('='.repeat(60));
   console.log('Crawlee Platform Runner');
   console.log('='.repeat(60));

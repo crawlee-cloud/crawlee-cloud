@@ -68,12 +68,15 @@ export async function revokeRunTokens(db: Pick<pg.Pool, 'query'>, runId: string)
 }
 
 /**
- * Block until the run_tokens table exists. A runner deployed ahead of the
- * API's migration would otherwise fail every run it claims (minting fails
- * closed), draining the READY queue into FAILED. Waiting before the first
- * claim leaves those runs READY for when the schema is in place.
+ * Block until the tables the runner needs before claiming a run exist:
+ * run_tokens (minting fails closed without it) and image_repository_owners
+ * (the image check fails closed without it — created by a separate step,
+ * migrateImageOwnership, which can fail on its own). A runner deployed
+ * ahead of the API's migration would otherwise fail every run it claims,
+ * draining the READY queue into FAILED. Waiting before the first claim
+ * leaves those runs READY for when the schema is in place.
  */
-export async function waitForRunTokensTable(
+export async function waitForPlatformSchema(
   db: Pick<pg.Pool, 'query'>,
   options: { intervalMs?: number; log?: (message: string) => void } = {}
 ): Promise<void> {
@@ -82,16 +85,17 @@ export async function waitForRunTokensTable(
   for (let attempt = 1; ; attempt++) {
     try {
       const result = await db.query<{ exists: boolean }>(
-        `SELECT to_regclass('run_tokens') IS NOT NULL AS exists`
+        `SELECT to_regclass('run_tokens') IS NOT NULL
+            AND to_regclass('image_repository_owners') IS NOT NULL AS exists`
       );
       if (result.rows[0]?.exists) return;
       if (attempt === 1 || attempt % 12 === 0) {
         log(
-          '[Runner] Waiting for the run_tokens table — run the API migrations (npm run db:migrate). No runs are claimed until it exists.'
+          '[Runner] Waiting for the run_tokens and image_repository_owners tables — run the API migrations (npm run db:migrate). No runs are claimed until they exist.'
         );
       }
     } catch (err) {
-      log(`[Runner] Could not check for the run_tokens table: ${(err as Error).message}`);
+      log(`[Runner] Could not check the database schema: ${(err as Error).message}`);
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }

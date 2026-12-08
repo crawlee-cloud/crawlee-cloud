@@ -16,10 +16,16 @@ const mockConfig = vi.hoisted(() => ({
   s3AccessKey: 'real-access-key',
   s3SecretKey: 'real-secret-key',
   corsOrigins: 'https://app.example.com',
+  webhookAllowPrivateCidrs: '',
+  imageOwnerPrefix: '',
 }));
 vi.mock('../src/config.js', () => ({ config: mockConfig }));
 
-import { validateSecurityConfig, enforceSecurityConfig } from '../src/config-validator.js';
+import {
+  validateSecurityConfig,
+  enforceSecurityConfig,
+  assertPlatformConfig,
+} from '../src/config-validator.js';
 
 const ORIGINAL_PROXY_KEY = process.env.PROXY_ENCRYPTION_KEY;
 
@@ -155,4 +161,28 @@ describe('DigitalOcean one-click placeholders', () => {
       expect(() => enforceSecurityConfig()).toThrow(/Cannot start in production/);
     }
   );
+});
+
+describe('assertPlatformConfig', () => {
+  afterEach(() => {
+    mockConfig.webhookAllowPrivateCidrs = '';
+    mockConfig.imageOwnerPrefix = '';
+    vi.restoreAllMocks();
+  });
+
+  it('passes with defaults and valid values', () => {
+    expect(() => assertPlatformConfig()).not.toThrow();
+    mockConfig.webhookAllowPrivateCidrs = '172.18.0.0/16';
+    mockConfig.imageOwnerPrefix = 'ghcr.io/org/{username}';
+    expect(() => assertPlatformConfig()).not.toThrow();
+  });
+
+  it('refuses to start (in any environment) on a bad CIDR or owner-prefix template', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockConfig.webhookAllowPrivateCidrs = '10.0.0.0/4';
+    expect(() => assertPlatformConfig()).toThrow(/WEBHOOK_ALLOW_PRIVATE_CIDRS/);
+    mockConfig.webhookAllowPrivateCidrs = '';
+    mockConfig.imageOwnerPrefix = 'ghcr.io/org/{userId}';
+    expect(() => assertPlatformConfig()).toThrow(/\{userId\}/);
+  });
 });

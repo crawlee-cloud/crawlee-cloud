@@ -161,6 +161,26 @@ export const RESERVED_NAMESPACE_USERNAMES: ReadonlySet<string> = new Set([
   'library',
 ]);
 
+/**
+ * Why an IMAGE_OWNER_PREFIX template can't be used, or null if it can (or
+ * is empty). It must contain `{username}`: usernames are lowercase slugs
+ * that are always valid repository path components. `{userId}` is refused:
+ * user IDs are case-sensitive (repositories are lowercase, so two IDs could
+ * share a namespace) and may start or end with `-`/`_`, which no
+ * repository can. A template without a placeholder would give every user
+ * the same namespace. Checked at startup by the API and the runner.
+ */
+export function imageOwnerPrefixProblem(template: string): string | null {
+  if (!template.trim()) return null;
+  if (template.includes('{userId}')) {
+    return 'IMAGE_OWNER_PREFIX must not use {userId} (user IDs are case-sensitive and not always valid repository names); use {username}';
+  }
+  if (!template.includes('{username}')) {
+    return 'IMAGE_OWNER_PREFIX must contain {username}; without it every user gets the same namespace';
+  }
+  return null;
+}
+
 /** The caller's namespace prefix from an IMAGE_OWNER_PREFIX template. */
 export function expandOwnerPrefix(
   template: string,

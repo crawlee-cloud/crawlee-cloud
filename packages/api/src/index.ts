@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import { config } from './config.js';
 import { API_BODY_LIMIT, configureHttp } from './http-setup.js';
-import { enforceSecurityConfig } from './config-validator.js';
+import { enforceSecurityConfig, assertPlatformConfig } from './config-validator.js';
 import { initDatabase } from './db/index.js';
 import { initS3 } from './storage/s3.js';
 import { initRedis } from './storage/redis.js';
@@ -21,6 +21,7 @@ import { MAX_PARAM_LENGTH } from './lib/resolve-actor.js';
 
 // Validate security configuration at startup
 enforceSecurityConfig();
+assertPlatformConfig();
 
 const app = Fastify({
   // Redact secret-bearing query params (?envVars=, ?webhooks=) from request logs.
