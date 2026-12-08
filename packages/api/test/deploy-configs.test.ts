@@ -43,6 +43,32 @@ describe('DigitalOcean app specs', () => {
       );
     }
   );
+
+  // The one-click template, the declarative spec and the spec setup.sh writes
+  // must deploy the same sizes and cache engine, or the README cost table is
+  // wrong for whichever path drifted.
+  const specs = {
+    '.do/deploy.template.yaml': () => read('.do/deploy.template.yaml'),
+    'deploy/digitalocean/app.yaml': () => read('deploy/digitalocean/app.yaml'),
+    'setup.sh app spec': () => heredoc(read('deploy/digitalocean/setup.sh'), '<<SPEC\n', 'SPEC'),
+  };
+
+  it.each(Object.keys(specs))('%s sizes every service apps-s-1vcpu-2gb', (name) => {
+    const slugs = [
+      ...specs[name as keyof typeof specs]().matchAll(/instance_size_slug: (\S+)/g),
+    ].map((m) => m[1]);
+    expect(slugs).toEqual(['apps-s-1vcpu-2gb', 'apps-s-1vcpu-2gb']);
+  });
+
+  it.each(['.do/deploy.template.yaml', 'deploy/digitalocean/app.yaml'])(
+    '%s binds the cache as Valkey 8, matching the cluster setup.sh creates',
+    (file) => {
+      const spec = read(file);
+      expect(spec).not.toMatch(/engine: REDIS/);
+      expect(spec).toMatch(/- engine: VALKEY\n(?:\s+\w+: .*\n)*?\s+version: '8'/);
+      expect(read('deploy/digitalocean/setup.sh')).toMatch(/--engine valkey .*\n.*--version 8/);
+    }
+  );
 });
 
 describe('deploy/digitalocean/setup.sh', () => {

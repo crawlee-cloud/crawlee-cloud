@@ -18,9 +18,9 @@ Choose your deployment method:
 
 > **DigitalOcean:** the deploy form asks for two secrets the API will not start without: `API_SECRET` (32 or more characters) and `PROXY_ENCRYPTION_KEY` (exactly 64 hex characters; generate one with `openssl rand -hex 32`). Keep the `PROXY_ENCRYPTION_KEY` value: the Runner in Step 2 needs the same one.
 
-**Step 2:** Connect a Runner on a $5 VPS so Actors can execute. See [Connecting a Runner](#connecting-a-runner-required-for-paas-deployments) below.
+**Step 2:** Connect a Runner on a small VPS (the template uses a $12/mo 2 GB Droplet) so Actors can execute. See [Connecting a Runner](#connecting-a-runner-required-for-paas-deployments) below.
 
-> **Why two steps?** The Runner needs Docker socket access to spawn Actor containers, which PaaS platforms don't provide. A cheap VPS ($5/month) handles this perfectly.
+> **Why two steps?** The Runner needs Docker socket access to spawn Actor containers, which PaaS platforms don't provide. A small VPS (2 GB RAM, about $12/month) handles this.
 
 ## DigitalOcean (Automated Full Stack)
 
@@ -50,13 +50,17 @@ The script will:
 
 ### Cost
 
-| Component                      | Size         | Monthly     |
-| ------------------------------ | ------------ | ----------- |
-| App Platform (API + Dashboard) | basic-s x2   | ~$12        |
-| PostgreSQL (managed)           | 1 vCPU / 1GB | ~$15        |
-| Redis/Valkey (managed)         | 1 vCPU / 1GB | ~$15        |
-| Runner Droplet                 | 1 vCPU / 2GB | ~$12        |
-| **Total**                      |              | **~$54/mo** |
+| Component                    | Size                              | Monthly       |
+| ---------------------------- | --------------------------------- | ------------- |
+| App Platform: API            | `apps-s-1vcpu-2gb` (1 vCPU, 2 GB) | $25.00        |
+| App Platform: Dashboard      | `apps-s-1vcpu-2gb` (1 vCPU, 2 GB) | $25.00        |
+| PostgreSQL (managed, 1 node) | `db-s-1vcpu-1gb`                  | $15.15        |
+| Valkey (managed, 1 node)     | `db-s-1vcpu-1gb`                  | $15.00        |
+| Runner Droplet               | `s-1vcpu-2gb`                     | $12.00        |
+| Spaces (S3 object storage)   | 250 GB included                   | $5.00         |
+| **Total**                    |                                   | **$97.15/mo** |
+
+Prices from DigitalOcean's catalogue (`doctl apps tier instance-size list`, `doctl compute size list`), checked 2026-12-03; they exclude bandwidth overage and backups. The App Platform services can autoscale: each extra API instance adds $25/mo. The older `basic-s` size ($20) is marked for deprecation by DigitalOcean and can't run more than one instance. DigitalOcean's catalogue flags every current `apps-*` size as `feature_preview`; that is the current lineup, not an opt-in beta. To use another size (for example `apps-s-1vcpu-1gb` at $12 for the lightly used dashboard), change `instance_size_slug` for the service in all three specs: `.do/deploy.template.yaml` (api and dashboard), `deploy/digitalocean/app.yaml` (api and dashboard) and the spec in `deploy/digitalocean/setup.sh` (api and dashboard). `packages/api/test/deploy-configs.test.ts` pins the sizes in this table, so update it and the table with them.
 
 ### Architecture
 
@@ -151,7 +155,7 @@ cd /opt/crawlee-cloud && git pull && cd deploy/vps \
 
 ## Connecting a Runner (required for PaaS deployments)
 
-PaaS platforms (Railway, Render, DO) can't run Actors because they don't provide Docker socket access. You need a separate Runner on a cheap VPS ($5/month DigitalOcean Droplet or Hetzner server is enough).
+PaaS platforms (Railway, Render, DO) can't run Actors because they don't provide Docker socket access. You need a separate Runner on a small VPS (a 2 GB DigitalOcean Droplet at $12/month or a comparable Hetzner server is enough).
 
 ### What you need from your PaaS deployment
 
