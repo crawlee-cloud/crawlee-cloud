@@ -17,9 +17,15 @@
  *   - its row exists (the runner deletes it when the container is gone;
  *     revokeRunTokens() does the same for API callers),
  *   - expires_at is in the future (run timeout + grace, set at mint),
- *   - its run is RUNNING — so abort, Actor.fail() via PUT, the scaler's
- *     zombie reaper and normal completion all end it immediately, even if
- *     the runner died before revoking.
+ *   - its run is RUNNING — so Actor.fail() via PUT, the scaler's zombie
+ *     reaper and normal completion end it immediately, even if the runner
+ *     died before revoking — or was ABORTED less than
+ *     RUN_TOKEN_ABORT_GRACE_SECS ago. An abort stops the container with
+ *     SIGTERM and a 10 s grace (stopRun in the runner), and the SDK uses
+ *     that time to persist state and flush pushData; refusing its token at
+ *     once lost those writes. The runner revokes the token as soon as the
+ *     container is gone, so the window is normally the container's own
+ *     shutdown; the cap only bounds it if the runner died.
  *
  * Validation is one indexed query per request and is never cached, so
  * revocation and status changes take effect on the next request on every
@@ -37,6 +43,12 @@ export function hashRunToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
+/**
+ * How long after an abort the run's token keeps working, so the actor can
+ * finish its shutdown writes. Longer than the runner's 10 s stop grace.
+ */
+export const RUN_TOKEN_ABORT_GRACE_SECS = 30;
+
 /** Owner and run of a currently valid run token, or null. */
 export async function validateRunToken(
   token: string
@@ -47,8 +59,10 @@ export async function validateRunToken(
        JOIN runs r ON r.id = t.run_id
       WHERE t.token_sha256 = $1
         AND t.expires_at > NOW()
-        AND r.status = 'RUNNING'`,
-    [hashRunToken(token)]
+        AND (r.status = 'RUNNING'
+             OR (r.status = 'ABORTED'
+                 AND r.finished_at > NOW() - make_interval(secs => $2)))`,
+    [hashRunToken(token), RUN_TOKEN_ABORT_GRACE_SECS]
   );
   const row = result.rows[0];
   return row ? { userId: row.user_id, runId: row.run_id } : null;

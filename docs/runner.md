@@ -63,7 +63,7 @@ The runner authenticates with the API server using an auto-provisioned API key:
 3. On initialization, the runner fetches the key from Redis and uses it for its own API calls (crawler-stats ingest, failure-log archive).
 4. If the runner starts before the API server is ready, it retries fetching the key on each run.
 
-This key never enters an Actor container. Each container instead gets a per-run token as `APIFY_TOKEN`: the runner creates it in the `run_tokens` table when it starts the run and deletes it when the container exits. The API accepts it only while the run is `RUNNING`, as the run's owner, on the routes an Actor needs (see [Run tokens](./api.md#run-tokens)). If the token can't be created (for example the run has no owner, or the API hasn't run its migrations yet), the run fails instead of falling back to a shared key.
+This key never enters an Actor container. Each container instead gets a per-run token as `APIFY_TOKEN`: the runner creates it in the `run_tokens` table when it starts the run and deletes it when the container exits. The API accepts it only while the run is `RUNNING` (and for up to 30 seconds after an abort, while the container shuts down), as the run's owner, on the routes an Actor needs (see [Run tokens](./api.md#run-tokens)). If the token can't be created (for example the run has no owner, or the API hasn't run its migrations yet), the run fails instead of falling back to a shared key.
 
 ---
 
@@ -110,7 +110,7 @@ The Runner injects these variables into Actor containers:
 | `APIFY_USER_ID`                    | Owner of the run (`anonymous` when unknown)                                                          |
 | `APIFY_API_BASE_URL`               | Points to your API server                                                                            |
 | `APIFY_API_PUBLIC_BASE_URL`        | Public API URL (same value as `APIFY_API_BASE_URL`)                                                  |
-| `APIFY_TOKEN`                      | Per-run token, valid only while the run is `RUNNING`                                                 |
+| `APIFY_TOKEN`                      | Per-run token, valid while the run is `RUNNING` (and briefly after an abort)                         |
 | `APIFY_DEFAULT_DATASET_ID`         | Default dataset for `pushData`                                                                       |
 | `APIFY_DEFAULT_KEY_VALUE_STORE_ID` | Default KV store                                                                                     |
 | `APIFY_DEFAULT_REQUEST_QUEUE_ID`   | Default request queue                                                                                |

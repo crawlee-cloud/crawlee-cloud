@@ -304,18 +304,59 @@ describe('Run-scoped tokens (integration)', () => {
     expect(fail.statusCode).toBe(200);
   });
 
-  it('is revoked when the owner aborts the run', async () => {
+  it('keeps working briefly after an abort so the actor can flush its writes', async () => {
     const { a, runA, runToken } = await seed();
-    const url = `/v2/datasets/${runA.defaultDatasetId}`;
     const abort = await app.inject({
       method: 'POST',
       url: `/v2/actor-runs/${runA.id}/abort`,
       headers: auth(a.token),
     });
     expect(abort.statusCode).toBe(200);
-    expect((await app.inject({ method: 'GET', url, headers: auth(runToken) })).statusCode).toBe(
-      401
-    );
+
+    // Shutdown writes (persist state, final pushData) still land.
+    const push = await app.inject({
+      method: 'POST',
+      url: `/v2/datasets/${runA.defaultDatasetId}/items`,
+      headers: auth(runToken),
+      payload: [{ url: 'https://example.com/last' }],
+    });
+    expect(push.statusCode).toBe(201);
+
+    // But the actor can't replace ABORTED with its own exit status.
+    const put = await app.inject({
+      method: 'PUT',
+      url: `/v2/actor-runs/${runA.id}`,
+      headers: auth(runToken),
+      payload: { status: 'SUCCEEDED' },
+    });
+    expect(put.statusCode).toBe(200);
+    expect(put.json().data.status).toBe('ABORTED');
+
+    // Once the grace has passed (or the runner revoked it), it's refused.
+    const { pool } = await import('../../src/db/index.js');
+    await pool.query(`UPDATE runs SET finished_at = NOW() - interval '31 seconds' WHERE id = $1`, [
+      runA.id,
+    ]);
+    const late = await app.inject({
+      method: 'GET',
+      url: `/v2/datasets/${runA.defaultDatasetId}`,
+      headers: auth(runToken),
+    });
+    expect(late.statusCode).toBe(401);
+  });
+
+  it('is refused at once when the run ends any other way', async () => {
+    const { runA, runToken } = await seed();
+    const { pool } = await import('../../src/db/index.js');
+    await pool.query(`UPDATE runs SET status = 'SUCCEEDED', finished_at = NOW() WHERE id = $1`, [
+      runA.id,
+    ]);
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v2/datasets/${runA.defaultDatasetId}`,
+      headers: auth(runToken),
+    });
+    expect(res.statusCode).toBe(401);
   });
 
   it('rejects unknown run tokens', async () => {

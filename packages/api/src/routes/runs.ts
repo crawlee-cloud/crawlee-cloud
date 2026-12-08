@@ -550,6 +550,11 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
 
     // Add user_id filter for authorization
     values.push(request.user!.id);
+    // A run token stays valid briefly after an abort (run-tokens.ts) so
+    // the actor can flush its writes; it must not turn ABORTED into its
+    // own exit status. Status-message updates still apply.
+    const onlyWhileRunning =
+      request.user?.runId && status !== undefined ? ` AND status = 'RUNNING'` : '';
     // CTE pattern: UPDATE returns the touched row, then we LEFT JOIN it
     // against datasets to populate default_dataset_item_count for the
     // formatRun output. Without this, the mutating endpoints would return
@@ -560,7 +565,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       `
       WITH updated AS (
         UPDATE runs SET ${setClauses.join(', ')}
-        WHERE id = $${paramIndex} AND user_id = $${paramIndex + 1}
+        WHERE id = $${paramIndex} AND user_id = $${paramIndex + 1}${onlyWhileRunning}
         RETURNING *
       )
       SELECT r.*, d.item_count AS default_dataset_item_count
@@ -570,6 +575,14 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       values
     );
 
+    if (!result.rows[0] && onlyWhileRunning) {
+      // Already finished (aborted): report it unchanged, as abort does.
+      const current = await query<RunRow>(
+        `${RUN_SELECT_WITH_DATASET_COUNT} WHERE r.id = $1 AND r.user_id = $2`,
+        [runId, request.user!.id]
+      );
+      if (current.rows[0]) return { data: formatRun(current.rows[0]) };
+    }
     if (!result.rows[0]) {
       reply.status(404);
       return { error: { type: 'record-not-found', message: 'Run not found' } };
