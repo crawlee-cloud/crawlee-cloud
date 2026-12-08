@@ -393,6 +393,7 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
     imageDigest: options.imageDigest,
     imageId: options.imageId,
     imageRegistry: config.imageRegistry,
+    registryAuthPrefixes: parseImagePrefixList(config.registryAuthPrefixes),
     isPublic:
       !!parsedImage &&
       isPublicImage(parsedImage, parseImagePrefixList(config.allowedImagePrefixes)),

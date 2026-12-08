@@ -224,19 +224,24 @@ export function planImageFetch(input: {
   imageId?: string;
   /** IMAGE_REGISTRY (e.g. `ghcr.io/org`); empty when not configured. */
   imageRegistry: string;
+  /** Normalised REGISTRY_AUTH_PREFIXES (parseImagePrefixList). */
+  registryAuthPrefixes?: string[];
   isPublic: boolean;
 }): ImageFetchPlan {
   const parsed = parseImageRef(input.ref);
   const registryPrefix = input.imageRegistry ? normalizeImagePrefix(input.imageRegistry) : null;
   const underRegistry =
     !!parsed && !!registryPrefix && repositoryHasPrefix(parsed.repository, registryPrefix);
-  // Never for public images: they need none, and sending one would let a
-  // public reference ride on the runner's access. For any other image the
-  // credential is resolved per registry by resolveRegistryAuth
-  // (registry-auth.ts): IMAGE_REGISTRY_TOKEN only under IMAGE_REGISTRY,
-  // Docker config / credential helpers only for the image's own host — so
-  // nothing is ever sent to a host it wasn't configured for.
-  const useRegistryAuth = !input.isPublic;
+  // Credentials only for repositories the operator configured for them:
+  // under IMAGE_REGISTRY or a REGISTRY_AUTH_PREFIXES entry — never for
+  // public images, nor for arbitrary repositories on a host the runner's
+  // Docker config happens to hold credentials for (a user could otherwise
+  // first-claim a private repository the runner can read). Which
+  // credential is used is resolved per registry by resolveRegistryAuth.
+  const underAuthPrefix =
+    !!parsed &&
+    (input.registryAuthPrefixes ?? []).some((p) => repositoryHasPrefix(parsed.repository, p));
+  const useRegistryAuth = !input.isPublic && (underRegistry || underAuthPrefix);
 
   const digest = parsed?.digest ?? input.imageDigest;
   if (digest) {

@@ -11,7 +11,7 @@ import {
   hasRepoDigest,
   type ImageDeps,
 } from '../src/image-guard.js';
-import { parseImageRef } from '../src/image-policy.js';
+import { parseImageRef, parseImagePrefixList } from '../src/image-policy.js';
 
 const D1 = `sha256:${'1'.repeat(64)}`;
 const D2 = `sha256:${'2'.repeat(64)}`;
@@ -316,17 +316,23 @@ describe('planImageFetch', () => {
     ).toBe('localhost:5000/a:latest');
   });
 
-  it('resolves credentials for every non-public image (scoped per registry in registry-auth)', () => {
+  it('only resolves credentials under IMAGE_REGISTRY or REGISTRY_AUTH_PREFIXES', () => {
+    const ecr = parseImagePrefixList('123.dkr.ecr.eu-west-1.amazonaws.com/team');
     const auth = (ref: string, isPublic = false) =>
-      planImageFetch({ ref, imageRegistry: registry, isPublic }).useRegistryAuth;
+      planImageFetch({ ref, imageRegistry: registry, registryAuthPrefixes: ecr, isPublic })
+        .useRegistryAuth;
     expect(auth('ghcr.io/org/actor-x')).toBe(true);
-    // Docker config / credential helpers for other registries (#156), e.g. ECR.
+    expect(auth('ghcr.io/org-evil/actor-x')).toBe(false);
+    expect(auth('evil.example.com/ghcr.io/org/actor-x')).toBe(false);
+    // Docker config / credential helpers for another registry (#156), opted in.
     expect(auth('123.dkr.ecr.eu-west-1.amazonaws.com/team/actor-x')).toBe(true);
+    // Same host, outside the configured prefix: anonymous.
+    expect(auth('123.dkr.ecr.eu-west-1.amazonaws.com/other/private')).toBe(false);
     expect(
       planImageFetch({ ref: 'ghcr.io/org/x', imageRegistry: '', isPublic: false }).useRegistryAuth
-    ).toBe(true);
+    ).toBe(false);
     // Public images never get credentials.
-    expect(auth('docker.io/library/node', true)).toBe(false);
+    expect(auth('ghcr.io/org/base', true)).toBe(false);
   });
 
   it('parses the ref the same way as the policy', () => {
