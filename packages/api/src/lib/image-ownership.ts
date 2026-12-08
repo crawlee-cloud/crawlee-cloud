@@ -44,7 +44,9 @@ export type ImageAuthorization =
  */
 export async function authorizeImageForUser(
   userId: string,
-  ref: string
+  ref: string,
+  /** Name the actor will have after the write (fallback images are per name). */
+  actorName: string | null
 ): Promise<ImageAuthorization> {
   const image = parseImageRef(ref);
   if (!image) {
@@ -93,7 +95,9 @@ export async function authorizeImageForUser(
       owners: owners.rows.map((r) => r.user_id),
       allowedPrefixes,
       ownerPrefixTemplate: config.imageOwnerPrefix,
+      fallbackName,
       implicitOwner,
+      actorName,
     });
     if (!decision.allowed) {
       await client.query('ROLLBACK');

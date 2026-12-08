@@ -13,6 +13,7 @@ import {
   decideImageAccess,
   isPublicImage,
   fallbackActorName,
+  expandOwnerPrefix,
 } from '../src/lib/image-policy.js';
 
 describe('parseImageRef', () => {
@@ -129,6 +130,7 @@ describe('decideImageAccess', () => {
     owners: [] as string[],
     allowedPrefixes: [] as string[],
     ownerPrefixTemplate: '',
+    actorName: null,
   };
   const repo = (ref: string) => parseImageRef(ref);
 
@@ -232,6 +234,35 @@ describe('decideImageAccess', () => {
       ).toEqual({ allowed: false, reason: 'outside-namespace' });
     });
 
+    it("recorded ownership beats a namespace that covers someone else's repository", () => {
+      // Username `library` / prefix `docker.io/{username}` would cover every
+      // official image; a recorded owner (or any claim) must still win.
+      const hub = { ...ns, ownerPrefixTemplate: '{username}' };
+      expect(
+        decideImageAccess({ ...hub, username: 'eve', owners: ['bob'], image: repo('eve/app') })
+      ).toEqual({ allowed: false, reason: 'owned-by-other' });
+    });
+
+    it('reserved usernames get no namespace', () => {
+      const hub = { ...ns, ownerPrefixTemplate: '{username}' };
+      expect(
+        decideImageAccess({ ...hub, username: 'library', image: repo('library/postgres') })
+      ).toEqual({ allowed: false, reason: 'outside-namespace' });
+      expect(
+        decideImageAccess({
+          ...hub,
+          username: 'crawlee-cloud',
+          actorName: 'foo',
+          image: repo('crawlee-cloud/actor-foo'),
+          fallbackName: 'foo',
+        })
+      ).toEqual({ allowed: false, reason: 'outside-namespace' });
+      expect(expandOwnerPrefix('{username}', 'u1', 'library')).toBeNull();
+      expect(expandOwnerPrefix('ghcr.io/org/{userId}', 'library', 'library')).toBe(
+        'ghcr.io/org/library'
+      );
+    });
+
     it('a {username} template never matches when the username is unknown', () => {
       expect(
         decideImageAccess({
@@ -271,6 +302,8 @@ describe('decideImageAccess with an implicit fallback owner', () => {
     owners: [] as string[],
     allowedPrefixes: [] as string[],
     ownerPrefixTemplate: '',
+    fallbackName: 'foo',
+    actorName: 'foo',
   };
 
   it('refuses an unclaimed fallback repository whose implicit owner is someone else', () => {
@@ -299,5 +332,58 @@ describe('decideImageAccess with an implicit fallback owner', () => {
     expect(
       decideImageAccess({ ...base, userId: 'alice', owners: ['bob'], implicitOwner: 'alice' })
     ).toEqual({ allowed: false, reason: 'owned-by-other' });
+  });
+});
+
+describe('decideImageAccess: fallback repository names', () => {
+  const image = parseImageRef('ghcr.io/org/actor-foo:latest');
+  const base = {
+    image,
+    userId: 'alice',
+    username: 'alice',
+    owners: [] as string[],
+    allowedPrefixes: [] as string[],
+    ownerPrefixTemplate: '',
+    fallbackName: 'foo',
+    implicitOwner: null,
+  };
+
+  it('an unclaimed fallback name can be claimed for an actor of that name (crc push)', () => {
+    expect(decideImageAccess({ ...base, actorName: 'foo' })).toEqual({
+      allowed: true,
+      reason: 'unclaimed',
+    });
+    // Actor names may be mixed case; repositories are lowercase.
+    expect(decideImageAccess({ ...base, actorName: 'Foo' })).toEqual({
+      allowed: true,
+      reason: 'unclaimed',
+    });
+  });
+
+  it("refuses to squat another actor name's fallback image", () => {
+    expect(decideImageAccess({ ...base, actorName: 'bar' })).toEqual({
+      allowed: false,
+      reason: 'fallback-name',
+    });
+    expect(decideImageAccess({ ...base, actorName: null })).toEqual({
+      allowed: false,
+      reason: 'fallback-name',
+    });
+  });
+
+  it("a namespace that equals a fallback repository doesn't bypass the name check", () => {
+    // IMAGE_OWNER_PREFIX=ghcr.io/org/{username} and username `actor-foo`.
+    const ns = { ...base, username: 'actor-foo', ownerPrefixTemplate: 'ghcr.io/org/{username}' };
+    expect(decideImageAccess({ ...ns, actorName: 'bar' })).toEqual({
+      allowed: false,
+      reason: 'fallback-name',
+    });
+  });
+
+  it('a recorded owner keeps the fallback image whatever the actor is called now', () => {
+    expect(decideImageAccess({ ...base, owners: ['alice'], actorName: 'renamed' })).toEqual({
+      allowed: true,
+      reason: 'owner',
+    });
   });
 });

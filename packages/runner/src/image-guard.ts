@@ -68,7 +68,9 @@ export async function checkRunImageAllowed(
   db: PoolLike,
   ref: string,
   userId: string | null,
-  cfg: ImagePolicyConfig
+  cfg: ImagePolicyConfig,
+  /** The run's actor name (fallback images may only be claimed for it). */
+  actorName: string | null
 ): Promise<RunImageCheck> {
   const image = parseImageRef(ref);
   if (!image) return { allowed: false, message: describeImageDenial(ref, 'invalid') };
@@ -121,7 +123,9 @@ export async function checkRunImageAllowed(
       owners,
       allowedPrefixes,
       ownerPrefixTemplate: cfg.imageOwnerPrefix,
+      fallbackName,
       implicitOwner,
+      actorName,
     });
     if (decision.allowed && userId && CLAIMING_REASONS.has(decision.reason)) {
       await client.query(
@@ -175,7 +179,7 @@ export async function resolveRunImage(
     image = `crawlee-cloud/actor-${actor.name}:latest`;
   }
 
-  const check = await checkRunImageAllowed(db, image, userId, cfg);
+  const check = await checkRunImageAllowed(db, image, userId, cfg, actor.name);
   if (!check.allowed) throw new Error(`Image not allowed: ${check.message}`);
 
   if (!dro?.image) return { image };

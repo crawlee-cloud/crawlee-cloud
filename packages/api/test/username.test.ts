@@ -47,6 +47,12 @@ describe('generateUsername', () => {
     expect(exists).toHaveBeenCalledWith('system-2');
   });
 
+  it('never hands out an image-namespace name (crawlee-cloud, library)', async () => {
+    const exists = () => false;
+    expect(await generateUsername('crawlee-cloud@x.com', exists)).toBe('crawlee-cloud-2');
+    expect(await generateUsername('Library@x.com', exists)).toBe('library-2');
+  });
+
   it('awaits an async exists()', async () => {
     const exists = async (c: string) => c === 'bob';
     expect(await generateUsername('bob@x.com', exists)).toBe('bob-2');

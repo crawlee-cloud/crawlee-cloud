@@ -112,6 +112,25 @@ describe('image ownership (integration)', () => {
     ).toBe(200);
   });
 
+  it('rejects squatting the fallback image name of another actor name', async () => {
+    await users();
+    // Nobody has an actor "foo" yet: Bob can't park its default image on "bar"…
+    const squat = await push(bob.token, 'bar', 'crawlee-cloud/actor-foo:latest');
+    expect(squat.statusCode).toBe(403);
+    expect(squat.json().error.message).toMatch(/default image name/);
+    // …so Alice's `crc push` of "foo" can still claim it.
+    expect((await push(alice.token, 'foo', 'crawlee-cloud/actor-foo:latest')).statusCode).toBe(201);
+    // A rename via PUT is checked against the new name.
+    const bar = await push(bob.token, 'bar', 'ghcr.io/bob-org/actor-bar:1');
+    const put = await app.inject({
+      method: 'PUT',
+      url: `/v2/acts/${bar.json().data.id as string}`,
+      headers: { authorization: `Bearer ${bob.token}` },
+      payload: { name: 'qux', defaultRunOptions: { image: 'crawlee-cloud/actor-qux:latest' } },
+    });
+    expect(put.statusCode).toBe(200);
+  });
+
   it('lets anyone use allowlisted public images, without claiming them', async () => {
     await users();
     expect((await push(alice.token, 'a', 'apify/actor-node:20')).statusCode).toBe(201);
