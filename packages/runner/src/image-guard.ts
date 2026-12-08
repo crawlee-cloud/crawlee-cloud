@@ -189,7 +189,8 @@ export async function resolveRunImage(
 /**
  * How to obtain the image for a run:
  * - digest:      run `repository@digest`; a cached image is reused only
- *                when the daemon has that exact repository@digest.
+ *                when its RepoDigests record that exact repository@digest
+ *                (hasRepoDigest), else it is pulled.
  * - verify-id:   run the tag, but only if the local image's ID equals the
  *                one `crc push` recorded (pulling once if it doesn't).
  * - always-pull: legacy (no digest recorded), image under IMAGE_REGISTRY —
@@ -261,7 +262,7 @@ export class ImageMismatchError extends Error {
 
 /** Docker operations ensureImage needs (injectable for tests). */
 export interface ImageDeps {
-  inspect: (ref: string) => Promise<{ Id: string }>;
+  inspect: (ref: string) => Promise<{ Id: string; RepoDigests?: string[] | null }>;
   pull: (ref: string, useRegistryAuth: boolean) => Promise<void>;
   log: (level: 'INFO' | 'WARN', message: string) => Promise<void>;
   /** Give a digest-pulled image a tag so the dangling prune keeps it. */
@@ -274,6 +275,30 @@ async function localId(deps: ImageDeps, ref: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether the daemon has `repository@digest` as *that repository's* image:
+ * its RepoDigests (familiar form, e.g. `redis@sha256:…`) must name the same
+ * normalised repository and digest. A bare inspect hit is not enough: with
+ * the classic (graphdriver) image store a digest reference can resolve by
+ * image ID, so `<any-repo>@sha256:<id>` would reuse another user's cached
+ * private image without a pull — and without the registry checking that
+ * the repository is readable.
+ */
+export async function hasRepoDigest(deps: ImageDeps, digestRef: string): Promise<boolean> {
+  const wanted = parseImageRef(digestRef);
+  if (!wanted?.digest) return false;
+  let repoDigests: string[];
+  try {
+    repoDigests = (await deps.inspect(digestRef)).RepoDigests ?? [];
+  } catch {
+    return false;
+  }
+  return repoDigests.some((entry) => {
+    const have = parseImageRef(entry);
+    return have?.repository === wanted.repository && have.digest === wanted.digest;
+  });
 }
 
 /**
@@ -293,9 +318,13 @@ export async function ensureImage(deps: ImageDeps, plan: ImageFetchPlan): Promis
   switch (plan.mode) {
     case 'digest':
     case 'tag-cache': {
-      // A digest reference is content-addressed per repository, so a hit
-      // is exactly the image ownership was checked against.
-      if ((await localId(deps, runRef)) !== null) {
+      // Tag references are resolved by name (withExplicitTag); a digest hit
+      // must also be recorded for this repository (hasRepoDigest).
+      const cached =
+        plan.mode === 'digest'
+          ? await hasRepoDigest(deps, runRef)
+          : (await localId(deps, runRef)) !== null;
+      if (cached) {
         await deps.log('INFO', `Image ${runRef} already exists locally`);
         return;
       }

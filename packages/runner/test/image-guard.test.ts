@@ -8,6 +8,7 @@ import {
   resolveRunImage,
   planImageFetch,
   ensureImage,
+  hasRepoDigest,
   type ImageDeps,
 } from '../src/image-guard.js';
 import { parseImageRef } from '../src/image-policy.js';
@@ -310,14 +311,19 @@ describe('planImageFetch', () => {
 });
 
 describe('ensureImage (cache reuse)', () => {
-  function deps(local: Record<string, string>, pulled: Record<string, string> = {}) {
-    const store = { ...local };
+  type Local = string | { Id: string; RepoDigests: string[] };
+  function deps(local: Record<string, Local>, pulled: Record<string, string> = {}) {
+    const store: Record<string, Local> = { ...local };
     const d: ImageDeps & { pulls: string[] } = {
       pulls: [],
       inspect: vi.fn(async (ref: string) => {
-        const id = store[ref];
-        if (!id) throw new Error('no such image');
-        return { Id: id };
+        const entry = store[ref];
+        if (!entry) throw new Error('no such image');
+        // A plain ID behaves like a pulled image: digest refs record themselves.
+        if (typeof entry === 'string') {
+          return { Id: entry, RepoDigests: ref.includes('@') ? [ref] : [] };
+        }
+        return entry;
       }),
       pull: vi.fn(async (ref: string) => {
         d.pulls.push(ref);
@@ -344,6 +350,38 @@ describe('ensureImage (cache reuse)', () => {
       useRegistryAuth: true,
     });
     expect(d2.pulls).toEqual([`ghcr.io/org/actor-x@${D1}`]);
+  });
+
+  it('digest mode pulls when the cached hit is not recorded for this repository', async () => {
+    // Classic image store: `<other-repo>@sha256:<id>` resolves by image ID
+    // to another repository's private image. Must not be reused.
+    const d = deps({
+      [`attacker/x@${D1}`]: { Id: D1, RepoDigests: [`ghcr.io/victim/private@${D1}`] },
+    });
+    await ensureImage(d, { runRef: `attacker/x@${D1}`, mode: 'digest', useRegistryAuth: false });
+    expect(d.pulls).toEqual([`attacker/x@${D1}`]);
+
+    // Same repository, different digest recorded: also a miss.
+    const d2 = deps({
+      [`ghcr.io/org/actor-x@${D1}`]: { Id: D1, RepoDigests: [`ghcr.io/org/actor-x@${D2}`] },
+    });
+    await ensureImage(d2, {
+      runRef: `ghcr.io/org/actor-x@${D1}`,
+      mode: 'digest',
+      useRegistryAuth: true,
+    });
+    expect(d2.pulls).toEqual([`ghcr.io/org/actor-x@${D1}`]);
+  });
+
+  it('hasRepoDigest compares normalised names (Docker reports familiar form)', async () => {
+    const d = deps({
+      [`docker.io/library/redis@${D1}`]: { Id: 'sha256:img', RepoDigests: [`redis@${D1}`] },
+      [`index.docker.io/acme/x@${D2}`]: { Id: 'sha256:img2', RepoDigests: [`acme/x@${D2}`] },
+    });
+    expect(await hasRepoDigest(d, `docker.io/library/redis@${D1}`)).toBe(true);
+    expect(await hasRepoDigest(d, `index.docker.io/acme/x@${D2}`)).toBe(true);
+    expect(await hasRepoDigest(d, 'ghcr.io/org/x:latest')).toBe(false);
+    expect(await hasRepoDigest(d, `ghcr.io/none@${D1}`)).toBe(false);
   });
 
   it('tags a digest-pulled image so the dangling prune keeps it (best effort)', async () => {
