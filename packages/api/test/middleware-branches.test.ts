@@ -292,7 +292,9 @@ describe('run-scoped tokens (cpr_)', () => {
     });
 
   it('authenticates a valid token as the run owner with the user role', async () => {
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ user_id: 'owner-1', run_id: 'run-1' }] });
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [{ user_id: 'owner-1', run_id: 'run-1', status: 'RUNNING' }],
+    });
     const request = runTokenRequest('GET', '/v2/datasets/:datasetId', { datasetId: 'd1' });
     const reply = fakeReply();
 
@@ -321,7 +323,9 @@ describe('run-scoped tokens (cpr_)', () => {
   });
 
   it('refuses routes outside the run-token scope with 403', async () => {
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ user_id: 'owner-1', run_id: 'run-1' }] });
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [{ user_id: 'owner-1', run_id: 'run-1', status: 'RUNNING' }],
+    });
     const request = runTokenRequest('POST', '/v2/auth/api-keys');
     const reply = fakeReply();
 
@@ -342,7 +346,9 @@ describe('run-scoped tokens (cpr_)', () => {
   });
 
   it('optionalAuth: sets the owner for an in-scope route', async () => {
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ user_id: 'owner-1', run_id: 'run-1' }] });
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [{ user_id: 'owner-1', run_id: 'run-1', status: 'RUNNING' }],
+    });
     const request = runTokenRequest('GET', '/v2/users/me');
     await optionalAuth(request, fakeReply());
     expect(request.user).toEqual({ id: 'owner-1', email: '', role: 'user', runId: 'run-1' });
@@ -354,7 +360,9 @@ describe('run-scoped tokens (cpr_)', () => {
     await optionalAuth(invalid, fakeReply());
     expect(invalid.user).toBeUndefined();
 
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ user_id: 'owner-1', run_id: 'run-1' }] });
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [{ user_id: 'owner-1', run_id: 'run-1', status: 'RUNNING' }],
+    });
     const outOfScope = runTokenRequest('GET', '/v2/schedules');
     await optionalAuth(outOfScope, fakeReply());
     expect(outOfScope.user).toBeUndefined();

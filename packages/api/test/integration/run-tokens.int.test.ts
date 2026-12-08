@@ -368,6 +368,27 @@ describe('Run-scoped tokens (integration)', () => {
     expect(put.statusCode).toBe(200);
     expect(put.json().data.status).toBe('ABORTED');
 
+    // Actor.fail('msg') sends status + message: the message still lands.
+    const fail = await app.inject({
+      method: 'PUT',
+      url: `/v2/actor-runs/${runA.id}`,
+      headers: auth(runToken),
+      payload: { status: 'FAILED', statusMessage: 'flushed on abort' },
+    });
+    expect(fail.json().data).toMatchObject({
+      status: 'ABORTED',
+      statusMessage: 'flushed on abort',
+    });
+
+    // No new runs from an aborted run.
+    const respawn = await app.inject({
+      method: 'POST',
+      url: `/v2/acts/${runA.actorId}/runs`,
+      headers: auth(runToken),
+      payload: {},
+    });
+    expect(respawn.statusCode).toBe(403);
+
     // Once the grace has passed (or the runner revoked it), it's refused.
     const { pool } = await import('../../src/db/index.js');
     await pool.query(`UPDATE runs SET finished_at = NOW() - interval '31 seconds' WHERE id = $1`, [

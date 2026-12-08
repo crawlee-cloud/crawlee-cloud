@@ -73,6 +73,22 @@ describe('isRunTokenRouteAllowed', () => {
     expect(allowed(method, url, { runId: RUN })).toBe(false);
   });
 
+  it('during the abort grace, opens only storages and its own run status/log', () => {
+    const grace = (method: string, url: string, runId = RUN) =>
+      isRunTokenRouteAllowed(method, url, { runId }, RUN, false);
+    expect(grace('POST', '/v2/datasets/:datasetId/items')).toBe(true);
+    expect(grace('PUT', '/v2/key-value-stores/:storeId/records/:key')).toBe(true);
+    expect(grace('POST', '/v2/request-queues/:queueId/requests')).toBe(true);
+    expect(grace('PUT', '/v2/actor-runs/:runId')).toBe(true);
+    expect(grace('POST', '/v2/actor-runs/:runId/logs')).toBe(true);
+    // No new runs, aborts, webhooks or reads of other runs' outputs.
+    expect(grace('POST', '/v2/acts/:actorId/runs')).toBe(false);
+    expect(grace('POST', '/v2/acts/:actorId/run-sync')).toBe(false);
+    expect(grace('POST', '/v2/actor-runs/:runId/abort', 'other')).toBe(false);
+    expect(grace('POST', '/v2/webhooks')).toBe(false);
+    expect(grace('PUT', '/v2/actor-runs/:runId', 'other')).toBe(false);
+  });
+
   it('allows updating and logging to its own run only', () => {
     expect(allowed('PUT', '/v2/actor-runs/:runId', { runId: RUN })).toBe(true);
     expect(allowed('POST', '/v2/actor-runs/:runId/logs', { runId: RUN })).toBe(true);

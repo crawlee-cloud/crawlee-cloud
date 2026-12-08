@@ -576,7 +576,14 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
     );
 
     if (!result.rows[0] && onlyWhileRunning) {
-      // Already finished (aborted): report it unchanged, as abort does.
+      // Already finished (aborted): keep its status, still take the status
+      // message (Actor.fail('…') sends both), and report the run.
+      if (statusMessage !== undefined) {
+        await query(
+          'UPDATE runs SET status_message = $1, modified_at = NOW() WHERE id = $2 AND user_id = $3',
+          [statusMessage, runId, request.user!.id]
+        );
+      }
       const current = await query<RunRow>(
         `${RUN_SELECT_WITH_DATASET_COUNT} WHERE r.id = $1 AND r.user_id = $2`,
         [runId, request.user!.id]

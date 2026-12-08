@@ -61,7 +61,8 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
         request.method,
         request.routeOptions?.url,
         request.params,
-        runToken.runId
+        runToken.runId,
+        runToken.running
       )
     ) {
       reply.status(403).send({ error: { message: 'Not allowed for a run-scoped token' } });
@@ -128,7 +129,8 @@ export async function optionalAuth(request: FastifyRequest, _reply: FastifyReply
         request.method,
         request.routeOptions?.url,
         request.params,
-        runToken.runId
+        runToken.runId,
+        runToken.running
       )
     ) {
       request.user = { id: runToken.userId, email: '', role: 'user', runId: runToken.runId };

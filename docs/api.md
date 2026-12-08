@@ -36,7 +36,7 @@ Registration is disabled — the admin user is created on startup from the `ADMI
 Each Actor container receives its own token as `APIFY_TOKEN`. The runner creates it when it starts the run; only its SHA-256 is stored (`run_tokens` table). A run token:
 
 - acts as the run's **owner** with the `user` role, so it sees only that user's datasets, key-value stores, request queues, runs and Actors, and storages it creates belong to the owner;
-- is accepted only while the run is `RUNNING`, and never after its hard expiry (run timeout + 1 hour). The runner deletes it as soon as the container exits; `Actor.fail()` and timeouts end it immediately. After an abort it keeps working for up to 30 seconds, while the container shuts down (SIGTERM, 10 s), so the actor can persist its state and flush its last writes; it can't change the run's `ABORTED` status in that time;
+- is accepted only while the run is `RUNNING`, and never after its hard expiry (run timeout + 1 hour). The runner deletes it as soon as the container exits; `Actor.fail()` and timeouts end it immediately. After an abort it keeps working for up to 30 seconds, while the container shuts down (SIGTERM, 10 s), so the actor can persist its state and flush its last writes. In that time it can only use storages and set its own run's status message and log: it can't change the `ABORTED` status, start or abort runs, or add webhooks;
 - is limited to the routes an Actor needs. Everything else returns `403`:
 
 | Allowed                                                                                                                     | Notes                                                     |
