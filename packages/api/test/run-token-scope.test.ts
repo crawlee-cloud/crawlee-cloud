@@ -56,7 +56,9 @@ describe('isRunTokenRouteAllowed', () => {
     ['GET', '/v2/scaler/status'],
     ['GET', '/metrics'],
     ['GET', '/v2/webhooks'],
-    ['POST', '/v2/webhooks'],
+    ['GET', '/v2/webhooks/:webhookId'],
+    ['PUT', '/v2/webhooks/:webhookId'],
+    ['DELETE', '/v2/webhooks/:webhookId'],
     ['POST', '/v2/acts'],
     ['PUT', '/v2/acts/:actorId'],
     ['DELETE', '/v2/actors/:actorId'],
@@ -76,6 +78,10 @@ describe('isRunTokenRouteAllowed', () => {
     expect(allowed('POST', '/v2/actor-runs/:runId/logs', { runId: RUN })).toBe(true);
     expect(allowed('PUT', '/v2/actor-runs/:runId', { runId: 'other' })).toBe(false);
     expect(allowed('POST', '/v2/actor-runs/:runId/logs', { runId: 'other' })).toBe(false);
+  });
+
+  it('lets POST /v2/webhooks through to the handler, which checks the run', () => {
+    expect(allowed('POST', '/v2/webhooks', {})).toBe(true);
   });
 
   it('denies when the route is unknown (404 path has no routeOptions.url)', () => {

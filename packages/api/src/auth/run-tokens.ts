@@ -10,8 +10,9 @@
  * actor sees the owner's storages, runs and actors and nothing else, and
  * storages it creates belong to the owner. On top of that it is limited
  * to RUN_TOKEN_SCOPE below (default deny), which leaves out user and
- * API-key management, admin/system endpoints, schedules, webhooks, actor
- * and build management, and the runner-only stats ingest.
+ * API-key management, admin/system endpoints, schedules, webhooks (except
+ * an ad-hoc webhook for its own run), actor and build management, and the
+ * runner-only stats ingest.
  *
  * A token is accepted only while all of these hold:
  *   - its row exists (the runner deletes it when the container is gone;
@@ -77,7 +78,12 @@ export async function revokeRunTokens(runId: string): Promise<number> {
   return result.rowCount ?? 0;
 }
 
-type Scope = 'any' | 'own-run';
+/**
+ * 'any': no extra check. 'own-run': `:runId` must be the token's run.
+ * 'handler': the route handler restricts run tokens itself (the decision
+ * depends on the parsed body), keyed off `request.user.runId`.
+ */
+type Scope = 'any' | 'own-run' | 'handler';
 
 /**
  * Routes a run token may call, keyed by `METHOD route-pattern` (Fastify's
@@ -133,6 +139,12 @@ const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
     add(['GET'], `/v2/${seg}/:actorId/builds/:buildId`);
   }
   add(['GET'], '/v2/actor-builds/:buildId');
+
+  // Actor.addWebhook(): an ad-hoc webhook for the token's own run only
+  // (condition.actorRunId). The handler enforces that after resolving the
+  // condition; actor-scoped and global webhooks, and every other webhook
+  // route, stay refused.
+  add(['POST'], '/v2/webhooks', 'handler');
 
   // The owner's profile (SDK proxy-password fallback) and limits; not PUT.
   add(['GET'], '/v2/users/me');

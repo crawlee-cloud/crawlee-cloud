@@ -47,8 +47,9 @@ Each Actor container receives its own token as `APIFY_TOKEN`. The runner creates
 | `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`                                                                  | The token's own run only                                  |
 | `GET /v2/acts/{id}`, `GET`/`POST /v2/acts/{id}/runs`, `POST /v2/acts/{id}/run-sync`, `GET` builds (same under `/v2/actors`) | Read and start the owner's Actors                         |
 | `GET /v2/users/me`, `GET /v2/users/me/limits`                                                                               | The owner's profile without `email` (SDK proxy fallback)  |
+| `POST /v2/webhooks` with `condition.actorRunId` of the token's own run                                                      | `Actor.addWebhook()`                                      |
 
-Refused: `/v2/auth/*` (API keys), `PUT /v2/users/me`, schedules, webhooks, creating/updating/deleting Actors, versions and builds, `resurrect`/`rerun`, cost and stats endpoints, `ingest-crawler-stats`, system, scaler and `/metrics`.
+Refused: `/v2/auth/*` (API keys), `PUT /v2/users/me`, schedules, every other webhook operation, creating/updating/deleting Actors, versions and builds, `resurrect`/`rerun`, cost and stats endpoints, `ingest-crawler-stats`, system, scaler and `/metrics`.
 
 ---
 

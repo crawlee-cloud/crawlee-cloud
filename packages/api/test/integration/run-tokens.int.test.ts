@@ -211,6 +211,42 @@ describe('Run-scoped tokens (integration)', () => {
     }
   });
 
+  it('Actor.addWebhook: may add an ad-hoc webhook for its own run only', async () => {
+    const { runA, otherRunA, runToken } = await seed();
+    // The body apify-client's webhooks().create() sends for Actor.addWebhook.
+    const body = (runId: string) => ({
+      isAdHoc: true,
+      eventTypes: ['ACTOR.RUN.SUCCEEDED', 'ACTOR.RUN.FAILED'],
+      condition: { actorRunId: runId },
+      requestUrl: 'https://example.com/hook',
+      payloadTemplate: '{"runId": {{resource.id}}}',
+      idempotencyKey: `${runId}-hook`,
+    });
+    const own = await app.inject({
+      method: 'POST',
+      url: '/v2/webhooks',
+      headers: auth(runToken),
+      payload: body(runA.id),
+    });
+    expect(own.statusCode).toBe(201);
+    expect(own.json().data).toMatchObject({ isAdHoc: true, condition: { actorRunId: runA.id } });
+
+    // Another run of the same owner, actor-scoped and global: refused.
+    for (const payload of [
+      body(otherRunA.id),
+      { ...body(runA.id), condition: { actorId: runA.actorId } },
+      { ...body(runA.id), condition: undefined, actorId: runA.actorId },
+    ]) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v2/webhooks',
+        headers: auth(runToken),
+        payload,
+      });
+      expect(res.statusCode, JSON.stringify(payload.condition)).toBe(403);
+    }
+  });
+
   it("may update only its own run, not the owner's other runs", async () => {
     const { runA, otherRunA, runToken } = await seed();
 

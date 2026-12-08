@@ -231,6 +231,18 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
     const data = CreateWebhookSchema.parse(request.body);
     const scope = await resolveWebhookScope(data, request.user!.id, reply, true);
     if (!scope) return reply;
+    // A run token (Actor.addWebhook) may only add a webhook for its own run.
+    const tokenRunId = request.user!.runId;
+    if (tokenRunId && scope.runId !== tokenRunId) {
+      reply.status(403);
+      return {
+        error: {
+          type: 'insufficient-permissions',
+          message:
+            'A run-scoped token can only add a webhook for its own run (condition.actorRunId)',
+        },
+      };
+    }
     const headers = resolveHeaders(data, reply);
     if (headers === false) return reply;
 
