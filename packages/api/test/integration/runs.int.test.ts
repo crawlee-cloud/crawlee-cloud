@@ -434,7 +434,24 @@ describe('Runs lifecycle (integration)', () => {
     const ownGlobalId = await hook(`Bearer ${token}`, {});
     // …but user B's global webhook, and one B pointed at A's actor id, must not.
     await hook(`Bearer ${other.token}`, {});
-    await hook(`Bearer ${other.token}`, { actorId });
+    // B can't create the cross-tenant one through the API any more (404);
+    // seed it directly so delivery-side scoping is still exercised.
+    const crossTenant = await app.inject({
+      method: 'POST',
+      url: '/v2/webhooks',
+      headers: { authorization: `Bearer ${other.token}` },
+      payload: {
+        requestUrl: 'https://consumer.test.local/hook',
+        eventTypes: ['ACTOR.RUN.ABORTED'],
+        actorId,
+      },
+    });
+    expect(crossTenant.statusCode).toBe(404);
+    await query(
+      `INSERT INTO webhooks (id, user_id, event_types, request_url, actor_id)
+       VALUES ($1, $2, $3, 'https://consumer.test.local/hook', $4)`,
+      [`xt-${Date.now()}`, other.userId, ['ACTOR.RUN.ABORTED'], actorId]
+    );
 
     const run = await app.inject({
       method: 'POST',

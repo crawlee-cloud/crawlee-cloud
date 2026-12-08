@@ -332,9 +332,11 @@ describe('Webhook Routes', () => {
 
   describe('PUT /v2/webhooks/:webhookId', () => {
     it('should update webhook', async () => {
-      mockQuery.mockResolvedValueOnce({
-        rows: [createWebhookRow({ description: 'Updated description' })],
-      });
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ run_id: null }] }) // existence / per-run pre-check
+        .mockResolvedValueOnce({
+          rows: [createWebhookRow({ description: 'Updated description' })],
+        });
 
       const response = await app.inject({
         method: 'PUT',
@@ -345,6 +347,11 @@ describe('Webhook Routes', () => {
       expect(response.statusCode).toBe(200);
       const body = JSON.parse(response.body);
       expect(body.data.description).toBe('Updated description');
+      // The UPDATE keeps `run_id IS NULL` as a race guard for per-run rows.
+      const update = mockQuery.mock.calls
+        .map((c) => c[0] as string)
+        .find((q) => /^\s*UPDATE/i.test(q));
+      expect(update).toMatch(/run_id\s+IS\s+NULL/i);
     });
 
     it('should return 404 for non-existent webhook', async () => {
@@ -359,9 +366,8 @@ describe('Webhook Routes', () => {
       expect(response.statusCode).toBe(404);
     });
 
-    it('rejects PUT on a per-run webhook (run_id IS NOT NULL) with 404', async () => {
-      // UPDATE returns 0 rows because of the run_id IS NULL filter
-      mockQuery.mockResolvedValueOnce({ rows: [] });
+    it('rejects PUT on a per-run webhook with a 400 that says why, without updating', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ run_id: 'run-1' }] });
 
       const response = await app.inject({
         method: 'PUT',
@@ -369,10 +375,10 @@ describe('Webhook Routes', () => {
         payload: { isEnabled: false },
       });
 
-      expect(response.statusCode).toBe(404);
-      // The UPDATE query must include run_id IS NULL
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.body).error.type).toBe('invalid-request');
       const queries = mockQuery.mock.calls.map((c) => c[0] as string);
-      expect(queries.some((q) => /run_id\s+IS\s+NULL/i.test(q))).toBe(true);
+      expect(queries.some((q) => /^\s*UPDATE/i.test(q))).toBe(false);
     });
   });
 

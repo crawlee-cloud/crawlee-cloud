@@ -151,6 +151,124 @@ describe('webhook condition (integration, #149)', () => {
     expect(await matching({ id: runId, actId: actorId })).not.toContain(hook.id);
   });
 
+  describe('review fixes', () => {
+    const base = {
+      eventTypes: ['ACTOR.RUN.SUCCEEDED' as const],
+      requestUrl: 'https://consumer.example.com/hook',
+    };
+    type CreateBody = Parameters<ReturnType<ApifyClient['webhooks']>['create']>[0];
+    type UpdateBody = Parameters<ReturnType<ApifyClient['webhook']>['update']>[0];
+
+    async function db() {
+      return (await import('../../src/db/index.js')).query;
+    }
+
+    it('deleting the actor deletes its webhooks instead of making them global', async () => {
+      const doomed = (await client.actors().create({ name: `cond-doomed-${Date.now()}` })).id;
+      const hook = await client.webhooks().create({ ...base, condition: { actorId: doomed } });
+      await client.actor(doomed).delete();
+
+      expect(await client.webhook(hook.id).get()).toBeUndefined();
+      expect(await matching({ id: otherRunId, actId: otherActorId })).not.toContain(hook.id);
+    });
+
+    it('re-running the migration keeps the cascading FK (idempotent)', async () => {
+      await runMigrations();
+      const query = await db();
+      const fk = await query<{ confdeltype: string }>(
+        `SELECT confdeltype FROM pg_constraint
+          WHERE conrelid = 'webhooks'::regclass AND contype = 'f'
+            AND confrelid = 'actors'::regclass`
+      );
+      expect(fk.rows.map((r) => r.confdeltype)).toEqual(['c']);
+    });
+
+    it('a GET -> PUT round trip of the same object validates (global and scoped)', async () => {
+      for (const condition of [undefined, { actorId }]) {
+        const hook = await client
+          .webhooks()
+          .create({ ...base, ...(condition ? { condition } : {}) } as CreateBody);
+        const fetched = await client.webhook(hook.id).get();
+        const updated = await client
+          .webhook(hook.id)
+          .update({ ...fetched, isEnabled: false } as UpdateBody);
+        expect(updated.isEnabled).toBe(false);
+        expect(updated.condition).toEqual(condition ?? null);
+      }
+    });
+
+    it('condition: null and actorId: null on update make the webhook global', async () => {
+      for (const clear of [{ condition: null }, { actorId: null }]) {
+        const hook = await client.webhooks().create({ ...base, condition: { actorId } });
+        const updated = await client.webhook(hook.id).update(clear as unknown as UpdateBody);
+        expect(updated.condition).toBeNull();
+        expect(await matching({ id: otherRunId, actId: otherActorId })).toContain(hook.id);
+      }
+    });
+
+    it('headers: null clears stored headers to SQL NULL', async () => {
+      const hook = await client.webhooks().create({
+        ...base,
+        headersTemplate: JSON.stringify({ 'X-A': '1' }),
+      } as CreateBody);
+      await client.webhook(hook.id).update({ headers: null } as unknown as UpdateBody);
+      const query = await db();
+      const row = await query<{ is_null: boolean }>(
+        'SELECT headers IS NULL AS is_null FROM webhooks WHERE id = $1',
+        [hook.id]
+      );
+      expect(row.rows[0]?.is_null).toBe(true);
+    });
+
+    it('legacy actorId resolves names and rejects other users’ actors', async () => {
+      const byName = await client
+        .webhooks()
+        .create({ ...base, actorId: actorName } as unknown as CreateBody);
+      expect(byName.condition).toEqual({ actorId });
+
+      const other = await createTestUser('webhook-condition-2@test.local', 'pw-webhook-cond-2');
+      const otherClient = new ApifyClient({
+        token: other.token,
+        baseUrl: client.baseUrl.replace(/\/v2$/, ''),
+        maxRetries: 0,
+      });
+      for (const body of [{ actorId }, { condition: { actorId } }]) {
+        await expect(
+          otherClient.webhooks().create({ ...base, ...body } as unknown as CreateBody)
+        ).rejects.toMatchObject({ statusCode: 404, type: 'record-not-found' });
+      }
+    });
+
+    it('rejects actorId and condition.actorId naming different actors', async () => {
+      await expect(
+        client.webhooks().create({
+          ...base,
+          actorId: otherActorId,
+          condition: { actorId },
+        } as unknown as CreateBody)
+      ).rejects.toMatchObject({ statusCode: 400, type: 'invalid-request' });
+    });
+
+    it('rejects a run-scoped webhook for a run that already finished', async () => {
+      const finished = (await client.actor(actorId).start({})).id;
+      const query = await db();
+      await query(`UPDATE runs SET status = 'SUCCEEDED', finished_at = NOW() WHERE id = $1`, [
+        finished,
+      ]);
+      await expect(
+        client.webhooks().create({ ...base, condition: { actorRunId: finished } })
+      ).rejects.toMatchObject({ statusCode: 400, type: 'invalid-request' });
+    });
+
+    it('PUT on a run-scoped webhook is a 400 that says why, not a 404', async () => {
+      const hook = await client.webhooks().create({ ...base, condition: { actorRunId: runId } });
+      expect(await client.webhook(hook.id).get()).toBeTruthy();
+      await expect(
+        client.webhook(hook.id).update({ isEnabled: false } as UpdateBody)
+      ).rejects.toMatchObject({ statusCode: 400, type: 'invalid-request' });
+    });
+  });
+
   it('a webhook without condition stays global (legacy behaviour)', async () => {
     const hook = await client.webhooks().create({
       eventTypes: ['ACTOR.RUN.SUCCEEDED'],
