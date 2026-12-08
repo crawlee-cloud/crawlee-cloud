@@ -60,7 +60,7 @@ The script will:
 | Spaces (S3 object storage)   | 250 GB included                   | $5.00         |
 | **Total**                    |                                   | **$97.15/mo** |
 
-Prices from DigitalOcean's catalogue (`doctl apps tier instance-size list`, `doctl compute size list`), checked 2026-12-03; they exclude bandwidth overage and backups. The App Platform services can autoscale: each extra API instance adds $25/mo. The older `basic-s` size ($20) is marked for deprecation by DigitalOcean and can't run more than one instance. `apps-s-1vcpu-2gb` is still flagged `feature_preview` in DigitalOcean's catalogue; if your account rejects it, use `basic-s` until it is generally available.
+Prices from DigitalOcean's catalogue (`doctl apps tier instance-size list`, `doctl compute size list`), checked 2026-12-03; they exclude bandwidth overage and backups. The App Platform services can autoscale: each extra API instance adds $25/mo. The older `basic-s` size ($20) is marked for deprecation by DigitalOcean and can't run more than one instance. DigitalOcean's catalogue flags every current `apps-*` size as `feature_preview`; that is the current lineup, not an opt-in beta. To use another size (for example `apps-s-1vcpu-1gb` at $12 for the lightly used dashboard), change `instance_size_slug` for the service in all three specs: `.do/deploy.template.yaml` (api and dashboard), `deploy/digitalocean/app.yaml` (api and dashboard) and the spec in `deploy/digitalocean/setup.sh` (api and dashboard). `packages/api/test/deploy-configs.test.ts` pins the sizes in this table, so update it and the table with them.
 
 ### Architecture
 
