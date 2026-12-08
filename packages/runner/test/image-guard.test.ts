@@ -316,16 +316,17 @@ describe('planImageFetch', () => {
     ).toBe('localhost:5000/a:latest');
   });
 
-  it('only sends registry credentials to repositories under IMAGE_REGISTRY', () => {
-    const auth = (ref: string) =>
-      planImageFetch({ ref, imageRegistry: registry, isPublic: false }).useRegistryAuth;
+  it('resolves credentials for every non-public image (scoped per registry in registry-auth)', () => {
+    const auth = (ref: string, isPublic = false) =>
+      planImageFetch({ ref, imageRegistry: registry, isPublic }).useRegistryAuth;
     expect(auth('ghcr.io/org/actor-x')).toBe(true);
-    expect(auth('ghcr.io/org-evil/actor-x')).toBe(false);
-    expect(auth('evil.example.com/ghcr.io/org/actor-x')).toBe(false);
-    expect(auth('docker.io/library/node')).toBe(false);
+    // Docker config / credential helpers for other registries (#156), e.g. ECR.
+    expect(auth('123.dkr.ecr.eu-west-1.amazonaws.com/team/actor-x')).toBe(true);
     expect(
       planImageFetch({ ref: 'ghcr.io/org/x', imageRegistry: '', isPublic: false }).useRegistryAuth
-    ).toBe(false);
+    ).toBe(true);
+    // Public images never get credentials.
+    expect(auth('docker.io/library/node', true)).toBe(false);
   });
 
   it('parses the ref the same way as the policy', () => {

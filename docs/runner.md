@@ -206,7 +206,7 @@ Set both variables to the same values on the API and on every runner. The API al
 - **`imageId` recorded:** the runner reuses the cached tag only if its image ID matches. Otherwise it pulls once and refuses the run if the ID still differs.
 - **Neither recorded** (older CLI, or the image was set by hand): the runner keeps the previous behaviour. It pulls images under `IMAGE_REGISTRY` on every run, and runs other images from the local cache by tag. The ownership check still applies.
 
-The registry credential (`IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`) is sent only for repositories under `IMAGE_REGISTRY`, never to other hosts an image might name.
+The registry credential (`IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`) is sent only for repositories under `IMAGE_REGISTRY`, never to other hosts an image might name. Credentials from the runner's Docker config are matched to the image's own registry host (see [How the runner finds registry credentials](#how-the-runner-finds-registry-credentials)).
 
 ---
 
@@ -275,7 +275,7 @@ The API server can automatically provision and destroy runner VMs based on queue
 
 #### How the runner finds registry credentials
 
-Credentials are sent only for images under `IMAGE_REGISTRY` that are not public (`ALLOWED_IMAGE_PREFIXES`). Every other image is pulled anonymously, so a user can't point an actor at a private image the runner's credentials happen to reach. For an image that qualifies, the runner looks up credentials for its registry host, in this order:
+Public images (`ALLOWED_IMAGE_PREFIXES`) are always pulled anonymously. For every other image, the runner looks up credentials for that image's registry host, in this order:
 
 1. `IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`, only for images under the `IMAGE_REGISTRY` path (for `ghcr.io/acme`: `ghcr.io/acme/...`, not `ghcr.io/acme-other/...`).
 2. Docker's client config (`$DOCKER_CONFIG/config.json`, default `~/.docker/config.json` of the user running the runner):
@@ -283,7 +283,7 @@ Credentials are sent only for images under `IMAGE_REGISTRY` that are not public 
    - otherwise `credsStore`, or an `auths` entry written by `docker login`.
 3. No credentials: an anonymous pull.
 
-Private images on another registry therefore need that registry set as `IMAGE_REGISTRY`. Credential helpers run at every pull, so short-lived tokens (ECR, GCP Artifact Registry) never go stale. Install the helper binary (`docker-credential-<name>`) on the runner host's `PATH`. When the runner itself runs in a container, mount the config directory and set `DOCKER_CONFIG`. Credentials and helper output are never logged.
+Whatever the runner's credentials can read, a user can set as an actor image if nobody has claimed that repository yet (see [Actor Image Ownership](#actor-image-ownership)). On a multi-user install, set `IMAGE_OWNER_PREFIX` so users can only claim repositories in their own namespace, or give the runner only credentials scoped to tenant images. Credential helpers run at every pull, so short-lived tokens (ECR, GCP Artifact Registry) never go stale. Install the helper binary (`docker-credential-<name>`) on the runner host's `PATH`. When the runner itself runs in a container, mount the config directory and set `DOCKER_CONFIG`. Credentials and helper output are never logged.
 
 ### Security flags
 

@@ -722,10 +722,11 @@ async function tagPinnedImage(digestRef: string): Promise<void> {
 
 /**
  * Pull a Docker image. Cache reuse is decided by ensureImage (image-guard.ts);
- * this only pulls. The registry credential is sent only when the plan says
- * the image is under IMAGE_REGISTRY: the daemon forwards X-Registry-Auth to
- * whatever registry the reference names, so sending it unconditionally would
- * hand the token to any host an actor's image points at.
+ * this only pulls. Credentials are resolved only when the plan allows it
+ * (never for public images), and resolveRegistryAuth only ever matches them
+ * to the image's own registry (IMAGE_REGISTRY_TOKEN only under
+ * IMAGE_REGISTRY): the daemon forwards X-Registry-Auth to whatever registry
+ * the reference names.
  */
 async function pullImage(
   image: string,
@@ -736,9 +737,9 @@ async function pullImage(
   console.log(`Pulling image ${image}...`);
   await writeLifecycleLog(runId, 'INFO', `Pulling image ${image}...`);
 
-  // Only under IMAGE_REGISTRY and never for public images (planImageFetch);
-  // resolved at pull time from env or Docker credential helpers, so
-  // short-lived tokens (ECR, GCP) are fresh. Other registries get no credentials.
+  // Never for public images (planImageFetch); resolved per registry at pull
+  // time from env or Docker credential helpers, so short-lived tokens (ECR,
+  // GCP) are fresh.
   const auth = useRegistryAuth ? await getRegistryAuth(image) : undefined;
 
   const pullOnce = () =>

@@ -207,7 +207,7 @@ export interface ImageFetchPlan {
   runRef: string;
   mode: 'digest' | 'verify-id' | 'always-pull' | 'tag-cache';
   expectedId?: string;
-  /** Send IMAGE_REGISTRY_USER/TOKEN with the pull. */
+  /** Resolve registry credentials for the pull (registry-auth.ts). */
   useRegistryAuth: boolean;
 }
 
@@ -228,11 +228,15 @@ export function planImageFetch(input: {
 }): ImageFetchPlan {
   const parsed = parseImageRef(input.ref);
   const registryPrefix = input.imageRegistry ? normalizeImagePrefix(input.imageRegistry) : null;
-  // Credentials only go to repositories under IMAGE_REGISTRY — never to
-  // whatever host an actor's image names.
   const underRegistry =
     !!parsed && !!registryPrefix && repositoryHasPrefix(parsed.repository, registryPrefix);
-  const useRegistryAuth = underRegistry && !input.isPublic;
+  // Never for public images: they need none, and sending one would let a
+  // public reference ride on the runner's access. For any other image the
+  // credential is resolved per registry by resolveRegistryAuth
+  // (registry-auth.ts): IMAGE_REGISTRY_TOKEN only under IMAGE_REGISTRY,
+  // Docker config / credential helpers only for the image's own host — so
+  // nothing is ever sent to a host it wasn't configured for.
+  const useRegistryAuth = !input.isPublic;
 
   const digest = parsed?.digest ?? input.imageDigest;
   if (digest) {
