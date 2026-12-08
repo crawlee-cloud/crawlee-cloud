@@ -71,6 +71,26 @@ describe('apify-client round-trip (integration)', () => {
     expect(record?.value).toEqual({ result: 'ok', count: 7 });
   });
 
+  it('round-trips record keys that apify-client >= 2.26 percent-encodes', async () => {
+    // 2.26 builds record paths with encodeURIComponent(key). The server must
+    // decode them back to the exact original key, or records written before
+    // the client upgrade (raw path) and after it (encoded path) would land
+    // under different storage keys.
+    const kv = await client.keyValueStores().getOrCreate('compat-kv-encoded-keys');
+    const keys = ['with space', 'a/b', 'hash#key', 'pct%41', 'ünïcödé'];
+
+    for (const [i, key] of keys.entries()) {
+      await client.keyValueStore(kv.id).setRecord({ key, value: { i } });
+    }
+    for (const [i, key] of keys.entries()) {
+      const record = await client.keyValueStore(kv.id).getRecord(key);
+      expect(record?.value, key).toEqual({ i });
+    }
+
+    const listed = await client.keyValueStore(kv.id).listKeys();
+    expect(listed.items.map((k) => k.key).sort()).toEqual([...keys].sort());
+  });
+
   it('returns falsy (not throw, not stub object) for a missing KV record via the SDK', async () => {
     // Apify SDK contract (apify-client v2.23.x):
     //   getRecord(key) tries the GET, then on the response:
@@ -231,7 +251,7 @@ describe('apify-client round-trip (integration)', () => {
     });
 
     it('client.actor(id).update() accepts a compressed body over 1 KB', async () => {
-      // apify-client 2.25 brotli-compresses bodies >= 1 KB (2.23 used gzip).
+      // apify-client >= 2.25 brotli-compresses bodies >= 1 KB (2.23 used gzip).
       const description = 'x'.repeat(2048);
       const updated = await client.actor(actorId).update({ description });
       expect(updated.description).toBe(description);

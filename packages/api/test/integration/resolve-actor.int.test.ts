@@ -1,7 +1,7 @@
 /**
  * username~name actor resolution and registry user scoping (#114, #77).
  *
- * Runs against real Postgres and a real HTTP listener so apify-client 2.25
+ * Runs against real Postgres and a real HTTP listener so apify-client 2.26
  * (which sends `username/name` as `username~name`) is exercised on the wire.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
@@ -215,7 +215,7 @@ describe('actor resolution by username~name (integration)', () => {
     expect(items.find((i) => i.name === 'no-run').stats.lastRunStartedAt).toBeNull();
   });
 
-  it('apify-client 2.25: client.actor("alice/my-actor").get() returns the actor', async () => {
+  it('apify-client 2.26: client.actor("alice/my-actor").get() returns the actor', async () => {
     const actor = await createActor(alice.token, 'my-actor');
     const client = new ApifyClient({ token: alice.token, baseUrl });
 
