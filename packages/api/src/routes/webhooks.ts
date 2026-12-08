@@ -2,9 +2,12 @@
  * Webhook routes - CRUD endpoints for managing webhooks and viewing delivery history.
  */
 
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import { nanoid } from 'nanoid';
+import type { z } from 'zod';
 import { CreateWebhookSchema, UpdateWebhookSchema } from '../schemas/webhooks.js';
+import { TERMINAL_RUN_STATUSES, type RunStatus } from '../schemas/runs.js';
+import { resolveActor, ACTOR_NOT_FOUND } from '../lib/resolve-actor.js';
 import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
 import { authenticate } from '../auth/middleware.js';
@@ -84,29 +87,155 @@ interface DeliveryRow {
   finished_at: Date | null;
 }
 
+type WebhookBody = Partial<z.infer<typeof CreateWebhookSchema>>;
+
+/**
+ * Where a webhook applies, from Apify's `condition` (or the legacy top-level
+ * `actorId`). Before, `condition` was stripped by Zod and the row was stored
+ * unscoped, so it fired for every run of the user (#149).
+ *   condition.actorId    -> actor_id (resolved like actor routes: id, name, username~name)
+ *   condition.actorRunId -> run_id, as per-run webhooks from run start are stored
+ *   condition.actorTaskId-> 400: tasks don't exist here
+ *   condition: null / actorId: null -> global (clears the scope on update)
+ * The legacy `actorId` goes through the same resolver, so it gets the same
+ * ownership check and name resolution. Sent together with
+ * `condition.actorId` (a GET -> PUT round trip does), both must name the
+ * same actor.
+ * Sends the error reply and returns null when the scope is invalid.
+ */
+async function resolveWebhookScope(
+  data: WebhookBody,
+  userId: string,
+  reply: FastifyReply,
+  allowRun: boolean
+): Promise<{ actorId?: string | null; runId?: string | null } | null> {
+  const resolveActorId = async (ref: string): Promise<string | null> => {
+    const actor = await resolveActor(ref, userId);
+    if (!actor) reply.status(404).send(ACTOR_NOT_FOUND);
+    return actor?.id ?? null;
+  };
+
+  const condition = data.condition;
+  if (condition === undefined || condition === null) {
+    if (typeof data.actorId === 'string') {
+      const actorId = await resolveActorId(data.actorId);
+      return actorId ? { actorId, runId: null } : null;
+    }
+    // Explicit null (either field) clears the scope; absent leaves it alone.
+    return condition === null || data.actorId === null ? { actorId: null, runId: null } : {};
+  }
+  if (condition.actorTaskId !== undefined) {
+    reply.status(400).send({
+      error: {
+        type: 'invalid-request',
+        message: 'Actor tasks are not supported; use condition.actorId or condition.actorRunId',
+      },
+    });
+    return null;
+  }
+  if (condition.actorId !== undefined) {
+    const actorId = await resolveActorId(condition.actorId);
+    if (!actorId) return null;
+    if (typeof data.actorId === 'string') {
+      const legacyId = await resolveActorId(data.actorId);
+      if (!legacyId) return null;
+      if (legacyId !== actorId) {
+        reply.status(400).send({
+          error: {
+            type: 'invalid-request',
+            message: 'actorId and condition.actorId name different actors; send one of them',
+          },
+        });
+        return null;
+      }
+    }
+    return { actorId, runId: null };
+  }
+  if (!allowRun) {
+    reply.status(400).send({
+      error: {
+        type: 'invalid-request',
+        message: 'A webhook cannot be moved to a run; create a new one with condition.actorRunId',
+      },
+    });
+    return null;
+  }
+  const run = await query<{ id: string; status: RunStatus }>(
+    'SELECT id, status FROM runs WHERE id = $1 AND user_id = $2',
+    [condition.actorRunId, userId]
+  );
+  if (!run.rows[0]) {
+    reply.status(404).send({ error: { type: 'record-not-found', message: 'Run not found' } });
+    return null;
+  }
+  // The runner fires run webhooks once, when the run ends. A webhook for a
+  // run that already ended would be accepted and never fire.
+  if (TERMINAL_RUN_STATUSES.includes(run.rows[0].status)) {
+    reply.status(400).send({
+      error: {
+        type: 'invalid-request',
+        message: `Run ${run.rows[0].id} has already finished (${run.rows[0].status}); its webhooks would never fire`,
+      },
+    });
+    return null;
+  }
+  return { actorId: null, runId: run.rows[0].id };
+}
+
+/**
+ * `headers`, or Apify's `headersTemplate` (a JSON-string object) when
+ * `headers` is absent. `null` (what GET returns when there are none) clears
+ * them; absent leaves them alone. Sends a 400 and returns false when the
+ * template doesn't parse.
+ */
+function resolveHeaders(
+  data: WebhookBody,
+  reply: FastifyReply
+): Record<string, string> | null | undefined | false {
+  if (data.headers !== undefined) return data.headers;
+  if (data.headersTemplate === undefined || data.headersTemplate === null) {
+    return data.headersTemplate;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data.headersTemplate);
+  } catch {
+    parsed = undefined;
+  }
+  const valid =
+    parsed !== null &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    Object.values(parsed).every((v) => typeof v === 'string');
+  if (!valid) {
+    reply.status(400).send({
+      error: {
+        type: 'validation_error',
+        message: 'headersTemplate must be a JSON object with string values',
+      },
+    });
+    return false;
+  }
+  return parsed as Record<string, string>;
+}
+
 export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);
 
   /**
    * POST /v2/webhooks - Create webhook
    */
-  fastify.post<{
-    Body: {
-      eventTypes: string[];
-      requestUrl: string;
-      payloadTemplate?: string;
-      actorId?: string;
-      headers?: Record<string, string>;
-      description?: string;
-      isEnabled?: boolean;
-    };
-  }>('/webhooks', async (request, reply) => {
+  fastify.post<{ Body: WebhookBody }>('/webhooks', async (request, reply) => {
     const data = CreateWebhookSchema.parse(request.body);
+    const scope = await resolveWebhookScope(data, request.user!.id, reply, true);
+    if (!scope) return reply;
+    const headers = resolveHeaders(data, reply);
+    if (headers === false) return reply;
 
     const id = nanoid();
     const result = await query<WebhookRow>(
-      `INSERT INTO webhooks (id, user_id, event_types, request_url, payload_template, actor_id, headers, description, is_enabled)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      `INSERT INTO webhooks (id, user_id, event_types, request_url, payload_template, actor_id, run_id, headers, description, is_enabled)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        RETURNING *`,
       [
         id,
@@ -114,8 +243,9 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
         data.eventTypes,
         data.requestUrl,
         data.payloadTemplate ?? null,
-        data.actorId ?? null,
-        data.headers ? JSON.stringify(data.headers) : null,
+        scope.actorId ?? null,
+        scope.runId ?? null,
+        headers ? JSON.stringify(headers) : null,
         data.description ?? null,
         data.isEnabled ?? true,
       ]
@@ -271,18 +401,35 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.put<{
     Params: { webhookId: string };
-    Body: {
-      eventTypes?: string[];
-      requestUrl?: string;
-      payloadTemplate?: string;
-      actorId?: string;
-      headers?: Record<string, string>;
-      description?: string;
-      isEnabled?: boolean;
-    };
+    Body: WebhookBody;
   }>('/webhooks/:webhookId', async (request, reply) => {
     const { webhookId } = request.params;
     const updates = UpdateWebhookSchema.parse(request.body);
+
+    // Per-run webhooks are readable (GET) but immutable: say so instead of
+    // the 404 the guarded UPDATE below would produce.
+    const existing = await query<{ run_id: string | null }>(
+      'SELECT run_id FROM webhooks WHERE id = $1 AND user_id = $2',
+      [webhookId, request.user!.id]
+    );
+    if (!existing.rows[0]) {
+      reply.status(404);
+      return { error: { type: 'record-not-found', message: 'Webhook not found' } };
+    }
+    if (existing.rows[0].run_id !== null) {
+      reply.status(400);
+      return {
+        error: {
+          type: 'invalid-request',
+          message: 'Per-run webhooks cannot be updated; delete it and create a new one',
+        },
+      };
+    }
+
+    const scope = await resolveWebhookScope(updates, request.user!.id, reply, false);
+    if (!scope) return reply;
+    const headers = resolveHeaders(updates, reply);
+    if (headers === false) return reply;
 
     const setClauses: string[] = ['modified_at = NOW()'];
     const values: unknown[] = [];
@@ -300,13 +447,14 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
       setClauses.push(`payload_template = $${paramIndex++}`);
       values.push(updates.payloadTemplate);
     }
-    if (updates.actorId !== undefined) {
+    if (scope.actorId !== undefined) {
       setClauses.push(`actor_id = $${paramIndex++}`);
-      values.push(updates.actorId);
+      values.push(scope.actorId);
     }
-    if (updates.headers !== undefined) {
+    if (headers !== undefined) {
       setClauses.push(`headers = $${paramIndex++}`);
-      values.push(JSON.stringify(updates.headers));
+      // SQL NULL, not the JSONB literal `null`, when clearing.
+      values.push(headers === null ? null : JSON.stringify(headers));
     }
     if (updates.description !== undefined) {
       setClauses.push(`description = $${paramIndex++}`);
@@ -321,12 +469,11 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
 
     // Add user_id filter for authorization
     values.push(request.user!.id);
-    // `run_id IS NULL` rejects updates to per-run webhooks: they're
-    // immutable post-dispatch and would race with delivery if mutated.
-    // The 0-row RETURNING falls through to the existing 404 path — same
-    // shape as "wrong owner" or "missing", which is fine: per-run rows
-    // are an internal mechanism, not a separate user-facing resource.
-    // (DELETE allows per-run rows on purpose — see comment below.)
+    // `run_id IS NULL` keeps per-run webhooks immutable (they would race
+    // with delivery if mutated). The pre-check above already answers 400 for
+    // them; this guard only matters if the row changes in between, and then
+    // falls through to the 404 below. (DELETE allows per-run rows on purpose
+    // — see comment below.)
     const result = await query<WebhookRow>(
       `UPDATE webhooks SET ${setClauses.join(', ')}
        WHERE id = $${paramIndex} AND user_id = $${paramIndex + 1}
@@ -754,7 +901,16 @@ function formatWebhook(row: WebhookRow) {
     // debugging delivery can see which run a webhook belongs to without
     // hitting the database directly. Always null for admin webhooks.
     runId: row.run_id,
+    // Apify shape of the same scope; null for a global webhook (a Crawlee
+    // Cloud extension: Apify always has a condition).
+    condition: row.run_id
+      ? { actorRunId: row.run_id }
+      : row.actor_id
+        ? { actorId: row.actor_id }
+        : null,
+    isAdHoc: row.run_id !== null,
     headers: row.headers,
+    headersTemplate: row.headers ? JSON.stringify(row.headers) : null,
     description: row.description,
     isEnabled: row.is_enabled,
     createdAt: row.created_at,

@@ -10,6 +10,7 @@
  * deliveries. The three WHERE clauses are also compared as source text by
  * packages/runner/test/webhook-retry.test.ts; this proves the SQL itself.
  */
+import { nanoid } from 'nanoid';
 import { describe, it, expect, beforeAll, afterEach, afterAll, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { createTestApp, runMigrations, createTestUser, cleanDatabase } from './setup.js';
@@ -59,7 +60,27 @@ describe('Run-event webhooks are scoped to the run owner (integration)', () => {
     };
     const ownGlobal = await hook(a.token);
     await hook(b.token);
-    await hook(b.token, { actorId });
+    // B can no longer bind a webhook to A's actor through the API (the
+    // actor is resolved in B's scope)...
+    const crossTenant = await app.inject({
+      method: 'POST',
+      url: '/v2/webhooks',
+      headers: { authorization: `Bearer ${b.token}` },
+      payload: {
+        requestUrl: 'https://consumer.example.com/hook',
+        eventTypes: [eventType],
+        actorId,
+      },
+    });
+    expect(crossTenant.statusCode).toBe(404);
+    // ...so seed such a row directly: delivery must stay owner-scoped even if
+    // one exists (rows created before that check, or by a future bug).
+    const { query } = await import('../../src/db/index.js');
+    await query(
+      `INSERT INTO webhooks (id, user_id, event_types, request_url, actor_id)
+       VALUES ($1, $2, $3, 'https://consumer.example.com/hook', $4)`,
+      [nanoid(), b.userId, [eventType], actorId]
+    );
 
     const run = await app.inject({
       method: 'POST',

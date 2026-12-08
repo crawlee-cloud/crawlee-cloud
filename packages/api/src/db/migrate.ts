@@ -292,6 +292,24 @@ ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS modified_at TIMESTAMPTZ DEFAULT NO
 ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS run_id VARCHAR(21) REFERENCES runs(id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS idx_webhooks_run_id ON webhooks(run_id) WHERE run_id IS NOT NULL;
 
+-- An actor-scoped webhook must go with its actor. The column was created
+-- ON DELETE SET NULL, which turned it into a global webhook firing for every
+-- run of the user once the actor was deleted. Swap the FK for CASCADE once
+-- (no-op when it already cascades). Rows already orphaned by an earlier
+-- delete are indistinguishable from global webhooks and are left alone.
+DO $$
+DECLARE fk text;
+BEGIN
+  SELECT conname INTO fk FROM pg_constraint
+   WHERE conrelid = 'webhooks'::regclass AND contype = 'f'
+     AND confrelid = 'actors'::regclass AND confdeltype <> 'c';
+  IF fk IS NOT NULL THEN
+    EXECUTE format('ALTER TABLE webhooks DROP CONSTRAINT %I', fk);
+    ALTER TABLE webhooks ADD CONSTRAINT webhooks_actor_id_fkey
+      FOREIGN KEY (actor_id) REFERENCES actors(id) ON DELETE CASCADE;
+  END IF;
+END $$;
+
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_webhooks_scope') THEN
     ALTER TABLE webhooks ADD CONSTRAINT chk_webhooks_scope

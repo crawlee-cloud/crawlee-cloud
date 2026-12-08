@@ -560,13 +560,13 @@ function CreateForm({
         // string and null differently in some payload templates. Send
         // undefined so the field is omitted from the patch when blank.
         description: description || undefined,
-        // actorId='' means "global" → send undefined to clear in edit mode.
-        actorId: actorId || undefined,
         eventTypes: Array.from(selected),
       };
+      // actorId='' means "global". On edit, null clears an existing actor
+      // scope (undefined would leave it unchanged); on create, omit it.
       const saved = isEdit
-        ? await updateWebhook(initial.id, payload)
-        : await createWebhook(payload);
+        ? await updateWebhook(initial.id, { ...payload, actorId: actorId || null })
+        : await createWebhook({ ...payload, actorId: actorId || undefined });
       onSaved(saved);
     } catch (err) {
       const msg = (err as Error).message;

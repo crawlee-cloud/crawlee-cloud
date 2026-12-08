@@ -1203,7 +1203,7 @@ export async function updateWebhook(
     eventTypes: string[];
     requestUrl: string;
     payloadTemplate: string;
-    actorId: string;
+    actorId: string | null;
     headers: Record<string, string>;
     description: string;
     isEnabled: boolean;
