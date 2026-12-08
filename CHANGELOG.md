@@ -17,6 +17,8 @@ All notable changes to this project will be documented in this file.
 
 ### CI
 
+- **Integration tests actually run in CI** — the `integration-tests` job (and the nightly compat run) invoked a root vitest config that the root `vitest.workspace.ts` overrode, so they re-ran the unit suites and no `*.int.test.ts` file ever executed. They now run the API package's own `test:integration` script (#166).
+- **`apify-client` compat target moved to 2.26.1** (from 2.25.0) — 2.26 percent-encodes IDs and record keys in request paths, replaces every `/` in `username/name` with `~`, stops `waitForFinish` after 3 s of consecutive 404s, and skips compressing already-compressed bodies. A new integration test round-trips record keys containing spaces, `/`, `#`, `%` and non-ASCII characters (it fails on 2.25, which cannot address such keys). `actor().server()` / `standby()` (new in 2.26) are not supported: the platform has no standby URL.
 - **Nightly `apify-client` compatibility run** — a scheduled workflow installs the newest published `apify-client` and runs the integration suite against it, so a client release that changes how it calls the API (as 2.23.4 did with `/v2/actors`, #109) shows up within a day instead of when a user reports it. The README carries its status badge.
 
 ### Docs
