@@ -32,7 +32,7 @@ export interface Config {
   // Actor image ownership (image-policy.ts). Must match the API's values.
   // ALLOWED_IMAGE_PREFIXES: public base-image prefixes anyone may run.
   allowedImagePrefixes: string;
-  // IMAGE_OWNER_PREFIX: per-user namespace template ({userId}, {username}).
+  // IMAGE_OWNER_PREFIX: per-user namespace template; must contain {username}.
   imageOwnerPrefix: string;
   // WEBHOOK_ALLOW_PRIVATE_CIDRS: opt-in private ranges webhooks may reach.
   webhookAllowPrivateCidrs: string;

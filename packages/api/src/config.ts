@@ -58,7 +58,7 @@ export interface Config {
   // runner reads the same two variables and must be configured identically.
   /** ALLOWED_IMAGE_PREFIXES: public base-image prefixes anyone may run. */
   allowedImagePrefixes: string;
-  /** IMAGE_OWNER_PREFIX: per-user namespace template ({userId}, {username}). */
+  /** IMAGE_OWNER_PREFIX: per-user namespace template; must contain {username}. */
   imageOwnerPrefix: string;
   /** WEBHOOK_ALLOW_PRIVATE_CIDRS: opt-in private ranges webhooks may reach. */
   webhookAllowPrivateCidrs: string;
