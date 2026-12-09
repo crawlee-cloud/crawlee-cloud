@@ -42,7 +42,7 @@ npm run dev --workspace=@crawlee-cloud/dashboard
 ### Testing & Quality
 
 ```bash
-# Run all tests (uses vitest workspace)
+# Run all tests (turbo runs each package's vitest config; root `npx vitest run` uses `test.projects`)
 npm test
 
 # Run tests for specific package

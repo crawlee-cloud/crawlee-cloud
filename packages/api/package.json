@@ -55,6 +55,6 @@
     "apify-client": "^2.26.1",
     "tsx": "^4.7.0",
     "typescript": "^5.7.2",
-    "vitest": "^3.2.6"
+    "vitest": "^4.1.12"
   }
 }

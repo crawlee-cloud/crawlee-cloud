@@ -16,7 +16,9 @@ export default defineConfig({
         lines: 30,
         statements: 30,
         functions: 40,
-        branches: 78,
+        // Re-baselined for vitest 4, whose AST-based v8 remapping counts
+        // more branches (same code: 88.6% under vitest 3, 75.2% under 4).
+        branches: 74,
       },
     },
   },

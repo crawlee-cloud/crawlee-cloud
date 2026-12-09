@@ -93,7 +93,7 @@ export function applyWebhookTemplate(
     if (Array.isArray(node)) return node.map(walk);
     if (node !== null && typeof node === 'object') {
       const out: Record<string, unknown> = {};
-      for (const k of Object.keys(node as Record<string, unknown>)) {
+      for (const k of Object.keys(node)) {
         out[k] = walk((node as Record<string, unknown>)[k]);
       }
       return out;

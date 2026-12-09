@@ -7,8 +7,8 @@ export default defineConfig({
     testTimeout: 60_000,
     hookTimeout: 60_000,
     pool: 'forks',
-    poolOptions: {
-      forks: { singleFork: true },
-    },
+    // One file at a time: the suites share one database (vitest 4 replaced
+    // poolOptions.forks.singleFork with maxWorkers).
+    maxWorkers: 1,
   },
 });
