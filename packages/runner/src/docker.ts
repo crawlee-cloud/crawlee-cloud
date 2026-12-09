@@ -981,6 +981,21 @@ export function buildActorEnv(options: {
 
     // Also set CRAWLEE_ variants for newer crawlers
     CRAWLEE_STORAGE_DIR: '/tmp/storage',
+
+    // The ACTOR_* names newer SDKs and apify-client read (@apify/consts
+    // ACTOR_ENV_VARS). apify-client's setStatusMessage() — and so
+    // Actor.setStatusMessage() — reads only ACTOR_RUN_ID and was a no-op
+    // without it.
+    ACTOR_ID: actorId,
+    ACTOR_RUN_ID: runId,
+    ACTOR_DEFAULT_DATASET_ID: defaultDatasetId,
+    ACTOR_DEFAULT_KEY_VALUE_STORE_ID: defaultKeyValueStoreId,
+    ACTOR_DEFAULT_REQUEST_QUEUE_ID: defaultRequestQueueId,
+    ACTOR_INPUT_KEY: 'INPUT',
+    ACTOR_MEMORY_MBYTES: String(memoryMbytes),
+    ACTOR_TIMEOUT_AT: timeoutAt,
+    ACTOR_WEB_SERVER_PORT: '4321',
+    ACTOR_WEB_SERVER_URL: `http://run-${runId}:4321`,
   };
 
   // Apify proxy env injection — only when non-null. An empty env var

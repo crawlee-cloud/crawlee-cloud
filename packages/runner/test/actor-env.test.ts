@@ -187,7 +187,9 @@ describe('mergeActorEnv — reserved platform variables', () => {
       'ACTOR_RUN_ID',
       'ACTOR_TIMEOUT_AT',
     ]);
-    expect(env.ACTOR_RUN_ID).toBeUndefined();
+    // The platform's own values win (and are set for apify-client).
+    expect(env.ACTOR_RUN_ID).toBe(platform.APIFY_ACTOR_RUN_ID);
+    expect(env.ACTOR_DEFAULT_DATASET_ID).toBe(platform.APIFY_DEFAULT_DATASET_ID);
   });
 
   it("leaves actors' own ACTOR_* settings alone", () => {
