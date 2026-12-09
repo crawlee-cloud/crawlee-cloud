@@ -659,46 +659,6 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       return ACTOR_NOT_FOUND;
     }
 
-    const setClauses: string[] = ['modified_at = NOW()'];
-    const values: unknown[] = [];
-    let paramIndex = 1;
-
-    if (updates.name !== undefined) {
-      setClauses.push(`name = $${paramIndex++}`);
-      values.push(updates.name);
-    }
-    if (updates.title !== undefined) {
-      setClauses.push(`title = $${paramIndex++}`);
-      values.push(updates.title);
-    }
-    if (updates.description !== undefined) {
-      setClauses.push(`description = $${paramIndex++}`);
-      values.push(updates.description);
-    }
-    if (updates.defaultRunOptions !== undefined) {
-      setClauses.push(`default_run_options = $${paramIndex++}`);
-      values.push(JSON.stringify(updates.defaultRunOptions));
-    }
-    if (updates.maxRetries !== undefined) {
-      setClauses.push(`max_retries = $${paramIndex++}`);
-      values.push(updates.maxRetries);
-    }
-    if (updates.retryDelaySecs !== undefined) {
-      setClauses.push(`retry_delay_secs = $${paramIndex++}`);
-      values.push(updates.retryDelaySecs);
-    }
-    if (updates.proxyPassword !== undefined) {
-      setClauses.push(`proxy_password_encrypted = $${paramIndex++}`);
-      values.push(
-        updates.proxyPassword === null ? null : encryptProxyPassword(updates.proxyPassword)
-      );
-    }
-
-    values.push(current.id);
-    const actorIdParam = paramIndex++;
-    values.push(request.user!.id);
-    const userIdParam = paramIndex++;
-
     const client = await getClient();
     let releaseError: Error | undefined;
     let updatedActor: ActorRow;
@@ -726,6 +686,46 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
           return DEFINITION_REQUIRES_IMAGE;
         }
       }
+
+      const setClauses: string[] = ['modified_at = clock_timestamp()'];
+      const values: unknown[] = [];
+      let paramIndex = 1;
+
+      if (updates.name !== undefined) {
+        setClauses.push(`name = $${paramIndex++}`);
+        values.push(updates.name);
+      }
+      if (updates.title !== undefined) {
+        setClauses.push(`title = $${paramIndex++}`);
+        values.push(updates.title);
+      }
+      if (updates.description !== undefined) {
+        setClauses.push(`description = $${paramIndex++}`);
+        values.push(updates.description);
+      }
+      if (updates.defaultRunOptions !== undefined) {
+        setClauses.push(`default_run_options = $${paramIndex++}`);
+        values.push(JSON.stringify(updates.defaultRunOptions));
+      }
+      if (updates.maxRetries !== undefined) {
+        setClauses.push(`max_retries = $${paramIndex++}`);
+        values.push(updates.maxRetries);
+      }
+      if (updates.retryDelaySecs !== undefined) {
+        setClauses.push(`retry_delay_secs = $${paramIndex++}`);
+        values.push(updates.retryDelaySecs);
+      }
+      if (updates.proxyPassword !== undefined) {
+        setClauses.push(`proxy_password_encrypted = $${paramIndex++}`);
+        values.push(
+          updates.proxyPassword === null ? null : encryptProxyPassword(updates.proxyPassword)
+        );
+      }
+
+      values.push(current.id);
+      const actorIdParam = paramIndex++;
+      values.push(request.user!.id);
+      const userIdParam = paramIndex++;
 
       const result = await client.query<ActorRow>(
         `
