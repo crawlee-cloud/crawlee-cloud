@@ -10,33 +10,29 @@
  *
  * The rule (first match wins), evaluated on the normalised *repository*
  * (registry host + path; tag and digest stripped, so owning
- * `ghcr.io/org/actor-x` covers every tag and digest of it). Every
- * ownership fact is checked before the caller's namespace, so a namespace
- * that happens to cover someone else's repository (a username such as
- * `library` or `actor-foo`) never overrides it:
+ * `ghcr.io/org/actor-x` covers every tag and digest of it). Ownership is
+ * checked before the caller's namespace, so a namespace that happens to
+ * cover someone else's repository (a username such as `library` or
+ * `actor-foo`) never overrides it:
  *
  *   1. public  — under a prefix in ALLOWED_IMAGE_PREFIXES: anyone may use
  *                it, and nobody can claim it.
  *   2. owner   — recorded in image_repository_owners for the caller.
  *   3. owned-by-other — recorded for any other user: rejected.
- *   4. fallback-owner — unclaimed, and the repository is the image the
- *                runner derives for an actor without one
- *                (`crawlee-cloud/actor-<name>`, `<IMAGE_REGISTRY>/actor-<name>`):
- *                owned implicitly by the user with the oldest image-less
- *                actor of that name; anyone else is rejected. Names are only
- *                unique per user, so without this a second user's
- *                same-named actor would run the first user's image.
- *   5. fallback-name — an unclaimed fallback repository with no implicit
- *                owner may only be claimed for an actor of that name
- *                (`crc push` of actor `foo` writes `…/actor-foo`); setting
- *                it on any other actor would squat another actor's name.
- *   6. namespace — under the caller's own prefix, IMAGE_OWNER_PREFIX with
- *                `{userId}` / `{username}` expanded (reserved usernames
- *                such as `library` and `crawlee-cloud` have no namespace).
- *   7. outside-namespace — IMAGE_OWNER_PREFIX is set: unclaimed
+ *   4. namespace — under the caller's own prefix, IMAGE_OWNER_PREFIX with
+ *                `{username}` expanded (reserved usernames such as
+ *                `library` and `crawlee-cloud` have no namespace).
+ *   5. outside-namespace — IMAGE_OWNER_PREFIX is set: unclaimed
  *                repositories outside the caller's prefix are rejected.
- *   8. unclaimed — otherwise allowed; the caller is recorded as owner
+ *   6. unclaimed — otherwise allowed; the caller is recorded as owner
  *                (first claim).
+ *
+ * The runner's name-derived fallback images (`crawlee-cloud/actor-<name>`,
+ * `<IMAGE_REGISTRY>/actor-<name>`) follow the same rule. Their owners at
+ * upgrade time were recorded once by the migration (fallbackRepositories,
+ * migrateImageOwnership in the API); ownership is never inferred from
+ * actor names at run time, since names are only unique per user and can
+ * be changed.
  */
 
 /** A parsed, normalised image reference. */
@@ -190,7 +186,12 @@ export function expandOwnerPrefix(
   if (!template.trim()) return null;
   // An unknown identity must never expand to a shorter, shared prefix.
   if (template.includes('{username}') && !username) return null;
-  if (template.includes('{username}') && RESERVED_NAMESPACE_USERNAMES.has(username!)) {
+  // `actor-*` would make the namespace a runner fallback repository
+  // (<registry>/actor-<name>), i.e. another actor's default image.
+  if (
+    template.includes('{username}') &&
+    (RESERVED_NAMESPACE_USERNAMES.has(username!) || username!.startsWith('actor-'))
+  ) {
     return null;
   }
   if (template.includes('{userId}') && !userId) return null;
@@ -200,32 +201,24 @@ export function expandOwnerPrefix(
 }
 
 export type ImageAccessDecision =
-  | { allowed: true; reason: 'public' | 'namespace' | 'owner' | 'fallback-owner' | 'unclaimed' }
-  | { allowed: false; reason: 'owned-by-other' | 'fallback-name' | 'outside-namespace' };
+  | { allowed: true; reason: 'public' | 'namespace' | 'owner' | 'unclaimed' }
+  | { allowed: false; reason: 'owned-by-other' | 'outside-namespace' };
 
 /** Allowed reasons after which the caller should be recorded as owner. */
-export const CLAIMING_REASONS: ReadonlySet<string> = new Set([
-  'namespace',
-  'fallback-owner',
-  'unclaimed',
-]);
+export const CLAIMING_REASONS: ReadonlySet<string> = new Set(['namespace', 'unclaimed']);
 
 /**
- * The actor name when `repository` is a runner fallback image
- * (`docker.io/crawlee-cloud/actor-<name>` or `<IMAGE_REGISTRY>/actor-<name>`),
- * else null. Lowercase, like the repository.
+ * The repositories of the runner's fallback images for an actor without
+ * an image (`crawlee-cloud/actor-<name>`, plus `<IMAGE_REGISTRY>/actor-<name>`
+ * when a registry is set), normalised like parseImageRef. Used once, by
+ * the ownership migration, to record who already ran those images.
  */
-export function fallbackActorName(repository: string, imageRegistry: string): string | null {
-  const bases = ['docker.io/crawlee-cloud'];
+export function fallbackRepositories(actorName: string, imageRegistry: string): string[] {
+  const name = actorName.toLowerCase();
+  const repositories = [`docker.io/crawlee-cloud/actor-${name}`];
   const registry = imageRegistry ? normalizeImagePrefix(imageRegistry) : null;
-  if (registry) bases.push(registry);
-  for (const base of bases) {
-    const prefix = `${base}/actor-`;
-    if (!repository.startsWith(prefix)) continue;
-    const name = repository.slice(prefix.length);
-    if (name && !name.includes('/')) return name;
-  }
-  return null;
+  if (registry) repositories.push(`${registry}/actor-${name}`);
+  return repositories;
 }
 
 /** The ownership rule (see the module comment). Pure. */
@@ -237,33 +230,12 @@ export function decideImageAccess(input: {
   owners: string[];
   allowedPrefixes: string[];
   ownerPrefixTemplate: string;
-  /**
-   * fallbackActorName(image.repository, IMAGE_REGISTRY): the actor name when
-   * the repository is a runner fallback image, else null/undefined.
-   */
-  fallbackName?: string | null;
-  /**
-   * For a fallback repository, the user owning the oldest image-less actor
-   * of that name; null/undefined otherwise.
-   */
-  implicitOwner?: string | null;
-  /** Name of the actor the image is being set on / run for; null if none. */
-  actorName: string | null;
 }): ImageAccessDecision {
   const { image, userId, username, owners, allowedPrefixes, ownerPrefixTemplate } = input;
-  const { fallbackName, implicitOwner, actorName } = input;
   if (isPublicImage(image, allowedPrefixes)) return { allowed: true, reason: 'public' };
 
   if (owners.includes(userId)) return { allowed: true, reason: 'owner' };
   if (owners.length > 0) return { allowed: false, reason: 'owned-by-other' };
-  if (implicitOwner) {
-    return implicitOwner === userId
-      ? { allowed: true, reason: 'fallback-owner' }
-      : { allowed: false, reason: 'owned-by-other' };
-  }
-  if (fallbackName && actorName?.toLowerCase() !== fallbackName) {
-    return { allowed: false, reason: 'fallback-name' };
-  }
 
   const ownPrefix = expandOwnerPrefix(ownerPrefixTemplate, userId, username);
   if (ownPrefix && repositoryHasPrefix(image.repository, ownPrefix)) {
@@ -276,15 +248,13 @@ export function decideImageAccess(input: {
 /** Operator-facing explanation of a rejection. */
 export function describeImageDenial(
   ref: string,
-  reason: 'owned-by-other' | 'fallback-name' | 'outside-namespace' | 'invalid'
+  reason: 'owned-by-other' | 'outside-namespace' | 'invalid'
 ): string {
   switch (reason) {
     case 'invalid':
       return `Invalid image reference: ${ref}`;
     case 'owned-by-other':
       return `Image ${ref} belongs to a repository owned by another user`;
-    case 'fallback-name':
-      return `Image ${ref} is the platform's default image name for another actor name; it can only be set on your actor of that name`;
     case 'outside-namespace':
       return `Image ${ref} is outside your image namespace (IMAGE_OWNER_PREFIX) and not an allowed public image (ALLOWED_IMAGE_PREFIXES)`;
   }

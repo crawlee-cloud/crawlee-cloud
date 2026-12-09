@@ -90,45 +90,52 @@ describe('image ownership (integration)', () => {
     ).toBe(200);
   });
 
-  it("rejects claiming the fallback image of another user's older image-less actor", async () => {
+  it("a fallback image is first-claim, and renaming an actor can't take it over", async () => {
     await users();
-    const create = (token: string) =>
+    const create = (token: string, name: string) =>
       app.inject({
         method: 'POST',
         url: '/v2/acts',
         headers: { authorization: `Bearer ${token}` },
-        payload: { name: 'scraper' },
+        payload: { name },
       });
-    expect((await create(alice.token)).statusCode).toBe(201);
-    expect((await create(bob.token)).statusCode).toBe(201);
+    // Bob's older image-less actor is renamed to Alice's name after the
+    // fact: with no name-based inference, it gains nothing.
+    const old = await create(bob.token, 'unrelated');
+    expect(old.statusCode).toBe(201);
 
-    // The runner runs crawlee-cloud/actor-scraper:latest for both actors;
-    // Alice's is older, so it is hers.
+    // Alice's `crc push` registers before uploading: it claims the image.
+    expect(
+      (await push(alice.token, 'scraper', 'crawlee-cloud/actor-scraper:latest')).statusCode
+    ).toBe(201);
+
+    const rename = await app.inject({
+      method: 'PUT',
+      url: `/v2/acts/${old.json().data.id as string}`,
+      headers: { authorization: `Bearer ${bob.token}` },
+      payload: { name: 'scraper' },
+    });
+    expect(rename.statusCode).toBe(200);
+    // Bob can't point an actor at it; his image-less `scraper` is refused by
+    // the runner (owned-by-other, covered in the runner's image-guard tests).
     expect(
       (await push(bob.token, 'scraper', 'crawlee-cloud/actor-scraper:latest')).statusCode
     ).toBe(403);
-    expect(
-      (await push(alice.token, 'scraper', 'crawlee-cloud/actor-scraper:latest')).statusCode
-    ).toBe(200);
+    expect((await push(bob.token, 'other', 'crawlee-cloud/actor-scraper:2')).statusCode).toBe(403);
   });
 
-  it('rejects squatting the fallback image name of another actor name', async () => {
+  it('an unclaimed actor-<name> image can be used by an actor with a different name', async () => {
     await users();
-    // Nobody has an actor "foo" yet: Bob can't park its default image on "bar"…
-    const squat = await push(bob.token, 'bar', 'crawlee-cloud/actor-foo:latest');
-    expect(squat.statusCode).toBe(403);
-    expect(squat.json().error.message).toMatch(/default image name/);
-    // …so Alice's `crc push` of "foo" can still claim it.
-    expect((await push(alice.token, 'foo', 'crawlee-cloud/actor-foo:latest')).statusCode).toBe(201);
-    // A rename via PUT is checked against the new name.
-    const bar = await push(bob.token, 'bar', 'ghcr.io/bob-org/actor-bar:1');
-    const put = await app.inject({
-      method: 'PUT',
-      url: `/v2/acts/${bar.json().data.id as string}`,
-      headers: { authorization: `Bearer ${bob.token}` },
-      payload: { name: 'qux', defaultRunOptions: { image: 'crawlee-cloud/actor-qux:latest' } },
-    });
-    expect(put.statusCode).toBe(200);
+    // e.g. a CI-built image shared by a staging copy of the actor.
+    expect(
+      (await push(alice.token, 'scraper-prod', 'crawlee-cloud/actor-scraper:1')).statusCode
+    ).toBe(201);
+    expect(
+      (await push(alice.token, 'scraper-staging', 'crawlee-cloud/actor-scraper:1')).statusCode
+    ).toBe(201);
+    expect((await push(bob.token, 'scraper', 'crawlee-cloud/actor-scraper:1')).statusCode).toBe(
+      403
+    );
   });
 
   it('lets anyone use allowlisted public images, without claiming them', async () => {
@@ -170,7 +177,8 @@ describe('image ownership (integration)', () => {
       await client.query(`SET search_path TO ${schemaName}`);
       await client.query(`
         CREATE TABLE users (id VARCHAR(21) PRIMARY KEY);
-        CREATE TABLE actors (id VARCHAR(21) PRIMARY KEY, user_id VARCHAR(21), default_run_options JSONB);
+        CREATE TABLE actors (id VARCHAR(21) PRIMARY KEY, user_id VARCHAR(21), default_run_options JSONB,
+          name TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
         CREATE TABLE actor_builds (id VARCHAR(21) PRIMARY KEY, actor_id VARCHAR(21), status TEXT, image_name TEXT);
         INSERT INTO users VALUES ('u1'), ('u2');
         INSERT INTO actors VALUES
@@ -179,6 +187,13 @@ describe('image ownership (integration)', () => {
           ('a3', 'u1', '{"image": "crawlee-cloud/actor-same:latest"}'),
           ('a4', NULL, '{"image": "ghcr.io/org/orphan:latest"}'),
           ('a5', 'u2', '{"image": "Not Valid"}');
+        -- Image-less actors run crawlee-cloud/actor-<name>: the oldest
+        -- per name (case-insensitive) owns it; an explicit claim wins.
+        INSERT INTO actors (id, user_id, default_run_options, name, created_at) VALUES
+          ('f1', 'u2', NULL, 'Scraper', '2024-02-01'),
+          ('f2', 'u1', '{}', 'scraper', '2024-01-01'),
+          ('f3', 'u2', '{"image": ""}', 'same', '2023-01-01'),
+          ('f4', NULL, NULL, 'orphaned', '2023-01-01');
         INSERT INTO actor_builds VALUES
           ('b1', 'a1', 'SUCCEEDED', 'ghcr.io/org/actor-old:0.1'),
           ('b2', 'a1', 'RUNNING', 'crawlee-cloud/generated:abc');
@@ -197,6 +212,11 @@ describe('image ownership (integration)', () => {
         {
           repository: 'docker.io/crawlee-cloud/actor-same',
           user_id: 'u2',
+          source: 'grandfathered',
+        },
+        {
+          repository: 'docker.io/crawlee-cloud/actor-scraper',
+          user_id: 'u1',
           source: 'grandfathered',
         },
         { repository: 'ghcr.io/org/actor-old', user_id: 'u1', source: 'grandfathered' },

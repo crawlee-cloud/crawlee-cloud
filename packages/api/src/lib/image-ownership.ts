@@ -15,20 +15,10 @@ import {
   isPublicImage,
   decideImageAccess,
   describeImageDenial,
-  fallbackActorName,
+  fallbackRepositories,
   CLAIMING_REASONS,
   type ImageAccessDecision,
 } from './image-policy.js';
-
-/**
- * Implicit owner of a runner fallback image: the user with the oldest actor
- * of that name that has no explicit image. KEEP-IN-SYNC with the runner's
- * copy in packages/runner/src/image-guard.ts.
- */
-export const IMPLICIT_FALLBACK_OWNER_SQL = `SELECT user_id FROM actors
-  WHERE lower(name) = $1 AND user_id IS NOT NULL
-    AND COALESCE(default_run_options->>'image', '') = ''
-  ORDER BY created_at, id LIMIT 1`;
 
 export type ImageAuthorization =
   | { ok: true; reason: Extract<ImageAccessDecision, { allowed: true }>['reason'] }
@@ -44,9 +34,7 @@ export type ImageAuthorization =
  */
 export async function authorizeImageForUser(
   userId: string,
-  ref: string,
-  /** Name the actor will have after the write (fallback images are per name). */
-  actorName: string | null
+  ref: string
 ): Promise<ImageAuthorization> {
   const image = parseImageRef(ref);
   if (!image) {
@@ -80,14 +68,6 @@ export async function authorizeImageForUser(
       'SELECT user_id FROM image_repository_owners WHERE repository = $1',
       [image.repository]
     );
-    let implicitOwner: string | null = null;
-    const fallbackName = fallbackActorName(image.repository, config.imageRegistry);
-    if (owners.rows.length === 0 && fallbackName) {
-      const implicit = await client.query<{ user_id: string }>(IMPLICIT_FALLBACK_OWNER_SQL, [
-        fallbackName,
-      ]);
-      implicitOwner = implicit.rows[0]?.user_id ?? null;
-    }
     const decision = decideImageAccess({
       image,
       userId,
@@ -95,9 +75,6 @@ export async function authorizeImageForUser(
       owners: owners.rows.map((r) => r.user_id),
       allowedPrefixes,
       ownerPrefixTemplate: config.imageOwnerPrefix,
-      fallbackName,
-      implicitOwner,
-      actorName,
     });
     if (!decision.allowed) {
       await client.query('ROLLBACK');
@@ -194,15 +171,35 @@ export async function migrateImageOwnership(
     );
 
     const owners = new Map<string, Set<string>>();
+    const record = (repository: string, userId: string): void => {
+      const set = owners.get(repository) ?? new Set<string>();
+      set.add(userId);
+      owners.set(repository, set);
+    };
     for (const row of rows.rows) {
       const parsed = parseImageRef(row.image);
       if (!parsed) {
         log(`[image-ownership] skipping unparseable image reference: ${row.image}`);
         continue;
       }
-      const set = owners.get(parsed.repository) ?? new Set<string>();
-      set.add(row.user_id);
-      owners.set(parsed.repository, set);
+      record(parsed.repository, row.user_id);
+    }
+
+    // Actors without an image run the runner's fallback image for their
+    // name. Its owner is the oldest such actor's user, recorded here once
+    // so that it is never inferred again at run time (a later rename or a
+    // new actor with that name could otherwise take it over).
+    const imageless = await client.query<{ user_id: string; name: string }>(
+      `SELECT DISTINCT ON (lower(a.name)) a.user_id, a.name
+         FROM actors a JOIN users u ON u.id = a.user_id
+        WHERE COALESCE(a.default_run_options->>'image', '') = ''
+        ORDER BY lower(a.name), a.created_at, a.id`
+    );
+    for (const row of imageless.rows) {
+      for (const repository of fallbackRepositories(row.name, config.imageRegistry)) {
+        // An explicit image or build of that repository already decided it.
+        if (!owners.has(repository)) record(repository, row.user_id);
+      }
     }
 
     const repositories: string[] = [];

@@ -17,13 +17,9 @@ const D1 = `sha256:${'1'.repeat(64)}`;
 const D2 = `sha256:${'2'.repeat(64)}`;
 
 /**
- * Fake pg pool: image_repository_owners rows (mutated by claims), users,
- * and image-less actors (for the fallback implicit owner).
+ * Fake pg pool: image_repository_owners rows (mutated by claims) and users.
  */
-function fakeDb(
-  owners: Record<string, string[]>,
-  opts: { missingTable?: boolean; imagelessActors?: Record<string, string> } = {}
-) {
+function fakeDb(owners: Record<string, string[]>, opts: { missingTable?: boolean } = {}) {
   const sqls: string[] = [];
   const query = vi.fn(async (sql: string, params: unknown[] = []) => {
     sqls.push(sql);
@@ -39,10 +35,6 @@ function fakeDb(
         });
       }
       return { rows: (owners[params[0] as string] ?? []).map((user_id) => ({ user_id })) };
-    }
-    if (sql.includes('lower(name) = $1')) {
-      const owner = opts.imagelessActors?.[params[0] as string];
-      return { rows: owner ? [{ user_id: owner }] : [] };
     }
     if (sql.includes('FROM users')) return { rows: [{ username: 'alice' }] };
     return { rows: [] };
@@ -60,7 +52,7 @@ const policy = {
 describe('checkRunImageAllowed', () => {
   it("refuses another user's image", async () => {
     const db = fakeDb({ 'ghcr.io/bob/actor-x': ['bob'] });
-    const res = await checkRunImageAllowed(db, 'ghcr.io/bob/actor-x:latest', 'alice', policy, 'x');
+    const res = await checkRunImageAllowed(db, 'ghcr.io/bob/actor-x:latest', 'alice', policy);
     expect(res.allowed).toBe(false);
     if (!res.allowed) expect(res.message).toMatch(/owned by another user/);
   });
@@ -68,35 +60,29 @@ describe('checkRunImageAllowed', () => {
   it('refuses the name-based fallback when another user owns that repository', async () => {
     // Actor "x" with no image resolves to crawlee-cloud/actor-x:latest.
     const db = fakeDb({ 'docker.io/crawlee-cloud/actor-x': ['bob'] });
-    const res = await checkRunImageAllowed(
-      db,
-      'crawlee-cloud/actor-x:latest',
-      'alice',
-      policy,
-      'x'
-    );
+    const res = await checkRunImageAllowed(db, 'crawlee-cloud/actor-x:latest', 'alice', policy);
     expect(res.allowed).toBe(false);
   });
 
   it("allows the run owner's image and unclaimed images", async () => {
     const db = fakeDb({ 'ghcr.io/alice/actor-x': ['alice'] });
     expect(
-      (await checkRunImageAllowed(db, 'ghcr.io/alice/actor-x:v3', 'alice', policy, 'x')).allowed
+      (await checkRunImageAllowed(db, 'ghcr.io/alice/actor-x:v3', 'alice', policy)).allowed
     ).toBe(true);
-    expect(
-      (await checkRunImageAllowed(db, 'ghcr.io/new/thing', 'alice', policy, null)).allowed
-    ).toBe(true);
+    expect((await checkRunImageAllowed(db, 'ghcr.io/new/thing', 'alice', policy)).allowed).toBe(
+      true
+    );
   });
 
   it('allows allowlisted public images without a DB lookup', async () => {
     const db = fakeDb({ 'docker.io/apify/actor-node': ['bob'] });
-    const res = await checkRunImageAllowed(db, 'apify/actor-node:20', 'alice', policy, 'node');
+    const res = await checkRunImageAllowed(db, 'apify/actor-node:20', 'alice', policy);
     expect(res).toMatchObject({ allowed: true, reason: 'public' });
     expect(db.query).not.toHaveBeenCalled();
   });
 
   it('refuses an unparseable reference', async () => {
-    const res = await checkRunImageAllowed(fakeDb({}), 'Bad Ref', 'alice', policy, null);
+    const res = await checkRunImageAllowed(fakeDb({}), 'Bad Ref', 'alice', policy);
     expect(res.allowed).toBe(false);
   });
 
@@ -105,8 +91,7 @@ describe('checkRunImageAllowed', () => {
       fakeDb({}, { missingTable: true }),
       'ghcr.io/a/b',
       'alice',
-      policy,
-      null
+      policy
     );
     expect(res.allowed).toBe(false);
     if (!res.allowed) expect(res.message).toMatch(/migrations/);
@@ -114,12 +99,10 @@ describe('checkRunImageAllowed', () => {
 
   it('a run with no owner may only use unclaimed or public images', async () => {
     const db = fakeDb({ 'ghcr.io/bob/actor-x': ['bob'] });
-    expect((await checkRunImageAllowed(db, 'ghcr.io/bob/actor-x', null, policy, 'x')).allowed).toBe(
+    expect((await checkRunImageAllowed(db, 'ghcr.io/bob/actor-x', null, policy)).allowed).toBe(
       false
     );
-    expect((await checkRunImageAllowed(db, 'ghcr.io/free/x', null, policy, null)).allowed).toBe(
-      true
-    );
+    expect((await checkRunImageAllowed(db, 'ghcr.io/free/x', null, policy)).allowed).toBe(true);
   });
 
   it('enforces the per-user namespace when IMAGE_OWNER_PREFIX is set', async () => {
@@ -130,11 +113,10 @@ describe('checkRunImageAllowed', () => {
     };
     const db = fakeDb({});
     expect(
-      (await checkRunImageAllowed(db, 'registry.example.com/alice/actor-x', 'alice', ns, 'x'))
-        .allowed
+      (await checkRunImageAllowed(db, 'registry.example.com/alice/actor-x', 'alice', ns)).allowed
     ).toBe(true);
     expect(
-      (await checkRunImageAllowed(db, 'registry.example.com/bob/actor-x', 'alice', ns, 'x')).allowed
+      (await checkRunImageAllowed(db, 'registry.example.com/bob/actor-x', 'alice', ns)).allowed
     ).toBe(false);
   });
 });
@@ -142,57 +124,41 @@ describe('checkRunImageAllowed', () => {
 describe('checkRunImageAllowed: claims and fallback images', () => {
   it('records the run owner as owner of an unclaimed image (first claim)', async () => {
     const db = fakeDb({});
-    expect(
-      (await checkRunImageAllowed(db, 'ghcr.io/new/thing:1', 'alice', policy, null)).allowed
-    ).toBe(true);
+    expect((await checkRunImageAllowed(db, 'ghcr.io/new/thing:1', 'alice', policy)).allowed).toBe(
+      true
+    );
     expect(db.owners['ghcr.io/new/thing']).toEqual(['alice']);
     expect(db.release).toHaveBeenCalled();
   });
 
   it('never claims for a run without an owner', async () => {
     const db = fakeDb({});
-    await checkRunImageAllowed(db, 'ghcr.io/new/thing:1', null, policy, null);
+    await checkRunImageAllowed(db, 'ghcr.io/new/thing:1', null, policy);
     expect(db.owners['ghcr.io/new/thing']).toBeUndefined();
   });
 
-  it("two users' same-named actors without an image: only the oldest one's owner runs the fallback", async () => {
-    // Neither has a claim row yet (e.g. right after upgrading).
-    const db = fakeDb({}, { imagelessActors: { scraper: 'alice' } });
-    const bob = await checkRunImageAllowed(
-      db,
-      'ghcr.io/org/actor-scraper:latest',
-      'bob',
-      policy,
-      'scraper'
-    );
+  it("a fallback image recorded for one user (migration) refuses another user's same-named actor", async () => {
+    const db = fakeDb({ 'ghcr.io/org/actor-scraper': ['alice'] });
+    const bob = await checkRunImageAllowed(db, 'ghcr.io/org/actor-scraper:latest', 'bob', policy);
     expect(bob.allowed).toBe(false);
-    expect(db.owners['ghcr.io/org/actor-scraper']).toBeUndefined();
-
     const alice = await checkRunImageAllowed(
       db,
       'ghcr.io/org/actor-scraper:latest',
       'alice',
-      policy,
-      'scraper'
+      policy
     );
-    expect(alice).toMatchObject({ allowed: true, reason: 'fallback-owner' });
-    // Persisted, so it no longer depends on which actor is oldest.
-    expect(db.owners['ghcr.io/org/actor-scraper']).toEqual(['alice']);
+    expect(alice).toMatchObject({ allowed: true, reason: 'owner' });
   });
 
-  it('the local-convention fallback (no IMAGE_REGISTRY) is covered too', async () => {
-    const db = fakeDb({}, { imagelessActors: { scraper: 'alice' } });
-    const res = await checkRunImageAllowed(
-      db,
-      'crawlee-cloud/actor-scraper:latest',
-      'bob',
-      {
-        ...policy,
-        imageRegistry: '',
-      },
-      'scraper'
-    );
-    expect(res.allowed).toBe(false);
+  it('an unclaimed fallback is a first claim; ownership never comes from actor names', async () => {
+    const db = fakeDb({});
+    const res = await checkRunImageAllowed(db, 'crawlee-cloud/actor-scraper:latest', 'bob', {
+      ...policy,
+      imageRegistry: '',
+    });
+    expect(res).toMatchObject({ allowed: true, reason: 'unclaimed' });
+    expect(db.owners['docker.io/crawlee-cloud/actor-scraper']).toEqual(['bob']);
+    expect(db.sqls.some((q) => q.includes('FROM actors'))).toBe(false);
   });
 });
 
@@ -209,8 +175,8 @@ describe('resolveRunImage', () => {
     ).rejects.toThrow(/Image not allowed/);
   });
 
-  it("refuses the name-based fallback of another user's actor", async () => {
-    const db = fakeDb({}, { imagelessActors: { scraper: 'alice' } });
+  it('refuses the name-based fallback when another user owns it', async () => {
+    const db = fakeDb({ 'ghcr.io/org/actor-scraper': ['alice'] });
     await expect(resolveRunImage(actor('scraper'), 'bob', db, policy)).rejects.toThrow(
       /Image not allowed/
     );

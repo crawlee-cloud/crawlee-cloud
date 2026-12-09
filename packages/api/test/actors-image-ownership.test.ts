@@ -39,8 +39,6 @@ const actorRow = {
   username: 'alice',
 };
 let existingActor = false;
-/** lowercase actor name → owner of the oldest image-less actor of that name. */
-let implicitOwners: Record<string, string> = {};
 
 async function fakeQuery(sql: string, params: unknown[] = []) {
   sqlLog.push(sql);
@@ -51,13 +49,6 @@ async function fakeQuery(sql: string, params: unknown[] = []) {
     const [repo, user] = params as [string, string];
     owners.set(repo, [...(owners.get(repo) ?? []), user]);
     return { rows: [] };
-  }
-  if (sql.includes('lower(name) = $1')) {
-    return {
-      rows: implicitOwners[params[0] as string]
-        ? [{ user_id: implicitOwners[params[0] as string] }]
-        : [],
-    };
   }
   if (/SELECT \* FROM actors WHERE name/.test(sql)) {
     return { rows: existingActor ? [actorRow] : [] };
@@ -101,7 +92,6 @@ describe('actor image ownership', () => {
     owners.clear();
     sqlLog.length = 0;
     existingActor = false;
-    implicitOwners = {};
   });
 
   describe.each([
@@ -159,18 +149,18 @@ describe('actor image ownership', () => {
       expect(sqlLog.some((s) => s.includes('INSERT INTO image_repository_owners'))).toBe(false);
     });
 
-    it("rejects the runner's fallback image of another user's same-named, image-less actor", async () => {
-      implicitOwners = { foo: 'bob' };
+    it("rejects the runner's fallback image once someone else owns it", async () => {
+      owners.set('docker.io/crawlee-cloud/actor-foo', ['bob']);
       const res = await send('crawlee-cloud/actor-foo:latest');
       expect(res.statusCode).toBe(403);
       expect(actorWrites()).toEqual([]);
     });
 
-    it('lets the implicit owner claim their own fallback image', async () => {
-      implicitOwners = { foo: 'alice' };
+    it('claims an unclaimed fallback image like any other, without looking at actor names', async () => {
       const res = await send('crawlee-cloud/actor-foo:latest');
       expect(res.statusCode).toBeLessThan(300);
       expect(owners.get('docker.io/crawlee-cloud/actor-foo')).toEqual(['alice']);
+      expect(sqlLog.some((q) => /FROM actors\s+WHERE lower\(name\)/.test(q))).toBe(false);
     });
 
     it('rejects an invalid image reference with 400', async () => {

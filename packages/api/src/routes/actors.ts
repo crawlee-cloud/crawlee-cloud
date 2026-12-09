@@ -329,12 +329,11 @@ function imageOf(defaultRunOptions: unknown): string | undefined {
 async function rejectUnownedImage(
   userId: string,
   defaultRunOptions: unknown,
-  actorName: string,
   reply: { status: (code: number) => unknown }
 ): Promise<{ error: { type: string; message: string } } | null> {
   const image = imageOf(defaultRunOptions);
   if (!image) return null;
-  const result = await authorizeImageForUser(userId, image, actorName);
+  const result = await authorizeImageForUser(userId, image);
   if (result.ok) return null;
   reply.status(result.statusCode);
   return result.body;
@@ -486,7 +485,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       actorDefinition,
     } = CreateActorSchema.parse(request.body);
 
-    const imageDenied = await rejectUnownedImage(request.user!.id, defaultRunOptions, name, reply);
+    const imageDenied = await rejectUnownedImage(request.user!.id, defaultRunOptions, reply);
     if (imageDenied) return imageDenied;
 
     // Three-state proxyPassword semantics matching PUT /v2/acts/:id:
@@ -623,7 +622,6 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     const imageDenied = await rejectUnownedImage(
       request.user!.id,
       updates.defaultRunOptions,
-      updates.name ?? current.name,
       reply
     );
     if (imageDenied) return imageDenied;

@@ -21,7 +21,6 @@ import {
   isPublicImage,
   decideImageAccess,
   describeImageDenial,
-  fallbackActorName,
   CLAIMING_REASONS,
   type ImageAccessDecision,
 } from './image-policy.js';
@@ -46,16 +45,6 @@ interface PoolLike extends QueryClient {
   connect: () => Promise<QueryClient & { release: (err?: Error) => void }>;
 }
 
-/**
- * Implicit owner of a runner fallback image: the user with the oldest actor
- * of that name that has no explicit image. KEEP-IN-SYNC with
- * IMPLICIT_FALLBACK_OWNER_SQL in packages/api/src/lib/image-ownership.ts.
- */
-const IMPLICIT_FALLBACK_OWNER_SQL = `SELECT user_id FROM actors
-  WHERE lower(name) = $1 AND user_id IS NOT NULL
-    AND COALESCE(default_run_options->>'image', '') = ''
-  ORDER BY created_at, id LIMIT 1`;
-
 const MISSING_TABLE_MESSAGE =
   'Image ownership table image_repository_owners is missing — run the API database migrations (npm run db:migrate) before starting runs';
 
@@ -68,9 +57,7 @@ export async function checkRunImageAllowed(
   db: PoolLike,
   ref: string,
   userId: string | null,
-  cfg: ImagePolicyConfig,
-  /** The run's actor name (fallback images may only be claimed for it). */
-  actorName: string | null
+  cfg: ImagePolicyConfig
 ): Promise<RunImageCheck> {
   const image = parseImageRef(ref);
   if (!image) return { allowed: false, message: describeImageDenial(ref, 'invalid') };
@@ -107,13 +94,6 @@ export async function checkRunImageAllowed(
       throw err;
     }
 
-    let implicitOwner: string | null = null;
-    const fallbackName = fallbackActorName(image.repository, cfg.imageRegistry);
-    if (owners.length === 0 && fallbackName) {
-      const implicit = await client.query(IMPLICIT_FALLBACK_OWNER_SQL, [fallbackName]);
-      implicitOwner = (implicit.rows[0] as { user_id?: string } | undefined)?.user_id ?? null;
-    }
-
     const decision = decideImageAccess({
       image,
       // A run without an owner (legacy rows) never matches an owner or a
@@ -123,9 +103,6 @@ export async function checkRunImageAllowed(
       owners,
       allowedPrefixes,
       ownerPrefixTemplate: cfg.imageOwnerPrefix,
-      fallbackName,
-      implicitOwner,
-      actorName,
     });
     if (decision.allowed && userId && CLAIMING_REASONS.has(decision.reason)) {
       await client.query(
@@ -179,7 +156,7 @@ export async function resolveRunImage(
     image = `crawlee-cloud/actor-${actor.name}:latest`;
   }
 
-  const check = await checkRunImageAllowed(db, image, userId, cfg, actor.name);
+  const check = await checkRunImageAllowed(db, image, userId, cfg);
   if (!check.allowed) throw new Error(`Image not allowed: ${check.message}`);
 
   if (!dro?.image) return { image };
