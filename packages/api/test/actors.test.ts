@@ -831,6 +831,30 @@ describe('Actor Routes', () => {
       expect(params).toContain(digest);
     });
 
+    it('records the digest pinned in the image reference, which is what the runner pulls', async () => {
+      const pinned = `sha256:${'a'.repeat(64)}`;
+      const dro = { image: `ghcr.io/acme/x@${pinned}`, imageDigest: `sha256:${'b'.repeat(64)}` };
+      const row = createActorRow({ default_run_options: dro });
+      mockQuery
+        .mockResolvedValueOnce({ rows: [row] }) // resolveActor
+        .mockResolvedValueOnce({ rows: [row] }) // UPDATE actors
+        .mockResolvedValueOnce({ rows: [{ default_run_options: dro }] }) // actor row lock
+        .mockResolvedValueOnce({ rows: [] }) // no previous build
+        .mockResolvedValueOnce({ rows: [] });
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/acts/actor-1',
+        payload: { defaultRunOptions: dro },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const [sql, params] = mockQuery.mock.calls[4] as [string, unknown[]];
+      expect(sql).toContain('INSERT INTO actor_builds');
+      expect(params).toContain(pinned);
+      expect(params).not.toContain(dro.imageDigest);
+    });
+
     it('a re-push of the same tag with a new digest records a new build', async () => {
       const dro = { image: IMAGE, imageDigest: `sha256:${'f'.repeat(64)}` };
       const row = createActorRow({ default_run_options: dro });

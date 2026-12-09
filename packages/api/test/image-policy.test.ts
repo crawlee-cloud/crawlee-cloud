@@ -13,6 +13,7 @@ import {
   decideImageAccess,
   isPublicImage,
   fallbackRepositories,
+  imageOwnerPrefixProblem,
   expandOwnerPrefix,
 } from '../src/lib/image-policy.js';
 
@@ -365,5 +366,23 @@ describe('decideImageAccess: admins (the operator)', () => {
       allowed: false,
       reason: 'owned-by-other',
     });
+  });
+});
+
+describe('policy edge cases', () => {
+  it('IMAGE_OWNER_PREFIX must not carry a tag or digest (a registry port is fine)', () => {
+    expect(imageOwnerPrefixProblem('ghcr.io/team/{username}:latest')).toMatch(/without a tag/);
+    expect(imageOwnerPrefixProblem('{username}:v1')).toMatch(/without a tag/);
+    expect(imageOwnerPrefixProblem('ghcr.io/{username}@sha256:abc')).toMatch(/without a tag/);
+    expect(imageOwnerPrefixProblem('registry.local:5000/{username}')).toBeNull();
+    expect(imageOwnerPrefixProblem('ghcr.io/team/{username}')).toBeNull();
+  });
+
+  it('fallback repositories match the runner for a host-only Docker Hub registry', () => {
+    expect(fallbackRepositories('scraper', 'docker.io')).toEqual([
+      'docker.io/crawlee-cloud/actor-scraper',
+      parseImageRef('docker.io/actor-scraper:latest').repository,
+    ]);
+    expect(fallbackRepositories('scraper', 'docker.io')[1]).toBe('docker.io/library/actor-scraper');
   });
 });

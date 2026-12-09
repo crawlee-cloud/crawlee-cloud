@@ -32,6 +32,7 @@ import { authenticate } from '../auth/middleware.js';
 import { resolveActor, ACTOR_NOT_FOUND, type ActorRow } from '../lib/resolve-actor.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
 import { authorizeImageForUser } from '../lib/image-ownership.js';
+import { parseImageRef } from '../lib/image-policy.js';
 
 /** ActorRow as returned by the queries below, with the owner's username. */
 type ActorRowWithUsername = ActorRow & { username: string | null };
@@ -340,16 +341,20 @@ async function rejectUnownedImage(
 }
 
 /**
- * The immutable identity reported with the image (registry digest, else the
- * local image ID), stored as the build's image_digest. Null when the CLI
- * reported none (older CLI, or a dashboard edit).
+ * The immutable identity of the image, stored as the build's image_digest:
+ * the digest in the reference itself (`repo@sha256:…`, which is what the
+ * runner pulls), else the reported registry digest, else the local image
+ * ID. Null when none is known (older CLI, or a dashboard edit).
  */
 function imageDigestOf(defaultRunOptions: unknown): string | null {
   if (!defaultRunOptions || typeof defaultRunOptions !== 'object') return null;
-  const { imageDigest, imageId } = defaultRunOptions as {
+  const { image, imageDigest, imageId } = defaultRunOptions as {
+    image?: unknown;
     imageDigest?: unknown;
     imageId?: unknown;
   };
+  const pinned = typeof image === 'string' ? parseImageRef(image)?.digest : undefined;
+  if (pinned) return pinned;
   if (typeof imageDigest === 'string' && imageDigest) return imageDigest;
   if (typeof imageId === 'string' && imageId) return imageId;
   return null;

@@ -174,6 +174,12 @@ export function imageOwnerPrefixProblem(template: string): string | null {
   if (!template.includes('{username}')) {
     return 'IMAGE_OWNER_PREFIX must contain {username}; without it every user gets the same namespace';
   }
+  // A repository prefix: no tag or digest (a registry port is fine).
+  const components = template.trim().replace(/\/+$/, '').split('/');
+  const hasTag = components.some((c, i) => c.includes(':') && (i > 0 || c.includes('{username}')));
+  if (hasTag || template.includes('@')) {
+    return 'IMAGE_OWNER_PREFIX must be a repository prefix without a tag or digest, e.g. registry.example.com/{username}';
+  }
   return null;
 }
 
@@ -217,7 +223,10 @@ export function fallbackRepositories(actorName: string, imageRegistry: string): 
   const name = actorName.toLowerCase();
   const repositories = [`docker.io/crawlee-cloud/actor-${name}`];
   const registry = imageRegistry ? normalizeImagePrefix(imageRegistry) : null;
-  if (registry) repositories.push(`${registry}/actor-${name}`);
+  // Parsed like the runner's reference, so a host-only Docker Hub registry
+  // (`docker.io`) gets its implicit `library/` as well.
+  const parsed = registry ? parseImageRef(`${registry}/actor-${name}:latest`) : null;
+  if (parsed) repositories.push(parsed.repository);
   return repositories;
 }
 

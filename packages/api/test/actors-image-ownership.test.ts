@@ -19,7 +19,12 @@ vi.mock('../src/config.js', async (importOriginal) => {
   const orig = await importOriginal<typeof ConfigModule>();
   return {
     ...orig,
-    config: { ...orig.config, allowedImagePrefixes: 'apify, docker.io/library' },
+    // Pinned so a developer's IMAGE_OWNER_PREFIX can't change first-claim results.
+    config: {
+      ...orig.config,
+      allowedImagePrefixes: 'apify, docker.io/library',
+      imageOwnerPrefix: '',
+    },
   };
 });
 
