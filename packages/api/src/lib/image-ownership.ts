@@ -7,7 +7,7 @@
  */
 
 import type pg from 'pg';
-import { getClient, query } from '../db/index.js';
+import { getClient } from '../db/index.js';
 import { config } from '../config.js';
 import {
   parseImageRef,
@@ -25,9 +25,77 @@ export type ImageAuthorization =
   | { ok: false; statusCode: 400 | 403; body: { error: { type: string; message: string } } };
 
 /**
+ * Check that `userId` may use image `ref` and record a first claim inside an
+ * existing transaction (`client`), holding the per-repository advisory lock
+ * until the caller commits or rolls back.
+ */
+export async function authorizeImageInTransaction(
+  client: Pick<pg.PoolClient, 'query'>,
+  userId: string,
+  ref: string
+): Promise<ImageAuthorization> {
+  const image = parseImageRef(ref);
+  if (!image) {
+    return {
+      ok: false,
+      statusCode: 400,
+      body: { error: { type: 'validation_error', message: describeImageDenial(ref, 'invalid') } },
+    };
+  }
+
+  const allowedPrefixes = parseImagePrefixList(config.allowedImagePrefixes);
+  // Public images are never claimed: no DB work.
+  if (isPublicImage(image, allowedPrefixes)) return { ok: true, reason: 'public' };
+
+  const u = await client.query<{ username: string | null; role: string | null }>(
+    'SELECT username, role FROM users WHERE id = $1',
+    [userId]
+  );
+  const username = u.rows[0]?.username ?? null;
+  const isAdmin = u.rows[0]?.role === 'admin';
+
+  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+    `image-repo:${image.repository}`,
+  ]);
+  const owners = await client.query<{ user_id: string }>(
+    'SELECT user_id FROM image_repository_owners WHERE repository = $1',
+    [image.repository]
+  );
+  const decision = decideImageAccess({
+    image,
+    userId,
+    username,
+    owners: owners.rows.map((r) => r.user_id),
+    allowedPrefixes,
+    ownerPrefixTemplate: config.imageOwnerPrefix,
+    isAdmin,
+  });
+  if (!decision.allowed) {
+    return {
+      ok: false,
+      statusCode: 403,
+      body: {
+        error: {
+          type: 'insufficient-permissions',
+          message: describeImageDenial(ref, decision.reason),
+        },
+      },
+    };
+  }
+  if (CLAIMING_REASONS.has(decision.reason)) {
+    await client.query(
+      `INSERT INTO image_repository_owners (repository, user_id, source)
+       VALUES ($1, $2, 'claim')
+       ON CONFLICT (repository, user_id) DO NOTHING`,
+      [image.repository, userId]
+    );
+  }
+  return { ok: true, reason: decision.reason };
+}
+
+/**
  * Check that `userId` may use image `ref`, recording a first claim when the
- * repository is unclaimed (or in the caller's namespace). Runs before any
- * actor write so a rejected request changes nothing.
+ * repository is unclaimed (or in the caller's namespace).
  *
  * The check and the claim run under a per-repository advisory lock, so two
  * users racing to claim the same unclaimed repository can't both win.
@@ -46,59 +114,19 @@ export async function authorizeImageForUser(
   }
 
   const allowedPrefixes = parseImagePrefixList(config.allowedImagePrefixes);
-  // Public images are never claimed: no DB work.
   if (isPublicImage(image, allowedPrefixes)) return { ok: true, reason: 'public' };
-
-  const u = await query<{ username: string | null; role: string | null }>(
-    'SELECT username, role FROM users WHERE id = $1',
-    [userId]
-  );
-  const username = u.rows[0]?.username ?? null;
-  const isAdmin = u.rows[0]?.role === 'admin';
 
   const client = await getClient();
   let releaseError: Error | undefined;
   try {
     await client.query('BEGIN');
-    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
-      `image-repo:${image.repository}`,
-    ]);
-    const owners = await client.query<{ user_id: string }>(
-      'SELECT user_id FROM image_repository_owners WHERE repository = $1',
-      [image.repository]
-    );
-    const decision = decideImageAccess({
-      image,
-      userId,
-      username,
-      owners: owners.rows.map((r) => r.user_id),
-      allowedPrefixes,
-      ownerPrefixTemplate: config.imageOwnerPrefix,
-      isAdmin,
-    });
-    if (!decision.allowed) {
+    const result = await authorizeImageInTransaction(client, userId, ref);
+    if (!result.ok) {
       await client.query('ROLLBACK');
-      return {
-        ok: false,
-        statusCode: 403,
-        body: {
-          error: {
-            type: 'insufficient-permissions',
-            message: describeImageDenial(ref, decision.reason),
-          },
-        },
-      };
-    }
-    if (CLAIMING_REASONS.has(decision.reason)) {
-      await client.query(
-        `INSERT INTO image_repository_owners (repository, user_id, source)
-         VALUES ($1, $2, 'claim')
-         ON CONFLICT (repository, user_id) DO NOTHING`,
-        [image.repository, userId]
-      );
+      return result;
     }
     await client.query('COMMIT');
-    return { ok: true, reason: decision.reason };
+    return result;
   } catch (err) {
     await client.query('ROLLBACK').catch((e: unknown) => {
       releaseError = e as Error;

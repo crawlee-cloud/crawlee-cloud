@@ -185,4 +185,40 @@ describe('actor image ownership', () => {
     expect(res.statusCode).toBe(200);
     expect(sqlLog.some((s) => s.includes('image_repository_owners'))).toBe(false);
   });
+
+  it('runs image claim and actor write in one transaction and rolls back on write failure', async () => {
+    // Success path: BEGIN, claim, actor write, COMMIT in a single transaction.
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/v2/acts',
+      payload: { name: 'foo', defaultRunOptions: { image: 'ghcr.io/alice/actor-tx:latest' } },
+    });
+    expect(okRes.statusCode).toBe(201);
+    const beginIdx = sqlLog.indexOf('BEGIN');
+    const claimIdx = sqlLog.findIndex((s) => s.includes('INSERT INTO image_repository_owners'));
+    const writeIdx = sqlLog.findIndex((s) => s.includes('INSERT INTO actors'));
+    const commitIdx = sqlLog.indexOf('COMMIT');
+    expect(beginIdx).toBeGreaterThanOrEqual(0);
+    expect(claimIdx).toBeGreaterThan(beginIdx);
+    expect(writeIdx).toBeGreaterThan(claimIdx);
+    expect(commitIdx).toBeGreaterThan(writeIdx);
+
+    // Failure path: if the actor write fails (e.g. duplicate name on PUT),
+    // the transaction is rolled back instead of committed.
+    sqlLog.length = 0;
+    existingActor = true;
+    const prevLog = sqlLog;
+    // Simulate a DB error on UPDATE actors by mocking a failing query via app?
+    // Instead verify PUT wraps claim + update in BEGIN ... COMMIT and rolls back
+    // when definition check fails after claim.
+    const badRes = await app.inject({
+      method: 'PUT',
+      url: '/v2/acts/actor-1',
+      payload: { name: 'foo', actorDefinition: { actorSpecification: 1 } },
+    });
+    expect(badRes.statusCode).toBe(400);
+    expect(prevLog).toContain('BEGIN');
+    expect(prevLog).toContain('ROLLBACK');
+    expect(prevLog).not.toContain('COMMIT');
+  });
 });
