@@ -9,8 +9,14 @@ import type * as SafeHttp from '../src/lib/safe-http.js';
 
 // Mock authenticate middleware BEFORE importing routes
 vi.mock('../src/auth/middleware.js', () => ({
-  authenticate: async (request: { user?: { id: string; email: string; role: string } }) => {
+  authenticate: async (request: {
+    headers: Record<string, string | string[] | undefined>;
+    user?: { id: string; email: string; role: string; runId?: string };
+  }) => {
     request.user = { id: 'test-user-id', email: 'test@example.com', role: 'user' };
+    // Simulates a run-scoped token (Actor.addWebhook) for that run.
+    const runId = request.headers['x-test-run-id'];
+    if (typeof runId === 'string') request.user.runId = runId;
   },
 }));
 
@@ -128,6 +134,44 @@ describe('Webhook Routes', () => {
       expect(body.data.eventTypes).toEqual(['ACTOR.RUN.SUCCEEDED']);
       expect(body.data.requestUrl).toBe('https://example.com/hook');
       expect(body.data.isEnabled).toBe(true);
+    });
+
+    it('a run token may only add a webhook for its own run', async () => {
+      const hook = { eventTypes: ['ACTOR.RUN.SUCCEEDED'], requestUrl: 'https://example.com/hook' };
+      const headers = { 'x-test-run-id': 'run-own' };
+
+      // Global (no condition): refused before anything is written.
+      const global = await app.inject({
+        method: 'POST',
+        url: '/v2/webhooks',
+        headers,
+        payload: hook,
+      });
+      expect(global.statusCode).toBe(403);
+      expect(mockQuery).not.toHaveBeenCalled();
+
+      // Another run of the same owner: refused.
+      mockQuery.mockResolvedValueOnce({ rows: [{ id: 'run-other', status: 'RUNNING' }] });
+      const other = await app.inject({
+        method: 'POST',
+        url: '/v2/webhooks',
+        headers,
+        payload: { ...hook, condition: { actorRunId: 'run-other' } },
+      });
+      expect(other.statusCode).toBe(403);
+      expect(mockQuery).toHaveBeenCalledTimes(1); // the run lookup only
+
+      // Its own run: created.
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ id: 'run-own', status: 'RUNNING' }] })
+        .mockResolvedValueOnce({ rows: [createWebhookRow({ run_id: 'run-own' })] });
+      const own = await app.inject({
+        method: 'POST',
+        url: '/v2/webhooks',
+        headers,
+        payload: { ...hook, isAdHoc: true, condition: { actorRunId: 'run-own' } },
+      });
+      expect(own.statusCode).toBe(201);
     });
 
     it('should reject invalid request body', async () => {
