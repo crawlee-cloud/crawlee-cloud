@@ -132,7 +132,7 @@ COMPOSE
 OPTIONAL_KEYS="IMAGE_REGISTRY IMAGE_REGISTRY_USER IMAGE_REGISTRY_TOKEN REGISTRY_AUTH_PREFIXES ALLOWED_IMAGE_PREFIXES IMAGE_OWNER_PREFIX WEBHOOK_ALLOW_PRIVATE_CIDRS"
 for key in $OPTIONAL_KEYS; do
     if [ -z "${!key:-}" ] && [ -f deploy/runner/.env ]; then
-        previous=$(grep -E "^${key}=" deploy/runner/.env | tail -n 1 | cut -d= -f2-)
+        previous=$(grep -E "^${key}=" deploy/runner/.env | tail -n 1 | cut -d= -f2- || true)
         if [ -n "$previous" ]; then printf -v "$key" '%s' "$previous"; fi
     fi
 done

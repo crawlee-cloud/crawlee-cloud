@@ -174,9 +174,21 @@ export function imageOwnerPrefixProblem(template: string): string | null {
   if (!template.includes('{username}')) {
     return 'IMAGE_OWNER_PREFIX must contain {username}; without it every user gets the same namespace';
   }
-  // A repository prefix: no tag or digest (a registry port is fine).
-  const components = template.trim().replace(/\/+$/, '').split('/');
-  const hasTag = components.some((c, i) => c.includes(':') && (i > 0 || c.includes('{username}')));
+  // A repository prefix: no tag or digest. Judged on a sample expansion:
+  // a ':' in the first component is a registry port only when that
+  // component is a host (has a '.' or is localhost), e.g.
+  // `{username}.registry.example:5000/team`.
+  const components = template
+    .trim()
+    .replace(/\/+$/, '')
+    .replaceAll('{username}', 'user')
+    .split('/');
+  const hasTag = components.some((c, i) => {
+    if (!c.includes(':')) return false;
+    if (i > 0) return true;
+    const host = c.slice(0, c.indexOf(':'));
+    return !(host.includes('.') || host === 'localhost');
+  });
   if (hasTag || template.includes('@')) {
     return 'IMAGE_OWNER_PREFIX must be a repository prefix without a tag or digest, e.g. registry.example.com/{username}';
   }

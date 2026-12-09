@@ -375,6 +375,8 @@ describe('policy edge cases', () => {
     expect(imageOwnerPrefixProblem('{username}:v1')).toMatch(/without a tag/);
     expect(imageOwnerPrefixProblem('ghcr.io/{username}@sha256:abc')).toMatch(/without a tag/);
     expect(imageOwnerPrefixProblem('registry.local:5000/{username}')).toBeNull();
+    expect(imageOwnerPrefixProblem('{username}.registry.example:5000/team')).toBeNull();
+    expect(imageOwnerPrefixProblem('localhost:5000/{username}')).toBeNull();
     expect(imageOwnerPrefixProblem('ghcr.io/team/{username}')).toBeNull();
   });
 
