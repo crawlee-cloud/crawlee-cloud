@@ -6,7 +6,7 @@ export const CreateVersionSchema = z.object({
   sourceUrl: z.string().max(2048).nullish(),
   dockerfile: z.string().max(1_000_000).nullish(),
   buildTag: z.string().max(100).nullish(),
-  envVars: z.record(z.string()).nullish(),
+  envVars: z.record(z.string(), z.string()).nullish(),
 });
 
 export const CreateBuildSchema = z.object({

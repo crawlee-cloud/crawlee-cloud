@@ -37,7 +37,7 @@ export const CreateWebhookSchema = z.object({
   // `null` = global (what GET returns for a global webhook), so a GET -> PUT
   // round trip of the same object validates.
   condition: WebhookConditionSchema.nullish(),
-  headers: z.record(z.string()).nullish(),
+  headers: z.record(z.string(), z.string()).nullish(),
   // Apify shape: headers as a JSON-string object. Used when `headers` is
   // absent; delivered statically, like per-run webhooks (no {{var}} templating).
   headersTemplate: z.string().max(10_000).nullish(),

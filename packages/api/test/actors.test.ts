@@ -81,7 +81,7 @@ describe('Actor Routes', () => {
           error: {
             type: 'validation_error',
             message: 'Validation failed',
-            details: error.errors,
+            details: error.issues,
           },
         });
       }
