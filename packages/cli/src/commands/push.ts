@@ -558,15 +558,14 @@ export async function claimImage(
   }
   if (res.ok) return { status: 'claimed' };
   if (res.status === 404) return { status: 'unsupported' };
-  let message = `Image ${image} can't be pushed: ${String(res.status)} ${res.statusText}`;
+  let message = `${String(res.status)} ${res.statusText}`;
   try {
-    // The API's reason already names the image.
     const body = (await res.json()) as { error?: { message?: string } };
     if (body.error?.message) message = body.error.message;
   } catch {
     // keep the status line
   }
-  return { status: 'denied', message };
+  return { status: 'denied', message: `Image ${image} can't be pushed: ${message}` };
 }
 
 export function collectEnv(arg: string, prev: Record<string, string>): Record<string, string> {
