@@ -320,6 +320,30 @@ describe('Run-scoped tokens (integration)', () => {
     expect((await app.inject({ method: 'GET', url, headers: auth(second) })).statusCode).toBe(200);
   });
 
+  it("resurrecting a run revokes the previous attempt's token", async () => {
+    const { a, runA, runToken } = await seed();
+    const { pool } = await import('../../src/db/index.js');
+    // The runner died: the run failed, its token was never revoked.
+    await pool.query(`UPDATE runs SET status = 'FAILED', finished_at = NOW() WHERE id = $1`, [
+      runA.id,
+    ]);
+    const res = await app.inject({
+      method: 'POST',
+      url: `/v2/actor-runs/${runA.id}/resurrect`,
+      headers: auth(a.token),
+    });
+    expect(res.statusCode).toBe(200);
+    // Claimed again: the old token must not work for the new attempt.
+    await pool.query(`UPDATE runs SET status = 'RUNNING' WHERE id = $1`, [runA.id]);
+    const put = await app.inject({
+      method: 'PUT',
+      url: `/v2/actor-runs/${runA.id}`,
+      headers: auth(runToken),
+      payload: { status: 'FAILED' },
+    });
+    expect(put.statusCode).toBe(401);
+  });
+
   it('may set its own run only to a terminal status', async () => {
     const { runA, runToken } = await seed();
     for (const status of ['READY', 'RUNNING']) {

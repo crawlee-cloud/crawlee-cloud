@@ -182,7 +182,13 @@ export function isRunTokenRouteAllowed(
   const verb = method.toUpperCase() === 'HEAD' ? 'GET' : method.toUpperCase();
   const scope = RUN_TOKEN_SCOPE.get(`${verb} ${routeUrl}`);
   if (!scope) return false;
-  if (!runActive && !SHUTDOWN_ROUTE.test(routeUrl)) return false;
+  if (!runActive) {
+    if (!SHUTDOWN_ROUTE.test(routeUrl)) return false;
+    // Run routes in the grace are the token's own run only, reads included.
+    if (routeUrl.startsWith('/v2/actor-runs/')) {
+      return (params as { runId?: unknown } | undefined)?.runId === tokenRunId;
+    }
+  }
   if (scope === 'own-run') {
     return (params as { runId?: unknown } | undefined)?.runId === tokenRunId;
   }

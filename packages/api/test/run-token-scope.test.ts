@@ -87,6 +87,10 @@ describe('isRunTokenRouteAllowed', () => {
     expect(grace('POST', '/v2/actor-runs/:runId/abort', 'other')).toBe(false);
     expect(grace('POST', '/v2/webhooks')).toBe(false);
     expect(grace('PUT', '/v2/actor-runs/:runId', 'other')).toBe(false);
+    // Sibling runs' records and logs stay closed in the grace (reads too).
+    expect(grace('GET', '/v2/actor-runs/:runId', 'other')).toBe(false);
+    expect(grace('GET', '/v2/actor-runs/:runId/logs', 'other')).toBe(false);
+    expect(grace('GET', '/v2/actor-runs/:runId')).toBe(true);
   });
 
   it('allows updating and logging to its own run only', () => {

@@ -712,6 +712,11 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
             exit_code = NULL, status_message = NULL, modified_at = NOW()
         WHERE id = $1 AND status IN ('FAILED', 'ABORTED', 'TIMED-OUT') AND user_id = $2
         RETURNING *
+      ),
+      -- A previous attempt's token (left behind if its runner died before
+      -- revoking it) must not come back to life when this attempt runs.
+      revoked AS (
+        DELETE FROM run_tokens WHERE run_id IN (SELECT id FROM updated)
       )
       SELECT r.*, d.item_count AS default_dataset_item_count
       FROM updated r
