@@ -217,8 +217,14 @@ describe('claimImage (before build/upload)', () => {
     );
     expect(res).toEqual({
       status: 'denied',
-      message: "Image ghcr.io/a/actor-b:1 can't be pushed: owned by another user",
+      message: 'owned by another user',
     });
+  });
+
+  it('falls back to the status line without an API reason', async () => {
+    const res = await claimImage('https://api.x', 'tok', 'x/y', reply(502, 'bad gateway'));
+    expect(res).toMatchObject({ status: 'denied' });
+    expect((res as { message: string }).message).toMatch(/^Image x\/y can't be pushed: 502/);
   });
 
   it('treats an API without the endpoint as unsupported', async () => {
