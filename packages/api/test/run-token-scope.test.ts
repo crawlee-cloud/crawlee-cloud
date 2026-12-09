@@ -68,6 +68,7 @@ describe('isRunTokenRouteAllowed', () => {
     ['POST', '/v2/actor-runs/:runId/resurrect'],
     ['POST', '/v2/actor-runs/:runId/rerun'],
     ['GET', '/v2/actor-runs/costs'],
+    ['POST', '/v2/image-claims'],
     ['GET', '/v2/some-future-route'],
   ])('denies %s %s', (method, url) => {
     expect(allowed(method, url, { runId: RUN })).toBe(false);

@@ -272,4 +272,38 @@ describe('image ownership (integration)', () => {
       client.release();
     }
   });
+  it('migration records registry fallback owners when the API has IMAGE_REGISTRY', async () => {
+    const { pool } = await import('../../src/db/index.js');
+    const { config } = await import('../../src/config.js');
+    const { migrateImageOwnership } = await import('../../src/lib/image-ownership.js');
+    const schemaName = `imgmigreg_${Date.now().toString(36)}`;
+    const previousRegistry = config.imageRegistry;
+    config.imageRegistry = 'GHCR.io/Org/';
+    const client = await pool.connect();
+    try {
+      await client.query(`CREATE SCHEMA ${schemaName}`);
+      await client.query(`SET search_path TO ${schemaName}`);
+      await client.query(`
+        CREATE TABLE users (id VARCHAR(21) PRIMARY KEY);
+        CREATE TABLE actors (id VARCHAR(21) PRIMARY KEY, user_id VARCHAR(21), default_run_options JSONB,
+          name TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+        CREATE TABLE actor_builds (id VARCHAR(21) PRIMARY KEY, actor_id VARCHAR(21), status TEXT, image_name TEXT);
+        INSERT INTO users VALUES ('u1');
+        INSERT INTO actors VALUES ('a1', 'u1', NULL, 'scraper');
+      `);
+      await migrateImageOwnership(client, () => undefined);
+      const rows = await client.query<{ repository: string }>(
+        `SELECT repository FROM image_repository_owners WHERE user_id = 'u1' ORDER BY repository`
+      );
+      expect(rows.rows.map((r) => r.repository)).toEqual([
+        'docker.io/crawlee-cloud/actor-scraper',
+        'ghcr.io/org/actor-scraper',
+      ]);
+    } finally {
+      config.imageRegistry = previousRegistry;
+      await client.query(`SET search_path TO public`).catch(() => undefined);
+      await client.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => undefined);
+      client.release();
+    }
+  });
 });

@@ -313,6 +313,19 @@ describe('decideImageAccess: fallback images follow the normal rule', () => {
     });
   });
 
+  it('under IMAGE_OWNER_PREFIX an unclaimed fallback is outside every namespace (known limitation)', () => {
+    // An image-less actor created after the upgrade can't run its fallback
+    // image, and crc push to <registry>/actor-<name> is refused: such
+    // installs push into the user's namespace instead (docs/runner.md).
+    const ns = { ...base, ownerPrefixTemplate: 'ghcr.io/org/{username}' };
+    expect(decideImageAccess(ns)).toEqual({ allowed: false, reason: 'outside-namespace' });
+    // A fallback recorded by the migration keeps working.
+    expect(decideImageAccess({ ...ns, owners: ['alice'] })).toEqual({
+      allowed: true,
+      reason: 'owner',
+    });
+  });
+
   it("a username like `actor-foo` doesn't make another actor's fallback its namespace", () => {
     const ns = { ...base, username: 'actor-foo', ownerPrefixTemplate: 'ghcr.io/org/{username}' };
     expect(decideImageAccess(ns)).toEqual({ allowed: false, reason: 'outside-namespace' });
