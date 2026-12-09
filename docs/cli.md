@@ -245,7 +245,7 @@ crawlee-cloud push --ghcr my-org/my-repo --ghcr-token <token>
 crawlee-cloud push -e API_KEY=abc123 --env-file .env.production
 ```
 
-`push` also reports the image's immutable identity: the registry digest when the image was pushed, or the local image ID for local and SSH builds. Runners then run exactly that build. The platform rejects an image whose repository belongs to another user. See [Actor Image Ownership](./runner.md#actor-image-ownership).
+`push` also reports the image's immutable identity: the registry digest when the image was pushed, or the local image ID for local and SSH builds. Runners then run exactly that build. The platform rejects an image whose repository belongs to another user. `push` checks this first (`POST /v2/image-claims`), before building or uploading, and stops with the platform's reason; against a platform older than this check it carries on. See [Actor Image Ownership](./runner.md#actor-image-ownership).
 
 ---
 

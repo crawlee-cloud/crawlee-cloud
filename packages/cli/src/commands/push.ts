@@ -184,6 +184,15 @@ export const pushCommand = new Command('push')
       process.exit(1);
     }
 
+    // ---- Claim the image before building or uploading anything ----
+    // A push to a repository another user owns must stop here: once
+    // uploaded, the image would already be in their repository.
+    const claim = await claimImage(config.apiBaseUrl, config.token, runtimeImage);
+    if (claim.status === 'denied') {
+      console.log(chalk.red(`❌ ${claim.message}`));
+      process.exit(1);
+    }
+
     // ---- Build image ----
     if (options.build !== false) {
       if (buildMode === 'remote') {
@@ -516,6 +525,49 @@ async function buildAndPushGhcr(
  * Throws on malformed input rather than silently dropping it — bad args
  * during CI deploys would otherwise look like "no env vars set" later.
  */
+export type ImageClaimResult =
+  | { status: 'claimed' }
+  /** The API predates POST /v2/image-claims (and image ownership). */
+  | { status: 'unsupported' }
+  | { status: 'denied'; message: string };
+
+/**
+ * Ask the API to claim `image` for the logged-in user (POST
+ * /v2/image-claims) before it is built or uploaded. Fails closed: an
+ * unreachable API or an unexpected answer is `denied`, so nothing is
+ * uploaded that the platform would then refuse.
+ */
+export async function claimImage(
+  apiBaseUrl: string,
+  token: string,
+  image: string,
+  fetchFn: typeof fetch = fetch
+): Promise<ImageClaimResult> {
+  let res: Response;
+  try {
+    res = await fetchFn(`${apiBaseUrl}/v2/image-claims`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ image }),
+    });
+  } catch (err) {
+    return {
+      status: 'denied',
+      message: `Could not reach the platform to check image ${image}: ${(err as Error).message}`,
+    };
+  }
+  if (res.ok) return { status: 'claimed' };
+  if (res.status === 404) return { status: 'unsupported' };
+  let message = `${String(res.status)} ${res.statusText}`;
+  try {
+    const body = (await res.json()) as { error?: { message?: string } };
+    if (body.error?.message) message = body.error.message;
+  } catch {
+    // keep the status line
+  }
+  return { status: 'denied', message: `Image ${image} can't be pushed: ${message}` };
+}
+
 export function collectEnv(arg: string, prev: Record<string, string>): Record<string, string> {
   const eq = arg.indexOf('=');
   if (eq <= 0) {

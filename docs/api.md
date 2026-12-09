@@ -186,6 +186,10 @@ The legacy wrapper body `{ input, timeout, memory, envVars, webhooks }` is also 
 
 `GET /v2/store` is `apify-client`'s `store().list()`, scoped to **your own** Actors: every whitespace-separated keyword in `search` must match (case-insensitively) the name, title, description, username or `username/name`; `limit` (default 10, max 100, max 10 with `includeInputSchema=1`) and `offset` (clamped at 1,000,000) paginate; `username` (case-insensitive) other than yours returns an empty list. See [Apify API compatibility](./apify-compatibility.md#store-search).
 
+### Image claims (platform extension)
+
+`POST /v2/image-claims` with `{"image": "<ref>"}` checks and records the caller's ownership of an image repository without changing any Actor, using the same rules as setting `defaultRunOptions.image` ([Actor Image Ownership](./runner.md#actor-image-ownership)). It returns `200` with `{"data": {"repository", "reason"}}` (`reason` is `owner`, `unclaimed`, `namespace` or `public`), `403 insufficient-permissions` when the repository belongs to another user or is outside the caller's namespace, and `400` for an invalid reference. `crc push` calls it before building and uploading, so a push to someone else's repository stops before anything is uploaded. Run tokens can't call it.
+
 ### Deleting Actors
 
 `DELETE /v2/acts/{id}` refuses to delete an Actor that has runs, returning `409` with error type `actor-has-runs`. Pass `?force=true` to cascade-delete the Actor together with its run history (and the runs' webhook deliveries). Force delete still returns `409` (`actor-has-active-runs`) while any run is `READY`, `RUNNING`, or `ABORTING` — abort those first.

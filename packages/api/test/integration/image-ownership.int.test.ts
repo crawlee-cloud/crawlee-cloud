@@ -138,6 +138,38 @@ describe('image ownership (integration)', () => {
     );
   });
 
+  it('POST /v2/image-claims claims before a push, without touching actors', async () => {
+    await users();
+    const claim = (token: string, image: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/v2/image-claims',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { image },
+      });
+    const first = await claim(alice.token, 'ghcr.io/shared/actor-scraper:latest');
+    expect(first.statusCode).toBe(200);
+    expect(first.json().data).toEqual({
+      repository: 'ghcr.io/shared/actor-scraper',
+      reason: 'unclaimed',
+    });
+    expect((await claim(alice.token, 'ghcr.io/shared/actor-scraper:2')).json().data.reason).toBe(
+      'owner'
+    );
+    const denied = await claim(bob.token, 'ghcr.io/shared/actor-scraper:latest');
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().error.type).toBe('insufficient-permissions');
+    expect((await claim(bob.token, 'apify/actor-node:20')).json().data.reason).toBe('public');
+    expect((await claim(bob.token, 'Not Valid')).statusCode).toBe(400);
+    const { pool } = await import('../../src/db/index.js');
+    expect((await pool.query('SELECT 1 FROM actors')).rowCount).toBe(0);
+    // Unauthenticated: refused.
+    expect(
+      (await app.inject({ method: 'POST', url: '/v2/image-claims', payload: { image: 'a/b' } }))
+        .statusCode
+    ).toBe(401);
+  });
+
   it('lets anyone use allowlisted public images, without claiming them', async () => {
     await users();
     expect((await push(alice.token, 'a', 'apify/actor-node:20')).statusCode).toBe(201);
