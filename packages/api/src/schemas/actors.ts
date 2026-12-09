@@ -57,7 +57,7 @@ export const ActorDefinitionSchema = z
     actorSpecification: z.number().optional(),
     name: z.string().optional(),
     version: z.string().optional(),
-    input: z.record(z.unknown()).optional(),
+    input: z.record(z.string(), z.unknown()).optional(),
     readme: z.string().optional(),
   })
   .passthrough()
@@ -141,7 +141,7 @@ export const CreateActorSchema = z.object({
       // Per-actor env vars merged into every run's container environment.
       // Lower precedence than runtime `-e` overrides (which live in Redis
       // per-run); runtime overrides win on key conflict.
-      envVars: z.record(z.string()).optional(),
+      envVars: z.record(z.string(), z.string()).optional(),
     })
     .optional(),
   maxRetries: z.number().int().min(0).max(10).optional(),
@@ -175,7 +175,7 @@ export const ActorRunSchema = z.object({
   input: z.unknown().optional(),
   timeout: z.number().int().positive().max(86_400).optional(), // Max 24h
   memory: z.number().int().positive().max(16_384).optional(), // Max 16GB
-  envVars: z.record(z.string()).optional(),
+  envVars: z.record(z.string(), z.string()).optional(),
   webhooks: z.array(RunWebhookSchema).max(20).optional(),
 });
 
@@ -210,7 +210,7 @@ export const ActorRunQuerySchema = z.object({
   webhooks: zBase64Json(z.array(RunWebhookSchema).max(20)).optional(),
   // Crawlee Cloud extension (Apify has no per-run env vars): base64 JSON
   // object of strings, used by the CLI's `-e`.
-  envVars: zBase64Json(z.record(z.string())).optional(),
+  envVars: zBase64Json(z.record(z.string(), z.string())).optional(),
   // Accepted for apify-client compatibility; no storage or behaviour yet.
   build: z.string().optional(),
   maxItems: z.coerce.number().nonnegative().optional(),
