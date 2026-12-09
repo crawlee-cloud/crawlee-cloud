@@ -332,3 +332,38 @@ describe('decideImageAccess: fallback images follow the normal rule', () => {
     expect(expandOwnerPrefix('ghcr.io/org/{username}', 'u1', 'actor-foo')).toBeNull();
   });
 });
+
+describe('decideImageAccess: admins (the operator)', () => {
+  const image = parseImageRef('ghcr.io/org/actor-foo:latest');
+  const base = {
+    image,
+    userId: 'admin-2',
+    username: 'admin-2',
+    owners: [] as string[],
+    allowedPrefixes: [] as string[],
+    ownerPrefixTemplate: '',
+    isAdmin: true,
+  };
+
+  it("may use another user's repository without claiming it (e.g. after ADMIN_EMAIL changed)", () => {
+    expect(decideImageAccess({ ...base, owners: ['admin-1'] })).toEqual({
+      allowed: true,
+      reason: 'admin',
+    });
+  });
+
+  it('still claims unclaimed repositories, even outside a namespace', () => {
+    expect(decideImageAccess(base)).toEqual({ allowed: true, reason: 'unclaimed' });
+    expect(decideImageAccess({ ...base, ownerPrefixTemplate: 'ghcr.io/org/{username}' })).toEqual({
+      allowed: true,
+      reason: 'unclaimed',
+    });
+  });
+
+  it('non-admins are unaffected', () => {
+    expect(decideImageAccess({ ...base, isAdmin: false, owners: ['admin-1'] })).toEqual({
+      allowed: false,
+      reason: 'owned-by-other',
+    });
+  });
+});

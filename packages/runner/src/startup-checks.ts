@@ -31,24 +31,3 @@ export function platformConfigProblems(cfg: {
   }
   return problems;
 }
-
-/**
- * Settings that work but leave a multi-user gap: registry credentials
- * without IMAGE_OWNER_PREFIX let any user first-claim an unclaimed
- * repository the credentials can read (docs/runner.md).
- */
-export function platformConfigWarnings(cfg: {
-  imageRegistry: string;
-  imageRegistryToken: string;
-  registryAuthPrefixes: string;
-  imageOwnerPrefix: string;
-}): string[] {
-  const hasCredentials =
-    (!!cfg.imageRegistry && !!cfg.imageRegistryToken) || !!cfg.registryAuthPrefixes.trim();
-  if (hasCredentials && !cfg.imageOwnerPrefix.trim()) {
-    return [
-      'Registry credentials are configured without IMAGE_OWNER_PREFIX: on a multi-user install, any user can claim an unclaimed repository these credentials can read. Set IMAGE_OWNER_PREFIX (e.g. <registry>/{username}) unless this installation has a single user.',
-    ];
-  }
-  return [];
-}

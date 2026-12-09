@@ -201,7 +201,7 @@ export function expandOwnerPrefix(
 }
 
 export type ImageAccessDecision =
-  | { allowed: true; reason: 'public' | 'namespace' | 'owner' | 'unclaimed' }
+  | { allowed: true; reason: 'public' | 'namespace' | 'owner' | 'unclaimed' | 'admin' }
   | { allowed: false; reason: 'owned-by-other' | 'outside-namespace' };
 
 /** Allowed reasons after which the caller should be recorded as owner. */
@@ -230,18 +230,31 @@ export function decideImageAccess(input: {
   owners: string[];
   allowedPrefixes: string[];
   ownerPrefixTemplate: string;
+  /**
+   * The caller has the admin role (the operator). Admins may use any
+   * image; they still claim unclaimed ones so that a later non-admin user
+   * can't take them over.
+   */
+  isAdmin?: boolean;
 }): ImageAccessDecision {
   const { image, userId, username, owners, allowedPrefixes, ownerPrefixTemplate } = input;
+  const isAdmin = input.isAdmin === true;
   if (isPublicImage(image, allowedPrefixes)) return { allowed: true, reason: 'public' };
 
   if (owners.includes(userId)) return { allowed: true, reason: 'owner' };
-  if (owners.length > 0) return { allowed: false, reason: 'owned-by-other' };
+  if (owners.length > 0) {
+    return isAdmin
+      ? { allowed: true, reason: 'admin' }
+      : { allowed: false, reason: 'owned-by-other' };
+  }
 
   const ownPrefix = expandOwnerPrefix(ownerPrefixTemplate, userId, username);
   if (ownPrefix && repositoryHasPrefix(image.repository, ownPrefix)) {
     return { allowed: true, reason: 'namespace' };
   }
-  if (ownerPrefixTemplate.trim()) return { allowed: false, reason: 'outside-namespace' };
+  if (ownerPrefixTemplate.trim() && !isAdmin) {
+    return { allowed: false, reason: 'outside-namespace' };
+  }
   return { allowed: true, reason: 'unclaimed' };
 }
 

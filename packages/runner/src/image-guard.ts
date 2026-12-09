@@ -66,9 +66,12 @@ export async function checkRunImageAllowed(
   if (isPublicImage(image, allowedPrefixes)) return { allowed: true, reason: 'public' };
 
   let username: string | null = null;
-  if (userId && cfg.imageOwnerPrefix.includes('{username}')) {
-    const u = await db.query('SELECT username FROM users WHERE id = $1', [userId]);
-    username = (u.rows[0] as { username?: string } | undefined)?.username ?? null;
+  let isAdmin = false;
+  if (userId) {
+    const u = await db.query('SELECT username, role FROM users WHERE id = $1', [userId]);
+    const row = u.rows[0] as { username?: string | null; role?: string | null } | undefined;
+    username = row?.username ?? null;
+    isAdmin = row?.role === 'admin';
   }
 
   const client = await db.connect();
@@ -103,6 +106,7 @@ export async function checkRunImageAllowed(
       owners,
       allowedPrefixes,
       ownerPrefixTemplate: cfg.imageOwnerPrefix,
+      isAdmin,
     });
     if (decision.allowed && userId && CLAIMING_REASONS.has(decision.reason)) {
       await client.query(

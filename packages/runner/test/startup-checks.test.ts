@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { platformConfigProblems, platformConfigWarnings } from '../src/startup-checks.js';
+import { platformConfigProblems } from '../src/startup-checks.js';
 
 const ok = { webhookAllowPrivateCidrs: '', imageOwnerPrefix: '', registryAuthPrefixes: '' };
 
@@ -36,33 +36,5 @@ describe('platformConfigProblems', () => {
     expect(platformConfigProblems({ ...ok, registryAuthPrefixes: 'ghcr.io' })).toEqual([
       expect.stringMatching(/^REGISTRY_AUTH_PREFIXES: ghcr.io must name a repository path/),
     ]);
-  });
-});
-
-describe('platformConfigWarnings', () => {
-  const base = {
-    imageRegistry: '',
-    imageRegistryToken: '',
-    registryAuthPrefixes: '',
-    imageOwnerPrefix: '',
-  };
-  it('warns when registry credentials are configured without IMAGE_OWNER_PREFIX', () => {
-    expect(
-      platformConfigWarnings({ ...base, imageRegistry: 'ghcr.io/acme', imageRegistryToken: 't' })
-    ).toHaveLength(1);
-    expect(
-      platformConfigWarnings({ ...base, registryAuthPrefixes: 'ecr.example.com/a' })
-    ).toHaveLength(1);
-  });
-  it('is quiet without credentials or with a namespace', () => {
-    expect(platformConfigWarnings(base)).toEqual([]);
-    expect(
-      platformConfigWarnings({
-        ...base,
-        imageRegistry: 'ghcr.io/acme',
-        imageRegistryToken: 't',
-        imageOwnerPrefix: 'ghcr.io/acme/{username}',
-      })
-    ).toEqual([]);
   });
 });

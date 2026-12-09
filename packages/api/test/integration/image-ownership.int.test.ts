@@ -138,6 +138,23 @@ describe('image ownership (integration)', () => {
     );
   });
 
+  it("a new admin (ADMIN_EMAIL changed) can re-push the old admin's images", async () => {
+    await users();
+    const { pool } = await import('../../src/db/index.js');
+    await pool.query(`UPDATE users SET role = 'admin' WHERE id = ANY($1)`, [
+      [alice.userId, bob.userId],
+    ]);
+    expect((await push(alice.token, 'scraper', 'ghcr.io/team/actor-scraper:1')).statusCode).toBe(
+      201
+    );
+    // Bob is the new admin: allowed, and alice stays the recorded owner.
+    expect((await push(bob.token, 'scraper', 'ghcr.io/team/actor-scraper:2')).statusCode).toBe(201);
+    const owners = await pool.query(
+      `SELECT user_id FROM image_repository_owners WHERE repository = 'ghcr.io/team/actor-scraper'`
+    );
+    expect(owners.rows.map((r) => r.user_id)).toEqual([alice.userId]);
+  });
+
   it('lets anyone use allowlisted public images, without claiming them', async () => {
     await users();
     expect((await push(alice.token, 'a', 'apify/actor-node:20')).statusCode).toBe(201);

@@ -36,7 +36,10 @@ function fakeDb(owners: Record<string, string[]>, opts: { missingTable?: boolean
       }
       return { rows: (owners[params[0] as string] ?? []).map((user_id) => ({ user_id })) };
     }
-    if (sql.includes('FROM users')) return { rows: [{ username: 'alice' }] };
+    if (sql.includes('FROM users')) {
+      const id = params[0] as string;
+      return { rows: [{ username: id, role: opts.admins?.includes(id) ? 'admin' : 'user' }] };
+    }
     return { rows: [] };
   });
   const release = vi.fn();
@@ -159,6 +162,18 @@ describe('checkRunImageAllowed: claims and fallback images', () => {
     expect(res).toMatchObject({ allowed: true, reason: 'unclaimed' });
     expect(db.owners['docker.io/crawlee-cloud/actor-scraper']).toEqual(['bob']);
     expect(db.sqls.some((q) => q.includes('FROM actors'))).toBe(false);
+  });
+});
+
+describe('checkRunImageAllowed: admins', () => {
+  it("an admin's run may use a repository owned by another user, without claiming it", async () => {
+    const db = fakeDb({ 'ghcr.io/org/actor-x': ['old-admin'] }, { admins: ['new-admin'] });
+    const res = await checkRunImageAllowed(db, 'ghcr.io/org/actor-x:latest', 'new-admin', policy);
+    expect(res).toMatchObject({ allowed: true, reason: 'admin' });
+    expect(db.owners['ghcr.io/org/actor-x']).toEqual(['old-admin']);
+    // A non-admin is still refused.
+    const user = await checkRunImageAllowed(db, 'ghcr.io/org/actor-x:latest', 'bob', policy);
+    expect(user.allowed).toBe(false);
   });
 });
 

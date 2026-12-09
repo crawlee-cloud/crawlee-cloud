@@ -49,13 +49,12 @@ export async function authorizeImageForUser(
   // Public images are never claimed: no DB work.
   if (isPublicImage(image, allowedPrefixes)) return { ok: true, reason: 'public' };
 
-  let username: string | null = null;
-  if (config.imageOwnerPrefix.includes('{username}')) {
-    const u = await query<{ username: string }>('SELECT username FROM users WHERE id = $1', [
-      userId,
-    ]);
-    username = u.rows[0]?.username ?? null;
-  }
+  const u = await query<{ username: string | null; role: string | null }>(
+    'SELECT username, role FROM users WHERE id = $1',
+    [userId]
+  );
+  const username = u.rows[0]?.username ?? null;
+  const isAdmin = u.rows[0]?.role === 'admin';
 
   const client = await getClient();
   let releaseError: Error | undefined;
@@ -75,6 +74,7 @@ export async function authorizeImageForUser(
       owners: owners.rows.map((r) => r.user_id),
       allowedPrefixes,
       ownerPrefixTemplate: config.imageOwnerPrefix,
+      isAdmin,
     });
     if (!decision.allowed) {
       await client.query('ROLLBACK');

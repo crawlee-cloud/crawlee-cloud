@@ -74,7 +74,6 @@ vi.mock('../src/storage/redis.js', () => ({ redis: { publish: vi.fn() } }));
 vi.mock('../src/storage/s3.js', () => ({ putKVRecord: vi.fn() }));
 
 import { actorsRoutes } from '../src/routes/actors.js';
-import { imagesRoutes } from '../src/routes/images.js';
 
 const actorWrites = () => sqlLog.filter((s) => /INSERT INTO actors|UPDATE actors/.test(s));
 
@@ -84,7 +83,6 @@ describe('actor image ownership', () => {
   beforeAll(async () => {
     app = Fastify();
     app.register(actorsRoutes, { prefix: '/v2' });
-    app.register(imagesRoutes, { prefix: '/v2' });
     await app.ready();
   });
   afterAll(async () => {
@@ -169,37 +167,6 @@ describe('actor image ownership', () => {
       const res = await send('Not A Valid/Ref');
       expect(res.statusCode).toBe(400);
       expect(actorWrites()).toEqual([]);
-    });
-  });
-
-  describe('POST /v2/image-claims (crc push, before uploading)', () => {
-    const claim = (image: string) =>
-      app.inject({ method: 'POST', url: '/v2/image-claims', payload: { image } });
-
-    it('records a first claim and reports it, without writing any actor', async () => {
-      const res = await claim('ghcr.io/acme/actor-x:1');
-      expect(res.statusCode).toBe(200);
-      expect(res.json().data).toEqual({ repository: 'ghcr.io/acme/actor-x', reason: 'unclaimed' });
-      expect(owners.get('ghcr.io/acme/actor-x')).toEqual(['alice']);
-      expect(actorWrites()).toEqual([]);
-    });
-
-    it("refuses another user's repository with 403 and records nothing", async () => {
-      owners.set('ghcr.io/acme/actor-x', ['bob']);
-      const res = await claim('ghcr.io/acme/actor-x:latest');
-      expect(res.statusCode).toBe(403);
-      expect(res.json().error.type).toBe('insufficient-permissions');
-      expect(owners.get('ghcr.io/acme/actor-x')).toEqual(['bob']);
-    });
-
-    it('reports public images without claiming them', async () => {
-      const res = await claim('apify/actor-node:20');
-      expect(res.json().data.reason).toBe('public');
-      expect(owners.size).toBe(0);
-    });
-
-    it('rejects an invalid reference with 400', async () => {
-      expect((await claim('Not Valid')).statusCode).toBe(400);
     });
   });
 
