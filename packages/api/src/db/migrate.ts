@@ -6,6 +6,7 @@
  */
 
 import { pool } from './index.js';
+import { migrateImageOwnership } from '../lib/image-ownership.js';
 
 export const schema = `
 -- Datasets
@@ -463,7 +464,7 @@ BEGIN
         suffix := '-' || n;
         candidate := rtrim(left(base, 30 - length(suffix)), '-') || suffix;
       END IF;
-      EXIT WHEN candidate NOT IN ('me', 'api', 'apify', 'system', 'anonymous')
+      EXIT WHEN candidate NOT IN ('me', 'api', 'apify', 'system', 'anonymous', 'crawlee-cloud', 'library')
         AND NOT EXISTS (SELECT 1 FROM users WHERE username = candidate);
       n := n + 1;
     END LOOP;
@@ -483,11 +484,41 @@ ALTER TABLE actor_builds ADD COLUMN IF NOT EXISTS actor_definition JSONB;
 
 -- Build numbers (<version>.<n>, #117) count a version's earlier builds.
 CREATE INDEX IF NOT EXISTS idx_actor_builds_version ON actor_builds(version_id, created_at);
+
+-- Run-scoped API tokens. The runner mints one per run when it starts the
+-- container (packages/runner/src/run-token.ts) and passes the raw token as
+-- APIFY_TOKEN; only its SHA-256 is stored (same convention as
+-- api_keys.key_sha256: 256-bit random tokens, so an indexed strong hash is
+-- a safe lookup). The API authenticates it as the run's owner, restricted
+-- to the routes an actor needs (src/auth/run-tokens.ts), and only while
+-- the run is RUNNING and expires_at is in the future. Rows are deleted when
+-- the run finishes; the cascades clean up after the retention reaper and
+-- user deletion. No UNIQUE on run_id: a resurrected run is claimed again
+-- and gets a fresh token.
+CREATE TABLE IF NOT EXISTS run_tokens (
+  id VARCHAR(21) PRIMARY KEY,
+  run_id VARCHAR(21) NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  user_id VARCHAR(21) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_sha256 TEXT NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_run_tokens_run ON run_tokens(run_id);
+
+-- image_repository_owners (actor image ownership) is created and backfilled
+-- by migrateImageOwnership() in src/lib/image-ownership.ts, after this
+-- schema: grandfathering needs the TypeScript image-reference parser.
 `;
 
 export async function migrate(): Promise<void> {
   console.log('Running database migrations...');
   await pool.query(schema);
+  const client = await pool.connect();
+  try {
+    await migrateImageOwnership(client);
+  } finally {
+    client.release();
+  }
   console.log('Migrations completed successfully');
 }
 

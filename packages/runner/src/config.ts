@@ -24,6 +24,18 @@ export interface Config {
   imageRegistry: string;
   imageRegistryUser: string;
   imageRegistryToken: string;
+  // REGISTRY_AUTH_PREFIXES: further repository prefixes (besides
+  // IMAGE_REGISTRY) whose pulls may use the runner's Docker config /
+  // credential helpers, e.g. an ECR repository path.
+  registryAuthPrefixes: string;
+
+  // Actor image ownership (image-policy.ts). Must match the API's values.
+  // ALLOWED_IMAGE_PREFIXES: public base-image prefixes anyone may run.
+  allowedImagePrefixes: string;
+  // IMAGE_OWNER_PREFIX: per-user namespace template; must contain {username}.
+  imageOwnerPrefix: string;
+  // WEBHOOK_ALLOW_PRIVATE_CIDRS: opt-in private ranges webhooks may reach.
+  webhookAllowPrivateCidrs: string;
 
   // Container defaults
   defaultMemoryMb: number;
@@ -126,6 +138,11 @@ export const config: Config = {
   imageRegistry: env('IMAGE_REGISTRY', ''),
   imageRegistryUser: env('IMAGE_REGISTRY_USER', ''),
   imageRegistryToken: env('IMAGE_REGISTRY_TOKEN', ''),
+  registryAuthPrefixes: env('REGISTRY_AUTH_PREFIXES', ''),
+
+  allowedImagePrefixes: env('ALLOWED_IMAGE_PREFIXES', ''),
+  imageOwnerPrefix: env('IMAGE_OWNER_PREFIX', ''),
+  webhookAllowPrivateCidrs: env('WEBHOOK_ALLOW_PRIVATE_CIDRS', ''),
 
   defaultMemoryMb: envInt('DEFAULT_MEMORY_MB', 1024),
   defaultTimeoutSecs: envInt('DEFAULT_TIMEOUT_SECS', 3600),

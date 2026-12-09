@@ -33,6 +33,14 @@ services:
       - LOG_LEVEL=info
       - ADMIN_EMAIL=admin@crawlee.cloud
       - ADMIN_PASSWORD=crawlee.cloud
+      # Actor image ownership and webhooks (docs/runner.md). Keep these
+      # identical on the runner; values come from the shell or ./.env.
+      - IMAGE_REGISTRY=${IMAGE_REGISTRY:-}
+      - ALLOWED_IMAGE_PREFIXES=${ALLOWED_IMAGE_PREFIXES:-}
+      - IMAGE_OWNER_PREFIX=${IMAGE_OWNER_PREFIX:-}
+      # Private ranges webhooks may reach, e.g. this network's subnet for a
+      # receiver such as http://n8n:5678 in the same Compose project.
+      - WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,6 +67,14 @@ services:
       # the checkout directory (the compose project name).
       - DOCKER_NETWORK=crawlee-network
       - MAX_CONCURRENT_RUNS=10
+      # Same values as the API (see above).
+      - IMAGE_REGISTRY=${IMAGE_REGISTRY:-}
+      - IMAGE_REGISTRY_USER=${IMAGE_REGISTRY_USER:-}
+      - IMAGE_REGISTRY_TOKEN=${IMAGE_REGISTRY_TOKEN:-}
+      - REGISTRY_AUTH_PREFIXES=${REGISTRY_AUTH_PREFIXES:-}
+      - ALLOWED_IMAGE_PREFIXES=${ALLOWED_IMAGE_PREFIXES:-}
+      - IMAGE_OWNER_PREFIX=${IMAGE_OWNER_PREFIX:-}
+      - WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:

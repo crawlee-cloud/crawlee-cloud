@@ -110,6 +110,14 @@ services:
       - DOCKER_SOCKET=/var/run/docker.sock
       - DOCKER_NETWORK=crawlee-runner_default
       - MAX_CONCURRENT_RUNS=\${MAX_CONCURRENT_RUNS:-5}
+      # Must match the API's values (docs/runner.md).
+      - IMAGE_REGISTRY=\${IMAGE_REGISTRY:-}
+      - IMAGE_REGISTRY_USER=\${IMAGE_REGISTRY_USER:-}
+      - IMAGE_REGISTRY_TOKEN=\${IMAGE_REGISTRY_TOKEN:-}
+      - REGISTRY_AUTH_PREFIXES=\${REGISTRY_AUTH_PREFIXES:-}
+      - ALLOWED_IMAGE_PREFIXES=\${ALLOWED_IMAGE_PREFIXES:-}
+      - IMAGE_OWNER_PREFIX=\${IMAGE_OWNER_PREFIX:-}
+      - WEBHOOK_ALLOW_PRIVATE_CIDRS=\${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
@@ -118,6 +126,18 @@ COMPOSE
 # -------------------------------------------
 # Write .env file
 # -------------------------------------------
+# Optional settings that must match the API (docs/runner.md). Values
+# exported before running this script win; otherwise a previous .env's
+# values are kept, so re-running the installer doesn't drop them.
+OPTIONAL_KEYS="IMAGE_REGISTRY IMAGE_REGISTRY_USER IMAGE_REGISTRY_TOKEN REGISTRY_AUTH_PREFIXES ALLOWED_IMAGE_PREFIXES IMAGE_OWNER_PREFIX WEBHOOK_ALLOW_PRIVATE_CIDRS"
+for key in $OPTIONAL_KEYS; do
+    if [ -z "${!key:-}" ] && [ -f deploy/runner/.env ]; then
+        previous=$(grep -E "^${key}=" deploy/runner/.env | tail -n 1 | cut -d= -f2- || true)
+        if [ -n "$previous" ]; then printf -v "$key" '%s' "$previous"; fi
+    fi
+done
+
+umask 077
 cat > deploy/runner/.env <<EOF
 # Crawlee Cloud Runner Configuration
 # Generated on $(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -128,6 +148,16 @@ DATABASE_URL=${DATABASE_URL}
 REDIS_URL=${REDIS_URL}
 PROXY_ENCRYPTION_KEY=${PROXY_ENCRYPTION_KEY}
 MAX_CONCURRENT_RUNS=${MAX_CONCURRENT_RUNS}
+
+# Same values as the API, if it uses them (docs/runner.md). Edit here and
+# re-run the update command to change them.
+IMAGE_REGISTRY=${IMAGE_REGISTRY:-}
+IMAGE_REGISTRY_USER=${IMAGE_REGISTRY_USER:-}
+IMAGE_REGISTRY_TOKEN=${IMAGE_REGISTRY_TOKEN:-}
+REGISTRY_AUTH_PREFIXES=${REGISTRY_AUTH_PREFIXES:-}
+ALLOWED_IMAGE_PREFIXES=${ALLOWED_IMAGE_PREFIXES:-}
+IMAGE_OWNER_PREFIX=${IMAGE_OWNER_PREFIX:-}
+WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
 EOF
 
 chmod 600 deploy/runner/.env

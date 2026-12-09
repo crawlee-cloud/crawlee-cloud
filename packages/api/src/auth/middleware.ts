@@ -6,11 +6,18 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import { pool } from '../db/index.js';
 import { extractToken, verifyToken, verifyApiKey, sha256ApiKey } from './index.js';
 import { getCachedApiKey, cacheApiKey, shouldTouchLastUsed } from './api-key-cache.js';
+import { RUN_TOKEN_PREFIX, validateRunToken, isRunTokenRouteAllowed } from './run-tokens.js';
 
 export interface AuthenticatedUser {
   id: string;
   email: string;
   role: 'admin' | 'user';
+  /**
+   * Set when the request authenticated with a run-scoped token (an actor
+   * container's APIFY_TOKEN): the run it belongs to. `id` is the run's
+   * owner and `role` is always 'user'.
+   */
+  runId?: string;
 }
 
 declare module 'fastify' {
@@ -38,6 +45,30 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
 
   if (!token) {
     reply.status(401).send({ error: { message: 'Authentication required' } });
+    return;
+  }
+
+  // Run-scoped token (actor containers). Checked first so JWT and API-key
+  // requests never pay for it; see run-tokens.ts for the scope rules.
+  if (token.startsWith(RUN_TOKEN_PREFIX)) {
+    const runToken = await validateRunToken(token);
+    if (!runToken) {
+      reply.status(401).send({ error: { message: 'Invalid token' } });
+      return;
+    }
+    if (
+      !isRunTokenRouteAllowed(
+        request.method,
+        request.routeOptions?.url,
+        request.params,
+        runToken.runId,
+        runToken.running
+      )
+    ) {
+      reply.status(403).send({ error: { message: 'Not allowed for a run-scoped token' } });
+      return;
+    }
+    request.user = { id: runToken.userId, email: '', role: 'user', runId: runToken.runId };
     return;
   }
 
@@ -87,6 +118,25 @@ export async function optionalAuth(request: FastifyRequest, _reply: FastifyReply
   const token = extractToken(request.headers.authorization);
 
   if (!token) return;
+
+  // Same scope rules as authenticate(); an invalid or out-of-scope run
+  // token is treated as anonymous here.
+  if (token.startsWith(RUN_TOKEN_PREFIX)) {
+    const runToken = await validateRunToken(token);
+    if (
+      runToken &&
+      isRunTokenRouteAllowed(
+        request.method,
+        request.routeOptions?.url,
+        request.params,
+        runToken.runId,
+        runToken.running
+      )
+    ) {
+      request.user = { id: runToken.userId, email: '', role: 'user', runId: runToken.runId };
+    }
+    return;
+  }
 
   const jwtPayload = verifyToken(token);
   if (jwtPayload) {

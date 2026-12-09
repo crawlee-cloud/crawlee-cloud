@@ -70,7 +70,9 @@ export const usersRoutes: FastifyPluginAsync = async (fastify) => {
     const data: Record<string, unknown> = {
       id: request.user.id,
       username: u.username,
-      email: u.email,
+      // Run tokens (actor code, possibly third-party) don't get the owner's
+      // email; the SDK doesn't need it.
+      ...(request.user.runId ? {} : { email: u.email }),
       profile: {},
       isPaidUser: false,
       plan: 'FREE',

@@ -12,6 +12,8 @@ import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
 import { authenticate } from '../auth/middleware.js';
 import { applyWebhookTemplate } from '../webhooks/apply-template.js';
+import { parsePrivateAllowlist, publicErrorMessage, safeRequest } from '../lib/safe-http.js';
+import { config } from '../config.js';
 
 /**
  * Redaction + length cap for the rendered webhook body before persisting
@@ -229,6 +231,18 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
     const data = CreateWebhookSchema.parse(request.body);
     const scope = await resolveWebhookScope(data, request.user!.id, reply, true);
     if (!scope) return reply;
+    // A run token (Actor.addWebhook) may only add a webhook for its own run.
+    const tokenRunId = request.user!.runId;
+    if (tokenRunId && scope.runId !== tokenRunId) {
+      reply.status(403);
+      return {
+        error: {
+          type: 'insufficient-permissions',
+          message:
+            'A run-scoped token can only add a webhook for its own run (condition.actorRunId)',
+        },
+      };
+    }
     const headers = resolveHeaders(data, reply);
     if (headers === false) return reply;
 
@@ -722,45 +736,6 @@ export function buildWebhookPayload(
 }
 
 /**
- * Same private-URL guard the runner uses for production deliveries — kept
- * inline because it's small and tied to the test endpoint's threat model.
- * Blocks loopback, link-local / cloud metadata, and RFC 1918 ranges.
- * KEEP IN SYNC with `isPrivateUrl` in `packages/runner/src/queue.ts`.
- * Exported for tests only.
- */
-export function isPrivateUrl(urlString: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return true;
-  }
-  const hostname = parsed.hostname;
-  // URL.hostname keeps the brackets around IPv6 literals ('[::1]'), so
-  // both forms must be matched or IPv6-loopback URLs bypass the guard.
-  if (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1' ||
-    hostname === '[::1]'
-  ) {
-    return true;
-  }
-  if (hostname.startsWith('169.254.')) return true;
-  const parts = hostname.split('.').map(Number);
-  if (parts.length === 4 && parts.every((p) => !isNaN(p))) {
-    const [a, b] = parts as [number, number, number, number];
-    // 127.0.0.0/8 loopback
-    if (a === 127) return true;
-    if (a === 10) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (parts.every((p) => p === 0)) return true;
-  }
-  return false;
-}
-
-/**
  * One-shot synthetic delivery. Mirrors the runner's production payload
  * shape so receivers don't need a different parser, but adds `test: true`
  * and sentinel run IDs so the receiver can no-op side effects if it wants.
@@ -781,19 +756,6 @@ async function deliverTestWebhook(
     [deliveryId, webhook.id, eventType]
   );
   const initial = baseInsert.rows[0]!;
-
-  if (isPrivateUrl(webhook.request_url)) {
-    const failed = await query<DeliveryRow>(
-      `UPDATE webhook_deliveries
-       SET status = 'FAILED', attempt_count = 1,
-           response_body = 'Webhook URL targets a private/internal network address',
-           finished_at = NOW()
-       WHERE id = $1
-       RETURNING *`,
-      [deliveryId]
-    );
-    return failed.rows[0] ?? initial;
-  }
 
   // Derive `status` from the eventType so the synthetic run mirrors what
   // production would produce for a real run reaching this state. Production
@@ -861,18 +823,26 @@ async function deliverTestWebhook(
   let responseBody = '';
   let ok = false;
 
+  // SSRF-safe dispatch — the same client (byte-identical copy) the runner
+  // uses for production deliveries: resolves + pins the receiver address,
+  // re-checks every redirect hop, caps the body at
+  // RESPONSE_BODY_STORAGE_CAP. On failure only a fixed, detail-free message
+  // is stored: raw socket/DNS errors can name internal hosts and ports, and
+  // response_body is shown in the dashboard.
   try {
-    const response = await fetch(webhook.request_url, {
+    const response = await safeRequest(webhook.request_url, {
       method: 'POST',
       headers,
       body: rawBody,
-      signal: AbortSignal.timeout(10_000),
+      timeoutMs: 10_000,
+      allowPrivate: parsePrivateAllowlist(config.webhookAllowPrivateCidrs),
     });
     responseStatus = response.status;
-    responseBody = (await response.text().catch(() => '')).slice(0, 1024);
+    // Internal receivers (private allowlist): don't echo their body back.
+    responseBody = response.privateTarget ? '' : response.body;
     ok = response.ok;
   } catch (err) {
-    responseBody = (err as Error).message.slice(0, 1024);
+    responseBody = publicErrorMessage(err);
   }
 
   const finalStatus = ok ? 'DELIVERED' : 'FAILED';
@@ -930,8 +900,8 @@ function formatDelivery(row: DeliveryRow) {
     nextRetryAt: row.next_retry_at,
     // The actual JSON body sent to the receiver on the latest attempt.
     // NULL for legacy rows (pre-migration) and for deliveries that failed
-    // before the body was rendered (e.g., template rendering threw, or the
-    // private-URL guard fired before render). Surfaced verbatim — receivers
+    // before the body was rendered (e.g., template rendering threw).
+    // Surfaced verbatim — receivers
     // and operators need to see the exact bytes for debugging.
     requestBody: row.request_body,
     responseStatus: row.response_status,

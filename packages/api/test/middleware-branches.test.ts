@@ -281,3 +281,90 @@ describe('requireAdmin', () => {
     expect(reply.sent).toBe(false);
   });
 });
+
+describe('run-scoped tokens (cpr_)', () => {
+  const runTokenRequest = (method: string, url: string, params: Record<string, string> = {}) =>
+    fakeRequest({
+      method,
+      params,
+      routeOptions: { url },
+      headers: { authorization: 'Bearer cpr_abc' },
+    });
+
+  it('authenticates a valid token as the run owner with the user role', async () => {
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [{ user_id: 'owner-1', run_id: 'run-1', status: 'RUNNING' }],
+    });
+    const request = runTokenRequest('GET', '/v2/datasets/:datasetId', { datasetId: 'd1' });
+    const reply = fakeReply();
+
+    await authenticate(request, reply);
+
+    expect(reply.sent).toBe(false);
+    expect(request.user).toEqual({ id: 'owner-1', email: '', role: 'user', runId: 'run-1' });
+    // Never goes through JWT or API-key verification.
+    expect(authFns.verifyToken).not.toHaveBeenCalled();
+    expect(cacheFns.getCachedApiKey).not.toHaveBeenCalled();
+    // Only RUNNING runs and unexpired rows are accepted.
+    const [sql] = mockPoolQuery.mock.calls[0] as [string];
+    expect(sql).toMatch(/r\.status = 'RUNNING'/);
+    expect(sql).toMatch(/expires_at > NOW\(\)/);
+  });
+
+  it('rejects an unknown, expired or finished-run token with 401', async () => {
+    mockPoolQuery.mockResolvedValueOnce({ rows: [] });
+    const request = runTokenRequest('GET', '/v2/datasets');
+    const reply = fakeReply();
+
+    await authenticate(request, reply);
+
+    expect(reply.statusCode).toBe(401);
+    expect(request.user).toBeUndefined();
+  });
+
+  it('refuses routes outside the run-token scope with 403', async () => {
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [{ user_id: 'owner-1', run_id: 'run-1', status: 'RUNNING' }],
+    });
+    const request = runTokenRequest('POST', '/v2/auth/api-keys');
+    const reply = fakeReply();
+
+    await authenticate(request, reply);
+
+    expect(reply.statusCode).toBe(403);
+    expect(request.user).toBeUndefined();
+  });
+
+  it('is refused by requireAdmin even when the owner is an admin', async () => {
+    mockPoolQuery.mockResolvedValueOnce({ rows: [{ user_id: 'admin-1', run_id: 'run-1' }] });
+    const request = runTokenRequest('GET', '/v2/datasets');
+    const reply = fakeReply();
+
+    await requireAdmin(request, reply);
+
+    expect(reply.statusCode).toBe(403);
+  });
+
+  it('optionalAuth: sets the owner for an in-scope route', async () => {
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [{ user_id: 'owner-1', run_id: 'run-1', status: 'RUNNING' }],
+    });
+    const request = runTokenRequest('GET', '/v2/users/me');
+    await optionalAuth(request, fakeReply());
+    expect(request.user).toEqual({ id: 'owner-1', email: '', role: 'user', runId: 'run-1' });
+  });
+
+  it('optionalAuth: stays anonymous for an invalid or out-of-scope token', async () => {
+    mockPoolQuery.mockResolvedValueOnce({ rows: [] });
+    const invalid = runTokenRequest('GET', '/v2/users/me');
+    await optionalAuth(invalid, fakeReply());
+    expect(invalid.user).toBeUndefined();
+
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [{ user_id: 'owner-1', run_id: 'run-1', status: 'RUNNING' }],
+    });
+    const outOfScope = runTokenRequest('GET', '/v2/schedules');
+    await optionalAuth(outOfScope, fakeReply());
+    expect(outOfScope.user).toBeUndefined();
+  });
+});

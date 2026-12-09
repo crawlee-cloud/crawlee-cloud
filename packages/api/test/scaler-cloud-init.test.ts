@@ -227,3 +227,38 @@ describe('getCloudInitScript — RUNNER_PRICE_HOURLY cost stamping', () => {
     expect(script).not.toContain('RUNNER_PRICE_HOURLY=');
   });
 });
+
+describe('getCloudInitScript — runner policy settings', () => {
+  afterEach(() => {
+    process.env = ORIGINAL_ENV;
+  });
+
+  it("passes the API's image-ownership and webhook settings to scaled runners", async () => {
+    process.env = {
+      ...ORIGINAL_ENV,
+      ALLOWED_IMAGE_PREFIXES: 'apify,docker.io/library',
+      IMAGE_OWNER_PREFIX: 'ghcr.io/acme/{username}',
+      REGISTRY_AUTH_PREFIXES: '123.dkr.ecr.eu-west-1.amazonaws.com/actors',
+      WEBHOOK_ALLOW_PRIVATE_CIDRS: '10.20.0.0/16',
+    };
+    const { getCloudInitScript } = await import('../src/scaler/index.js');
+    const envFile = getCloudInitScript(3).split("<< 'ENVEOF'")[1].split('ENVEOF')[0];
+    expect(envFile).toContain('ALLOWED_IMAGE_PREFIXES=apify,docker.io/library');
+    expect(envFile).toContain('IMAGE_OWNER_PREFIX=ghcr.io/acme/{username}');
+    expect(envFile).toContain('REGISTRY_AUTH_PREFIXES=123.dkr.ecr.eu-west-1.amazonaws.com/actors');
+    expect(envFile).toContain('WEBHOOK_ALLOW_PRIVATE_CIDRS=10.20.0.0/16');
+  });
+
+  it('writes newline-separated lists as one env-file line', async () => {
+    process.env = {
+      ...ORIGINAL_ENV,
+      ALLOWED_IMAGE_PREFIXES: 'apify\ndocker.io/library',
+      REGISTRY_AUTH_PREFIXES: ' ecr.example.com/a ,\n gcr.io/b ',
+    };
+    const { getCloudInitScript } = await import('../src/scaler/index.js');
+    const envFile = getCloudInitScript(3).split("<< 'ENVEOF'")[1].split('ENVEOF')[0];
+    expect(envFile).toContain('ALLOWED_IMAGE_PREFIXES=apify,docker.io/library\n');
+    expect(envFile).toContain('REGISTRY_AUTH_PREFIXES=ecr.example.com/a,gcr.io/b\n');
+    expect(envFile).not.toMatch(/^docker\.io\/library$/m);
+  });
+});

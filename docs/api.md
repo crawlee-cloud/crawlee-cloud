@@ -19,7 +19,7 @@ curl -H "Authorization: Bearer YOUR_TOKEN" \
 
 All resource endpoints are user-scoped — authenticated users can only access their own resources.
 
-Two token kinds are accepted: `cp_`-prefixed API keys (created via the endpoints below, shown in full only once at creation) and JWTs returned by `/v2/auth/login`. As an alternative to the Bearer header, a `?token=` query parameter is accepted on any authenticated route — useful for browser download links that can't set custom headers.
+Three token kinds are accepted: `cp_`-prefixed API keys (created via the endpoints below, shown in full only once at creation), JWTs returned by `/v2/auth/login`, and `cpr_`-prefixed run tokens (see [Run tokens](#run-tokens)). As an alternative to the Bearer header, a `?token=` query parameter is accepted on any authenticated route — useful for browser download links that can't set custom headers.
 
 | Method   | Endpoint                    | Description                               |
 | -------- | --------------------------- | ----------------------------------------- |
@@ -30,6 +30,26 @@ Two token kinds are accepted: `cp_`-prefixed API keys (created via the endpoints
 | `DELETE` | `/v2/auth/api-keys/{keyId}` | Revoke an API key                         |
 
 Registration is disabled — the admin user is created on startup from the `ADMIN_EMAIL` / `ADMIN_PASSWORD` environment variables.
+
+### Run tokens
+
+Each Actor container receives its own token as `APIFY_TOKEN`. The runner creates it when it starts the run; only its SHA-256 is stored (`run_tokens` table). A run token:
+
+- acts as the run's **owner** with the `user` role, so it sees only that user's datasets, key-value stores, request queues, runs and Actors, and storages it creates belong to the owner;
+- is accepted only while the run is `RUNNING`, and never after its hard expiry (run timeout + 1 hour). The runner deletes it as soon as the container exits; `Actor.fail()` and timeouts end it immediately. After an abort it keeps working for up to 30 seconds, while the container shuts down (SIGTERM, 10 s), so the actor can persist its state and flush its last writes. In that time it can only use storages and set its own run's status message and log: it can't change the `ABORTED` status, start or abort runs, or add webhooks;
+- is limited to the routes an Actor needs. Everything else returns `403`:
+
+| Allowed                                                                                                                                                                                                                                        | Notes                                                     |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `/v2/datasets/**`, `/v2/key-value-stores/**`, `/v2/request-queues/**`                                                                                                                                                                          | All storage operations, within the owner's storages       |
+| `GET /v2/actor-runs`, `GET /v2/actor-runs/{id}` (and its `log`, `logs`, `dataset/items`, `key-value-store/records/{key}`)                                                                                                                      | The owner's runs (for example child runs of `Actor.call`) |
+| `POST /v2/actor-runs/{id}/abort`                                                                                                                                                                                                               | The owner's runs                                          |
+| `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`                                                                                                                                                                                     | The token's own run only                                  |
+| `GET /v2/acts/{id}`, `GET`/`POST /v2/acts/{id}/runs`, `POST /v2/acts/{id}/run-sync`, `GET /v2/acts/{id}/builds/default`, `GET /v2/acts/{id}/builds/{buildId}`, `GET /v2/actor-builds/{buildId}` (same under `/v2/actors`; not the builds list) | Read and start the owner's Actors                         |
+| `GET /v2/users/me`, `GET /v2/users/me/limits`                                                                                                                                                                                                  | The owner's profile without `email` (SDK proxy fallback)  |
+| `POST /v2/webhooks` with `condition.actorRunId` of the token's own run                                                                                                                                                                         | `Actor.addWebhook()`                                      |
+
+Refused: `/v2/auth/*` (API keys), `PUT /v2/users/me`, schedules, every other webhook operation, creating/updating/deleting Actors, versions and builds, `resurrect`/`rerun`, cost and stats endpoints, `ingest-crawler-stats`, system, scaler and `/metrics`.
 
 ---
 

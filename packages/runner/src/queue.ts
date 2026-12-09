@@ -11,6 +11,7 @@ import { config } from './config.js';
 import {
   executeRun,
   buildActorEnv,
+  mergeActorEnv,
   stopRun,
   writeLifecycleLog,
   clampMemoryToHost,
@@ -19,7 +20,15 @@ import {
 import { getAvailableMemoryMb, getDiskUsageRatio } from './heartbeat.js';
 import { logClientErrors, logPoolErrors } from './client-errors.js';
 import { applyWebhookTemplate } from './webhook-template.js';
-import { resolveProxy } from './proxy-resolver.js';
+import { resolveProxy, type ResolvedProxy } from './proxy-resolver.js';
+import { mintRunToken, revokeRunTokens, waitForPlatformSchema } from './run-token.js';
+import { resolveRunImage } from './image-guard.js';
+import {
+  parsePrivateAllowlist,
+  publicErrorMessage,
+  safeRequest,
+  SafeRequestError,
+} from './safe-http.js';
 
 const { Pool } = pg;
 
@@ -123,6 +132,8 @@ interface ActorRow {
   name: string;
   default_run_options: {
     image?: string;
+    imageDigest?: string;
+    imageId?: string;
     envVars?: Record<string, string>;
   } | null;
 }
@@ -174,6 +185,10 @@ export async function initJobQueue(): Promise<void> {
   );
 
   redis = logClientErrors(new Redis(config.redisUrl), 'redis');
+
+  // Don't claim anything until the API's migration has created the run
+  // token and image ownership tables (both checks fail closed).
+  await waitForPlatformSchema(pool);
 
   // Fetch runner API key from Redis (created by API's setupAdminUser)
   runnerApiKey = await redis.get(RUNNER_API_KEY_REDIS_KEY);
@@ -503,21 +518,11 @@ async function processRun(run: RunJob): Promise<void> {
     const actor = actorResult.rows[0];
     const actorEnvVars = actor.default_run_options?.envVars ?? {};
 
-    // Resolve image: actor config → registry → local convention
-    let image: string;
-    if (actor.default_run_options?.image) {
-      image = actor.default_run_options.image;
-    } else if (config.imageRegistry) {
-      // Pull from configured registry. The `actor-` prefix matches what
-      // `crc push` writes (see cli/src/commands/push.ts) — both the local
-      // (`crawlee-cloud/actor-NAME`) and GHCR (`ghcr.io/REPO/actor-NAME`)
-      // push paths use it. Without the prefix here, runners would 404 on
-      // every pull from a configured registry.
-      image = `${config.imageRegistry}/actor-${actor.name}:latest`;
-    } else {
-      // Local convention
-      image = `crawlee-cloud/actor-${actor.name}:latest`;
-    }
+    // Resolve the image (actor config → registry → local convention) and
+    // re-check ownership for the run owner before anything is pulled —
+    // including the name-based fallbacks, which never pass through the
+    // API's check (two users' actors can share a name). See image-guard.ts.
+    const { image, imageDigest, imageId } = await resolveRunImage(actor, run.user_id, pool, config);
 
     // Fetch runtime env vars from Redis (set by CLI -e flag)
     const runtimeEnvVarsJson = await redis.get(`run:${run.id}:envVars`);
@@ -525,10 +530,11 @@ async function processRun(run: RunJob): Promise<void> {
       ? (JSON.parse(runtimeEnvVarsJson) as unknown as Record<string, string>)
       : {};
 
-    // Resolve token: prefer runner API key from Redis, fall back to config
-    const token = runnerApiKey ?? config.apiToken;
+    // The runner's own key is for the runner process's API calls only
+    // (stats ingest, failure-log archive). It must never reach a container:
+    // the actor gets a per-run token below. Re-fetch in case the API
+    // created the key after this runner started.
     if (!runnerApiKey) {
-      // Try fetching again in case the API created it after we started
       runnerApiKey = await redis.get(RUNNER_API_KEY_REDIS_KEY);
     }
 
@@ -548,40 +554,52 @@ async function processRun(run: RunJob): Promise<void> {
         : `Proxy credentials: ${proxy.source}`
     );
 
-    // Build environment variables
-    const baseEnv = buildActorEnv({
-      runId: run.id,
-      actorId: run.actor_id,
-      apiBaseUrl: config.apiBaseUrl,
-      token: runnerApiKey ?? token,
-      defaultDatasetId: run.default_dataset_id,
-      defaultKeyValueStoreId: run.default_key_value_store_id,
-      defaultRequestQueueId: run.default_request_queue_id,
-      // Host-clamped: the actor SDK sizes its heap/autoscaling from
-      // APIFY_MEMORY_MBYTES, so it must see the limit the container will
-      // actually be enforced at, not the unsatisfiable requested value.
-      memoryMbytes: effectiveMemoryMb,
-      timeoutSecs: run.timeout_secs,
-      proxyPassword: proxy.password,
-      proxyHostname: proxy.hostname,
-      proxyPort: proxy.port,
-    });
+    // Per-run token: acts as the run's owner, only while the run is
+    // RUNNING. Fail closed — a mint failure (no owner, run_tokens table not
+    // migrated yet) fails the run; there is no fallback to a shared key.
+    const runToken = await mintRunToken(pool, run);
 
-    // Merge: base env < actor env (from actor.json) < runtime env (from -e flag)
-    const env = { ...baseEnv, ...actorEnvVars, ...runtimeEnvVars };
-
-    // Execute container
-    const result = await executeRun({
-      runId: run.id,
-      actorId: run.actor_id,
-      image,
-      env,
+    const { env, blocked } = assembleContainerEnv({
+      run,
+      runToken,
       memoryMb: effectiveMemoryMb,
-      timeoutSecs: run.timeout_secs,
-      // Checked after the image pull, before container start — an abort
-      // arriving mid-pull has no container for stopRun to stop.
-      isAborted: () => abortedRunIds.has(run.id),
+      proxy,
+      actorEnv: actorEnvVars,
+      runtimeEnv: runtimeEnvVars,
     });
+    if (blocked.length > 0) {
+      await writeLifecycleLog(
+        run.id,
+        'WARN',
+        `Ignored environment variables reserved for the platform: ${blocked.sort().join(', ')}`
+      );
+    }
+
+    // Execute container. The token is revoked as soon as the container is
+    // gone, whatever the outcome; the API also refuses it once the run
+    // leaves RUNNING, which covers abort and Actor.fail() mid-run.
+    let result: Awaited<ReturnType<typeof executeRun>>;
+    try {
+      result = await executeRun({
+        runId: run.id,
+        actorId: run.actor_id,
+        image,
+        imageDigest,
+        imageId,
+        env,
+        memoryMb: effectiveMemoryMb,
+        timeoutSecs: run.timeout_secs,
+        // Checked after the image pull, before container start — an abort
+        // arriving mid-pull has no container for stopRun to stop.
+        isAborted: () => abortedRunIds.has(run.id),
+      });
+    } finally {
+      await revokeRunTokens(pool, run.id).catch((err: unknown) => {
+        // Not fatal: the token is already unusable once the run is
+        // terminal, and expires_at bounds it regardless.
+        console.warn(`[${run.id}] Failed to revoke run token: ${(err as Error).message}`);
+      });
+    }
 
     // Determine final status
     let status: string;
@@ -733,6 +751,51 @@ async function processRun(run: RunJob): Promise<void> {
       });
     }
   }
+}
+
+/**
+ * The container environment for a run: platform variables (with the
+ * per-run token as APIFY_TOKEN and the owner as APIFY_USER_ID) merged with
+ * actor and runtime env, reserved platform variables protected (see
+ * mergeActorEnv). Pure, exported for tests.
+ */
+export function assembleContainerEnv(params: {
+  run: Pick<
+    RunJob,
+    | 'id'
+    | 'actor_id'
+    | 'user_id'
+    | 'default_dataset_id'
+    | 'default_key_value_store_id'
+    | 'default_request_queue_id'
+    | 'timeout_secs'
+  >;
+  runToken: string;
+  memoryMb: number;
+  proxy: Pick<ResolvedProxy, 'password' | 'hostname' | 'port'>;
+  actorEnv: Record<string, string>;
+  runtimeEnv: Record<string, string>;
+}): { env: Record<string, string>; blocked: string[] } {
+  const { run, proxy } = params;
+  const platformEnv = buildActorEnv({
+    runId: run.id,
+    actorId: run.actor_id,
+    userId: run.user_id,
+    apiBaseUrl: config.apiBaseUrl,
+    token: params.runToken,
+    defaultDatasetId: run.default_dataset_id,
+    defaultKeyValueStoreId: run.default_key_value_store_id,
+    defaultRequestQueueId: run.default_request_queue_id,
+    // Host-clamped: the actor SDK sizes its heap/autoscaling from
+    // APIFY_MEMORY_MBYTES, so it must see the limit the container will
+    // actually be enforced at, not the unsatisfiable requested value.
+    memoryMbytes: params.memoryMb,
+    timeoutSecs: run.timeout_secs,
+    proxyPassword: proxy.password,
+    proxyHostname: proxy.hostname,
+    proxyPort: proxy.port,
+  });
+  return mergeActorEnv(platformEnv, params.actorEnv, params.runtimeEnv);
 }
 
 /**
@@ -1116,58 +1179,6 @@ export async function maybeRetryRun(
 }
 
 /**
- * Check if a URL targets a private/internal network address.
- * Blocks RFC 1918, link-local, loopback, and metadata endpoints.
- * KEEP IN SYNC with `isPrivateUrl` in `packages/api/src/routes/webhooks.ts`
- * (the webhook test endpoint uses a twin of this guard).
- */
-export function isPrivateUrl(urlString: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return true; // Invalid URLs are blocked
-  }
-
-  const hostname = parsed.hostname;
-
-  // Block loopback
-  // URL.hostname keeps the brackets around IPv6 literals ('[::1]'), so
-  // both forms must be matched or IPv6-loopback URLs bypass the guard.
-  if (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1' ||
-    hostname === '[::1]'
-  ) {
-    return true;
-  }
-
-  // Block link-local / cloud metadata (169.254.x.x)
-  if (hostname.startsWith('169.254.')) {
-    return true;
-  }
-
-  // Block RFC 1918 private ranges
-  const parts = hostname.split('.').map(Number);
-  if (parts.length === 4 && parts.every((p) => !isNaN(p))) {
-    const [a, b] = parts as [number, number, number, number];
-    // 127.0.0.0/8 loopback
-    if (a === 127) return true;
-    // 10.0.0.0/8
-    if (a === 10) return true;
-    // 172.16.0.0/12
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    // 192.168.0.0/16
-    if (a === 192 && b === 168) return true;
-    // 0.0.0.0
-    if (parts.every((p) => p === 0)) return true;
-  }
-
-  return false;
-}
-
-/**
  * Attempt a single webhook delivery.
  */
 export async function attemptWebhookDelivery(
@@ -1256,27 +1267,21 @@ export async function attemptWebhookDelivery(
 
     console.log(`Delivering webhook ${webhook.id} to ${webhook.request_url}`);
 
-    if (isPrivateUrl(webhook.request_url)) {
-      await db.query(
-        `UPDATE webhook_deliveries
-         SET status = 'FAILED', attempt_count = attempt_count + 1,
-             request_body = $1,
-             response_body = 'Webhook URL targets a private/internal network address',
-             finished_at = NOW(), next_retry_at = NULL
-         WHERE id = $2`,
-        [requestBodyForStorage, deliveryId]
-      );
-      return;
-    }
-
-    const response = await fetch(webhook.request_url, {
+    // SSRF-safe dispatch (see safe-http.ts): resolves + pins the receiver's
+    // address, blocks internal ranges on every redirect hop, and caps the
+    // response body at RESPONSE_BODY_STORAGE_CAP. The 30s timeout is the
+    // overall deadline (DNS + redirects + body) that claimWebhookRetries'
+    // 600s claim horizon is sized against.
+    const response = await safeRequest(webhook.request_url, {
       method: 'POST',
       headers,
       body: rawBody,
-      signal: AbortSignal.timeout(30_000),
+      timeoutMs: 30_000,
+      allowPrivate: webhookPrivateAllowlist(),
     });
-
-    const responseBody = await response.text().catch(() => '');
+    // Receivers reachable only through the operator's private allowlist are
+    // internal services: don't store (and show) their response body.
+    const storedBody = response.privateTarget ? '' : response.body;
 
     if (response.ok) {
       // Success
@@ -1287,39 +1292,41 @@ export async function attemptWebhookDelivery(
              response_status = $2, response_body = $3,
              finished_at = NOW(), next_retry_at = NULL
          WHERE id = $4`,
-        [requestBodyForStorage, response.status, responseBody.slice(0, 1024), deliveryId]
+        [requestBodyForStorage, response.status, storedBody, deliveryId]
       );
     } else {
       // HTTP error — schedule retry
       await scheduleRetry(
         deliveryId,
         response.status,
-        responseBody.slice(0, 1024),
+        storedBody,
         requestBodyForStorage,
         RETRY_DELAYS,
         db
       );
     }
   } catch (err) {
-    // Network error — schedule retry. requestBodyForStorage may be null if
-    // the exception fired before we built it (e.g., template rendering
-    // threw), in which case `null` is honest: nothing was sent.
-    //
-    // Defensive `String(err instanceof Error ? err.message : err)`: any
-    // value can be `throw`n in JS — a string, null, a plain object — and
-    // a bare `(err as Error).message.slice()` crashes on those. A crash
-    // here would leave the delivery stuck PENDING forever (no UPDATE
-    // fires, retry loop never runs). The wrapped form is cheap and keeps
-    // the delivery moving toward a terminal state regardless of what
-    // the upstream throw looked like.
-    await scheduleRetry(
-      deliveryId,
-      null,
-      String(err instanceof Error ? err.message : err).slice(0, 1024),
-      requestBodyForStorage,
-      RETRY_DELAYS,
-      db
-    );
+    // Only a fixed, detail-free message is ever persisted: raw error text
+    // (DNS / socket errors) can name internal hosts, IPs and ports, and
+    // response_body is shown in the dashboard.
+    const message = publicErrorMessage(err);
+    if (err instanceof SafeRequestError && err.permanent) {
+      // Forbidden destination or unusable URL: retrying cannot help.
+      await db.query(
+        `UPDATE webhook_deliveries
+         SET status = 'FAILED', attempt_count = attempt_count + 1,
+             request_body = $1,
+             response_status = NULL, response_body = $2,
+             finished_at = NOW(), next_retry_at = NULL
+         WHERE id = $3`,
+        [requestBodyForStorage, message, deliveryId]
+      );
+      return;
+    }
+    // Transient failure (timeout, connection error, template rendering
+    // threw...) — schedule retry. requestBodyForStorage is null if the
+    // exception fired before we rendered it: honest, nothing was sent.
+    await scheduleRetry(deliveryId, null, message, requestBodyForStorage, RETRY_DELAYS, db);
   }
 }
 
@@ -1476,4 +1483,16 @@ export async function notifyNewRun(runId: string, redisClient: Redis = redis): P
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let cachedWebhookAllowlist:
+  | { raw: string; list: ReturnType<typeof parsePrivateAllowlist> }
+  | undefined;
+/** WEBHOOK_ALLOW_PRIVATE_CIDRS, parsed once (throws on a malformed entry). */
+function webhookPrivateAllowlist(): ReturnType<typeof parsePrivateAllowlist> {
+  const raw = config.webhookAllowPrivateCidrs;
+  if (cachedWebhookAllowlist?.raw !== raw) {
+    cachedWebhookAllowlist = { raw, list: parsePrivateAllowlist(raw) };
+  }
+  return cachedWebhookAllowlist.list;
 }

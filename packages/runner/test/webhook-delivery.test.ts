@@ -1,11 +1,22 @@
 /**
  * Tests for webhook delivery (queue.ts): triggerWebhooks fan-out and
  * attemptWebhookDelivery outcomes. The pg pool is a plain fake passed
- * through the DI parameters; the network is a stubbed global fetch.
+ * through the DI parameters; the network is a mocked SSRF-safe dispatcher
+ * (safe-http.ts has its own behavioural suite).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type pg from 'pg';
+import type * as SafeHttp from '../src/safe-http.js';
+
+vi.mock('../src/safe-http.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof SafeHttp>();
+  return { ...actual, safeRequest: vi.fn() };
+});
+
 import { attemptWebhookDelivery, triggerWebhooks, type RunJob } from '../src/queue.js';
+import { safeRequest, SafeRequestError } from '../src/safe-http.js';
+
+const safeRequestMock = vi.mocked(safeRequest);
 
 function mockPool(...results: { rows: unknown[] }[]) {
   const query = vi.fn();
@@ -39,14 +50,22 @@ const WEBHOOK = {
   headers: null,
 };
 
-function stubFetch(response: { ok: boolean; status: number; body?: string }) {
-  const fetchMock = vi.fn().mockResolvedValue({
+function stubFetch(response: {
+  ok: boolean;
+  status: number;
+  body?: string;
+  privateTarget?: boolean;
+}) {
+  safeRequestMock.mockReset();
+  safeRequestMock.mockResolvedValue({
     ok: response.ok,
     status: response.status,
-    text: () => Promise.resolve(response.body ?? ''),
+    body: response.body ?? '',
+    truncated: false,
+    url: WEBHOOK.request_url,
+    privateTarget: response.privateTarget ?? false,
   });
-  vi.stubGlobal('fetch', fetchMock);
-  return fetchMock;
+  return safeRequestMock;
 }
 
 beforeEach(() => {
@@ -56,6 +75,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  safeRequestMock.mockReset();
 });
 
 describe('attemptWebhookDelivery', () => {
@@ -66,11 +86,14 @@ describe('attemptWebhookDelivery', () => {
     await attemptWebhookDelivery('dlv-1', WEBHOOK, RUN, 'ACTOR.RUN.SUCCEEDED', db);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const [url, init] = fetchMock.mock.calls[0] as [
+      string,
+      { method?: string; headers?: Record<string, string>; body?: string },
+    ];
     expect(url).toBe(WEBHOOK.request_url);
     expect(init.method).toBe('POST');
-    expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json');
-    const sent = JSON.parse(init.body as string) as {
+    expect(init.headers['Content-Type']).toBe('application/json');
+    const sent = JSON.parse(init.body) as {
       eventType: string;
       resource: { id: string; status: string; exitCode: number };
     };
@@ -87,6 +110,18 @@ describe('attemptWebhookDelivery', () => {
     expect(params[3]).toBe('dlv-1');
   });
 
+  it('does not store the body of a receiver reached through the private allowlist', async () => {
+    stubFetch({ ok: true, status: 200, body: 'internal service data', privateTarget: true });
+    const db = mockPool();
+
+    await attemptWebhookDelivery('dlv-1', WEBHOOK, RUN, 'ACTOR.RUN.SUCCEEDED', db);
+
+    const [sql, params] = db.query.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain("status = 'DELIVERED'");
+    expect(params[1]).toBe(200);
+    expect(params[2]).toBe('');
+  });
+
   it('merges custom webhook headers into the request', async () => {
     const fetchMock = stubFetch({ ok: true, status: 204 });
     const db = mockPool();
@@ -99,8 +134,11 @@ describe('attemptWebhookDelivery', () => {
       db
     );
 
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect((init.headers as Record<string, string>)['X-Auth']).toBe('secret-header');
+    const [, init] = fetchMock.mock.calls[0] as [
+      string,
+      { method?: string; headers?: Record<string, string>; body?: string },
+    ];
+    expect(init.headers['X-Auth']).toBe('secret-header');
   });
 
   it('applies the payload template with typed splicing', async () => {
@@ -115,8 +153,11 @@ describe('attemptWebhookDelivery', () => {
       db
     );
 
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const sent = JSON.parse(init.body as string) as {
+    const [, init] = fetchMock.mock.calls[0] as [
+      string,
+      { method?: string; headers?: Record<string, string>; body?: string },
+    ];
+    const sent = JSON.parse(init.body) as {
       evt: string;
       data: { actorId: string; actorRunId: string };
     };
@@ -143,36 +184,52 @@ describe('attemptWebhookDelivery', () => {
     expect(params[5]).toBe('dlv-1');
   });
 
-  it('schedules a retry with a null status when fetch itself throws', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('ECONNRESET')));
+  it('schedules a retry with a null status and a generic message on a network error', async () => {
+    safeRequestMock.mockReset();
+    safeRequestMock.mockRejectedValue(new SafeRequestError('NETWORK'));
     const db = mockPool({ rows: [{ attempt_count: 0, max_attempts: 5 }] });
 
     await attemptWebhookDelivery('dlv-1', WEBHOOK, RUN, 'ACTOR.RUN.SUCCEEDED', db);
 
     const [, params] = db.query.mock.calls[1] as [string, unknown[]];
     expect(params[2]).toBeNull();
-    expect(params[3]).toBe('ECONNRESET');
+    expect(params[3]).toBe('Webhook request failed (connection error)');
     // The body was rendered before fetch threw, so the stored copy is real.
     expect(typeof params[1]).toBe('string');
   });
 
-  it('fails immediately without fetching when the URL targets a private address', async () => {
-    const fetchMock = stubFetch({ ok: true, status: 200 });
+  it('never stores raw error text, which can name internal hosts', async () => {
+    safeRequestMock.mockReset();
+    safeRequestMock.mockRejectedValue(new Error('connect ECONNREFUSED 10.0.0.7:5432'));
+    const db = mockPool({ rows: [{ attempt_count: 0, max_attempts: 5 }] });
+
+    await attemptWebhookDelivery('dlv-1', WEBHOOK, RUN, 'ACTOR.RUN.SUCCEEDED', db);
+
+    const [, params] = db.query.mock.calls[1] as [string, unknown[]];
+    expect(params[3]).toBe('Webhook request failed');
+  });
+
+  it('fails permanently (no retry) when the URL targets a private address', async () => {
+    // Real dispatcher: an IP-literal target is refused before any DNS or socket.
+    const actual = await vi.importActual<typeof SafeHttp>('../src/safe-http.js');
+    safeRequestMock.mockReset();
+    safeRequestMock.mockImplementation(actual.safeRequest);
     const db = mockPool();
 
     await attemptWebhookDelivery(
       'dlv-1',
-      { ...WEBHOOK, request_url: 'http://169.254.169.254/latest' },
+      { ...WEBHOOK, request_url: 'http://[::ffff:169.254.169.254]/latest' },
       RUN,
       'ACTOR.RUN.SUCCEEDED',
       db
     );
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(db.query).toHaveBeenCalledTimes(1);
     const [sql, params] = db.query.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain("status = 'FAILED'");
-    expect(sql).toContain('private/internal network address');
-    expect(params[1]).toBe('dlv-1');
+    expect(sql).toContain('next_retry_at = NULL');
+    expect(params[1]).toBe('Webhook URL targets a private/internal network address');
+    expect(params[2]).toBe('dlv-1');
   });
 
   it('redacts secret-bearing template output in the stored request body only', async () => {
@@ -188,8 +245,11 @@ describe('attemptWebhookDelivery', () => {
     );
 
     // Receiver gets the raw secret…
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(init.body as string).toContain('rendered-secret-value-123');
+    const [, init] = fetchMock.mock.calls[0] as [
+      string,
+      { method?: string; headers?: Record<string, string>; body?: string },
+    ];
+    expect(init.body).toContain('rendered-secret-value-123');
     // …while the persisted copy is masked.
     const [, params] = db.query.mock.calls[0] as [string, unknown[]];
     expect(params[0]).toContain('••• -123');

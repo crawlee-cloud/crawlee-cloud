@@ -50,6 +50,11 @@ services:
       - LOG_LEVEL=info
       - ADMIN_EMAIL=${ADMIN_EMAIL}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD}
+      # Actor image ownership and webhooks; keep identical on the runner.
+      - IMAGE_REGISTRY=${IMAGE_REGISTRY:-}
+      - ALLOWED_IMAGE_PREFIXES=${ALLOWED_IMAGE_PREFIXES:-}
+      - IMAGE_OWNER_PREFIX=${IMAGE_OWNER_PREFIX:-}
+      - WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -76,6 +81,14 @@ services:
       - DOCKER_NETWORK=crawlee-prod-network
       - PROXY_ENCRYPTION_KEY=${PROXY_ENCRYPTION_KEY}
       - MAX_CONCURRENT_RUNS=${MAX_CONCURRENT_RUNS:-5}
+      # Same values as the API (see above).
+      - IMAGE_REGISTRY=${IMAGE_REGISTRY:-}
+      - IMAGE_REGISTRY_USER=${IMAGE_REGISTRY_USER:-}
+      - IMAGE_REGISTRY_TOKEN=${IMAGE_REGISTRY_TOKEN:-}
+      - REGISTRY_AUTH_PREFIXES=${REGISTRY_AUTH_PREFIXES:-}
+      - ALLOWED_IMAGE_PREFIXES=${ALLOWED_IMAGE_PREFIXES:-}
+      - IMAGE_OWNER_PREFIX=${IMAGE_OWNER_PREFIX:-}
+      - WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
