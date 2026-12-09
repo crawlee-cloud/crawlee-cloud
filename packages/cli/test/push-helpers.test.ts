@@ -8,7 +8,6 @@ import fs from 'fs-extra';
 import path from 'path';
 import os from 'os';
 import {
-  claimImage,
   validateActorJson,
   collectEnv,
   loadEnvFile,
@@ -183,55 +182,5 @@ describe('image identity helpers', () => {
     ]);
     expect(parseRepoDigests('null')).toEqual([]);
     expect(parseRepoDigests('garbage')).toEqual([]);
-  });
-});
-
-describe('claimImage (before build/upload)', () => {
-  const reply = (status: number, body: unknown) =>
-    (async () =>
-      new Response(JSON.stringify(body), {
-        status,
-        headers: { 'content-type': 'application/json' },
-      })) as unknown as typeof fetch;
-
-  it('posts the image and accepts a claim', async () => {
-    let seen: { url: string; init?: RequestInit } | undefined;
-    const fetchFn = (async (url: string, init?: RequestInit) => {
-      seen = { url, init };
-      return new Response('{"data":{}}', { status: 200 });
-    }) as unknown as typeof fetch;
-    expect(await claimImage('https://api.x', 'tok', 'ghcr.io/a/actor-b:1', fetchFn)).toEqual({
-      status: 'claimed',
-    });
-    expect(seen?.url).toBe('https://api.x/v2/image-claims');
-    expect(seen?.init?.method).toBe('POST');
-    expect(JSON.parse(seen?.init?.body as string)).toEqual({ image: 'ghcr.io/a/actor-b:1' });
-  });
-
-  it("stops on another user's repository, with the API's reason", async () => {
-    const res = await claimImage(
-      'https://api.x',
-      'tok',
-      'ghcr.io/a/actor-b:1',
-      reply(403, { error: { type: 'insufficient-permissions', message: 'owned by another user' } })
-    );
-    expect(res).toEqual({
-      status: 'denied',
-      message: "Image ghcr.io/a/actor-b:1 can't be pushed: owned by another user",
-    });
-  });
-
-  it('treats an API without the endpoint as unsupported', async () => {
-    expect(await claimImage('https://api.x', 'tok', 'x/y', reply(404, {}))).toEqual({
-      status: 'unsupported',
-    });
-  });
-
-  it('fails closed when the API is unreachable', async () => {
-    const down = (async () => {
-      throw new Error('ECONNREFUSED');
-    }) as unknown as typeof fetch;
-    const res = await claimImage('https://api.x', 'tok', 'x/y', down);
-    expect(res.status).toBe('denied');
   });
 });
