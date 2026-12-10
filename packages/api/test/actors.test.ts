@@ -18,6 +18,7 @@ vi.mock('../src/auth/middleware.js', () => ({
 // always allows, so the ordered mockQuery queues below only see actor SQL.
 vi.mock('../src/lib/image-ownership.js', () => ({
   authorizeImageForUser: vi.fn().mockResolvedValue({ ok: true, reason: 'owner' }),
+  authorizeImageInTransaction: vi.fn().mockResolvedValue({ ok: true, reason: 'owner' }),
 }));
 
 import { actorsRoutes } from '../src/routes/actors.js';
