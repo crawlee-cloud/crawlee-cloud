@@ -449,6 +449,13 @@ describe('host.prune_runs', () => {
     expect(s.run('lost')).toMatchObject({ status: 'FAILED', retryPending: true });
     s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
     expect(Object.keys(s.state.runs).sort()).toEqual(['live', 'lost']);
+    // Asked explicitly, a retry that was never minted stops pinning its run.
+    const r = step(
+      s.state,
+      { type: 'host.prune_runs', finishedBefore: s.now + 1, includePendingRetries: true },
+      s.now
+    );
+    expect(Object.keys(r.state.runs)).toEqual(['live']);
     // A late message about a pruned run still kills the container.
     expect(s.report('done', 'r1', e, 3, 'FAILED').rejection?.code).toBe('unknown_run');
     // The retry still links, and the original can go once it has.

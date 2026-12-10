@@ -1138,7 +1138,7 @@ function handle(tx: Tx, m: Message): Outcome {
           isTerminal(run.status) &&
           run.finishedAt !== null &&
           run.finishedAt < m.finishedBefore &&
-          !run.retryPending
+          (!run.retryPending || m.includePendingRetries === true)
         ) {
           tx.deleteRun(run.id);
         }

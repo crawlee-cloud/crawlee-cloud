@@ -218,6 +218,12 @@ export interface RunnerEnrolledMessage {
 export interface PruneRunsMessage {
   type: 'host.prune_runs';
   finishedBefore: number;
+  /**
+   * Also drop runs still waiting for a retry, so a retry the host never
+   * minted (a lost `create_retry_run` effect) can't pin its run forever.
+   * The retry can't be linked afterwards (`invalid_retry`).
+   */
+  includePendingRetries?: boolean;
 }
 
 export interface MarkUnrecoverableMessage {
