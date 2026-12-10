@@ -68,3 +68,44 @@ describe('abort and set_status are idempotent', () => {
     );
   });
 });
+
+describe('retries', () => {
+  it('a run that failed for an ordinary reason is not retried, and keeps its message', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    const e = s.startRun('x1', 'r1', { maxRetriesOnLost: 3 });
+    s.send({
+      type: 'runner.run_status',
+      runnerId: 'r1',
+      connectionId: s.conn('r1'),
+      runId: 'x1',
+      epoch: e,
+      seq: 2,
+      status: 'FAILED',
+      statusMessage: 'Actor crashed: OOM',
+    });
+    const r = s.send({ type: 'api.create_run', runId: 'x2', retryOf: 'x1', attempt: 1 });
+    expect(r.rejection?.code).toBe('invalid_retry');
+    expect(s.run('x1').statusMessage).toBe('Actor crashed: OOM');
+    expect(s.run('x1').retryPending).toBe(false);
+  });
+
+  it('a lost run is retried once, as the next attempt only', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.startRun('x1', 'r1', { maxRetriesOnLost: 1 });
+    s.advance(s.state.config.leaseTtlMs + s.state.config.lostGraceMs);
+    expect(s.run('x1')).toMatchObject({ status: 'FAILED', retryPending: true });
+    expect(
+      s.send({ type: 'api.create_run', runId: 'x2', retryOf: 'x1', attempt: 7 }).rejection?.code
+    ).toBe('invalid_retry');
+    expect(s.send({ type: 'api.create_run', runId: 'x2', retryOf: 'x1' }).rejection?.code).toBe(
+      'invalid_retry'
+    );
+    expect(
+      s.send({ type: 'api.create_run', runId: 'x2', retryOf: 'x1', attempt: 1 }).rejection
+    ).toBeUndefined();
+    expect(s.run('x1')).toMatchObject({ retryPending: false, retryRunId: 'x2' });
+    expect(s.run('x1').statusMessage).toMatch(/^Run lost: runner r1 .*Retried as run x2\.$/);
+  });
+});

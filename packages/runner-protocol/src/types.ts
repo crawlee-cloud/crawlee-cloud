@@ -84,6 +84,11 @@ export interface RunRecord {
   attempt: number;
   retryOf: string | null;
   retryRunId: string | null;
+  /**
+   * Set when grace expiry emitted `create_retry_run`: the only state in which
+   * an `api.create_run` with `retryOf` this run is accepted. Cleared by it.
+   */
+  retryPending: boolean;
   offerExpiresAt: number | null;
   /** Runners that declined or let an offer for this run expire. */
   declinedBy: string[];

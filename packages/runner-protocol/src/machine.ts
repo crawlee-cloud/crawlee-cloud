@@ -343,6 +343,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
     statusMessage: lostMessage(run),
   });
   if (run.attempt < run.maxRetriesOnLost) {
+    run.retryPending = true;
     tx.emit({ type: 'create_retry_run', fromRunId: run.id, attempt: run.attempt + 1 });
   }
 }
@@ -552,12 +553,20 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
     return reject('duplicate_run', `run ${m.runId} already exists`, { runId: m.runId });
   if (m.retryOf !== undefined) {
     const original = tx.run(m.retryOf);
-    // Only a FAILED (lost) run gets a retry, and only one.
-    if (!original || original.status !== 'FAILED' || original.retryRunId !== null) {
+    // Only a run the machine asked a retry for (lost, grace expired, within
+    // maxRetriesOnLost), only once, and only as the next attempt.
+    if (!original || !original.retryPending) {
       return reject('invalid_retry', `run ${m.retryOf} is not a failed run waiting for a retry`, {
         runId: m.runId,
         ...(original ? { from: original.status } : {}),
       });
+    }
+    if (m.attempt !== original.attempt + 1) {
+      return reject(
+        'invalid_retry',
+        `a retry of run ${m.retryOf} must be attempt ${original.attempt + 1}`,
+        { runId: m.runId, from: original.status }
+      );
     }
   }
   tx.addRun({
@@ -576,6 +585,7 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
     attempt: m.attempt ?? 0,
     retryOf: m.retryOf ?? null,
     retryRunId: null,
+    retryPending: false,
     offerExpiresAt: null,
     declinedBy: [],
     lease: null,
@@ -593,6 +603,7 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
   if (m.retryOf !== undefined) {
     const original = tx.mutRun(m.retryOf);
     original.retryRunId = m.runId;
+    original.retryPending = false;
     original.statusMessage = lostMessage(original);
   }
   return {};
