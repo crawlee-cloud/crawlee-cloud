@@ -133,8 +133,10 @@ export interface JobSpecPolicy {
   /**
    * Runner-chosen prefix for this run's volumes, e.g. `ccrun-<runId>-`. A
    * volume mount is accepted only if its name is the prefix followed by
-   * letters and digits only, so a spec can't mount the runner's own state,
-   * spool or key volumes, another run's volumes, or any pre-existing volume.
+   * letters and digits only, so a spec can't name the runner's own state,
+   * spool or key volumes, or another run's volumes. Names only: the runner
+   * must create the run's volumes itself before mounting them, and never
+   * mount a matching volume it didn't create.
    * The prefix must end with `-`, `_` or `.`. Because the rest has no
    * separator, a name has exactly one possible prefix (everything up to its
    * last separator): `ccrun-a-` can't take `ccrun-a-b-data` from run `a-b`,

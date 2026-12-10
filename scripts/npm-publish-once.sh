@@ -18,8 +18,13 @@ VERSION=$(node -p "require('./package.json').version")
 lookup() {
   local out
   if out=$(npm view "$1" version 2>&1); then
-    if [ -n "$out" ]; then echo found; else echo missing; fi
-    return 0
+    if [ -n "$out" ]; then
+      echo found
+      return 0
+    fi
+    # A success with nothing in it confirms nothing: don't read it as absent.
+    echo "::error::npm lookup of $1 returned no version and no error" >&2
+    return 1
   fi
   if grep -q 'E404' <<<"$out"; then
     echo missing

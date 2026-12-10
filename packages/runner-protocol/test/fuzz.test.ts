@@ -354,18 +354,21 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
       () => `${where()}: active index ${JSON.stringify(next.active)}`
     );
 
+    const pruned: string[] = [];
+    const endedNow = new Set(
+      (result.effects as Effect[])
+        .filter((e) => e.type === 'run_status_changed' && TERMINAL.has(e.to))
+        .map((e) => (e as Extract<Effect, { type: 'run_status_changed' }>).runId)
+    );
     for (const [id, before] of listRuns(prev).map((r) => [r.id, r] as const)) {
       const after = getRun(next, id);
       if (after === undefined && message.type === 'host.prune_runs') {
-        // Only finished runs that aren't waiting for a retry may be pruned.
+        // Only finished runs (before or in this step) not waiting for a retry.
         check(
-          TERMINAL.has(before.status) && !before.retryPending,
+          (TERMINAL.has(before.status) || endedNow.has(id)) && !before.retryPending,
           () => `${where()}: pruned ${id} (${before.status}, retryPending ${before.retryPending})`
         );
-        // The fuzz reuses run IDs; a real host never does (see host.prune_runs).
-        terminalEvents.delete(id);
-        leaseStarted.delete(id);
-        leaseEnded.delete(id);
+        pruned.push(id);
         continue;
       }
       check(after !== undefined, () => `${where()}: run ${id} vanished`);
@@ -432,6 +435,17 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
       }
       if (e.type === 'schedule_timer') timers.set(timerKey(e.timer), { timer: e.timer, at: e.at });
       if (e.type === 'cancel_timer') timers.delete(timerKey(e.timer));
+    }
+    // A pruned run ended with exactly one terminal webhook; then forget its
+    // counters (the fuzz reuses run IDs; a real host never does).
+    for (const id of pruned) {
+      check(
+        terminalEvents.get(id) === 1,
+        () => `${where()}: pruned ${id} with ${terminalEvents.get(id) ?? 0} terminal events`
+      );
+      terminalEvents.delete(id);
+      leaseStarted.delete(id);
+      leaseEnded.delete(id);
     }
     // Capacity: a runner that got an offer in this step is not overbooked.
     const offeredTo = new Set(

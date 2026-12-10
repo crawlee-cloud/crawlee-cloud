@@ -39,10 +39,36 @@ export const DEFAULT_CONFIG: Readonly<ProtocolConfig> = {
   keySwapWindowMs: KEY_SWAP_WINDOW_MS,
 };
 
+/** Timers that must move time forward (a zero offer timeout would re-offer forever). */
+const POSITIVE_CONFIG = [
+  'offerTimeoutMs',
+  'leaseTtlMs',
+  'unhealthyAfterMs',
+  'offlineAfterMs',
+] as const;
+const NON_NEGATIVE_CONFIG = ['lostGraceMs', 'keySwapWindowMs'] as const;
+
+/**
+ * An empty state. Unlike `step`, this throws (`RangeError`) on an invalid
+ * configuration, so a bad config fails at startup rather than at dispatch.
+ */
 export function createState(config: Partial<ProtocolConfig> = {}): ProtocolState {
+  const merged: ProtocolConfig = { ...DEFAULT_CONFIG, ...config };
+  for (const key of POSITIVE_CONFIG) {
+    const v = merged[key];
+    if (!Number.isSafeInteger(v) || v <= 0) {
+      throw new RangeError(`${key} must be a positive integer (ms), got ${String(v)}`);
+    }
+  }
+  for (const key of NON_NEGATIVE_CONFIG) {
+    const v = merged[key];
+    if (!Number.isSafeInteger(v) || v < 0) {
+      throw new RangeError(`${key} must be a non-negative integer (ms), got ${String(v)}`);
+    }
+  }
   return {
     version: 1,
-    config: { ...DEFAULT_CONFIG, ...config },
+    config: merged,
     runShards: {},
     runShardCount: DEFAULT_RUN_SHARD_COUNT,
     queued: {},
@@ -167,10 +193,18 @@ class Tx {
 
   /** Every run: a full scan, for rare host messages only (prune). */
   allRuns(): RunRecord[] {
+    // No spread: a shard has no size limit, and spreading a huge one throws.
     const out: RunRecord[] = [];
-    for (const shard of Object.values(this.shards)) out.push(...Object.values(shard));
+    for (const shard of Object.values(this.shards)) {
+      for (const run of Object.values(shard)) out.push(run);
+    }
     return out;
   }
+
+  /** Runs this step marked `retryPending` (their `create_retry_run` is in this step's effects). */
+  readonly freshRetries = new Set<string>();
+  /** Shards a deletion touched: checked for emptiness once, in `finish`. */
+  private readonly maybeEmpty = new Set<number>();
 
   /** Requirement classes with queued runs. */
   queuedClasses(): string[] {
@@ -276,14 +310,8 @@ class Tx {
     const run = this.run(id);
     const name = run ? indexFor(run.status) : null;
     if (run && name) this.indexRemove(name, run);
-    const shard = this.writableShard(id);
-    delete shard[id];
-    // Keep the state minimal: drop a shard once it's empty.
-    if (Object.keys(shard).length === 0) {
-      const key = this.shardKey(id);
-      delete this.shards[key];
-      this.ownShards.delete(key);
-    }
+    delete this.writableShard(id)[id];
+    this.maybeEmpty.add(this.shardKey(id));
     this.ownRuns.delete(id);
     this.changed = true;
   }
@@ -314,6 +342,14 @@ class Tx {
 
   finish(): ProtocolState {
     if (!this.changed) return this.base;
+    // Keep the state minimal: drop shards that deletions emptied.
+    for (const key of this.maybeEmpty) {
+      const shard = this.shards[key];
+      if (shard !== undefined && Object.keys(shard).length === 0) {
+        delete this.shards[key];
+        this.ownShards.delete(key);
+      }
+    }
     return {
       ...this.base,
       runShards: this.shards,
@@ -502,6 +538,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
   });
   if (run.attempt < run.maxRetriesOnLost) {
     run.retryPending = true;
+    tx.freshRetries.add(run.id);
     tx.emit({ type: 'create_retry_run', fromRunId: run.id, attempt: run.attempt + 1 });
   }
 }
@@ -1276,6 +1313,8 @@ function handle(tx: Tx, m: Message): Outcome {
           isTerminal(run.status) &&
           run.finishedAt !== null &&
           run.finishedAt < m.finishedBefore &&
+          // Never a retry this very step asked for: its effect is still unapplied.
+          !tx.freshRetries.has(run.id) &&
           (!run.retryPending || m.includePendingRetries === true)
         ) {
           tx.deleteRun(run.id);
@@ -1332,6 +1371,9 @@ function reviveFromPings(tx: Tx): void {
     if (tx.now - at >= tx.config.offlineAfterMs) continue;
     const m = tx.mutRunner(runnerId);
     m.offline = false;
+    // Persist it as the sign of life, as a routed ping would (never backwards),
+    // so the next step without the observation doesn't see a stale runner.
+    m.lastSeenAt = Math.max(m.lastSeenAt ?? at, at);
     tx.emit({ type: 'runner_status_changed', runnerId, status: 'online' });
     m.offlineCheckAt = at + tx.config.offlineAfterMs;
     tx.schedule({ kind: 'offline', runnerId }, m.offlineCheckAt);

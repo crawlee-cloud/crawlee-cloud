@@ -110,7 +110,8 @@ export class Sim {
     runnerId: string,
     extra: Partial<Extract<Message, { type: 'api.create_run' }>> = {}
   ) {
-    this.send({ type: 'api.create_run', runId, ...extra });
+    const created = this.send({ type: 'api.create_run', runId, ...extra });
+    if (created.rejection) throw new Error(`create of ${runId}: ${created.rejection.code}`);
     const run = this.run(runId);
     if (run.status !== 'LEASED' || run.runnerId !== runnerId) {
       throw new Error(`run ${runId} offered to ${run.runnerId}, status ${run.status}`);

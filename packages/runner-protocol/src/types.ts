@@ -227,8 +227,9 @@ export interface RunnerEnrolledMessage {
 
 /**
  * Drop finished runs from the state. The machine never forgets a run by
- * itself, and every step scans the runs, so a long-lived host should send
- * this regularly (it keeps its own run history elsewhere). Runs that finished
+ * itself, so without this the state (and what the host persists) grows with
+ * history; steps themselves don't scan finished runs. A long-lived host
+ * should send it regularly (it keeps its own run history elsewhere). Runs that finished
  * at or after `finishedBefore`, unfinished runs, and runs still waiting for
  * a retry (`retryPending`) are kept. A runner message about a pruned run is
  * `unknown_run` (kill), as it would be `run_terminal` before.

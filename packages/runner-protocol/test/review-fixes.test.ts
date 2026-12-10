@@ -591,3 +591,59 @@ describe('dispatch by requirement class', () => {
     expect(listQueued(s.state)).toEqual(['b2', 'big']);
   });
 });
+
+describe('second review round', () => {
+  it('createState refuses timers that do not move time forward', () => {
+    expect(() => createState({ leaseTtlMs: 0 })).toThrow(RangeError);
+    expect(() => createState({ offerTimeoutMs: 0 })).toThrow(/offerTimeoutMs/);
+    expect(() => createState({ offlineAfterMs: Number.NaN })).toThrow(RangeError);
+    expect(() => createState({ lostGraceMs: -1 })).toThrow(/lostGraceMs/);
+    expect(createState({ lostGraceMs: 0 }).config.lostGraceMs).toBe(0);
+  });
+
+  it('a prune never deletes a retry its own step asked for', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.startRun('x', 'r1', { maxRetriesOnLost: 1 });
+    s.timers.clear(); // the grace deadline is noticed by the prune itself
+    s.now += s.state.config.leaseTtlMs + s.state.config.lostGraceMs + 1;
+    const r = s.send({
+      type: 'host.prune_runs',
+      finishedBefore: s.now + 1,
+      includePendingRetries: true,
+    });
+    expect(r.effects.some((e) => e.type === 'create_retry_run')).toBe(true);
+    expect(getRun(s.state, 'x')).toMatchObject({ status: 'FAILED', retryPending: true });
+    expect(
+      s.send({ type: 'api.create_run', runId: 'x2', retryOf: 'x', attempt: 1 }).rejection
+    ).toBeUndefined();
+  });
+
+  it('a runner revived by an observed ping stays eligible on the next step', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.advance(120_000);
+    expect(s.state.runners.r1.offline).toBe(true);
+    const pingAt = s.now - 1_000;
+    s.send({ type: 'api.create_run', runId: 'a' }, { lastPingAt: { r1: pingAt } });
+    expect(s.state.runners.r1.lastSeenAt).toBe(pingAt);
+    s.now += 10_000;
+    // No observation this time: the persisted sign of life still counts.
+    s.send({ type: 'api.create_run', runId: 'b' });
+    expect(getRun(s.state, 'b').status).toBe('LEASED');
+  });
+
+  it('listing and pruning a very large shard does not throw', () => {
+    const s = new Sim();
+    s.send({ type: 'api.create_run', runId: 'seed' });
+    s.send({ type: 'api.abort', runId: 'seed' });
+    const seed = getRun(s.state, 'seed');
+    const shard: Record<string, typeof seed> = {};
+    for (let i = 0; i < 200_000; i++) shard['d' + i] = { ...seed, id: 'd' + i };
+    const big = { ...s.state, runShardCount: 1, runShards: { 0: shard }, queued: {}, active: [] };
+    expect(listRuns(big)).toHaveLength(200_000);
+    const r = step(big, { type: 'host.prune_runs', finishedBefore: s.now + 1 }, s.now);
+    expect(r.rejection).toBeUndefined();
+    expect(r.state.runShards).toEqual({});
+  });
+});

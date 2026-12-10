@@ -34,7 +34,10 @@ export function getRun(state: ProtocolState, runId: string): RunRecord | undefin
 /** Every run in the state, in no particular order. */
 export function listRuns(state: ProtocolState): RunRecord[] {
   const out: RunRecord[] = [];
-  for (const shard of Object.values(state.runShards)) out.push(...Object.values(shard));
+  // No spread: a shard has no size limit, and spreading a huge one throws.
+  for (const shard of Object.values(state.runShards)) {
+    for (const run of Object.values(shard)) out.push(run);
+  }
   return out;
 }
 
