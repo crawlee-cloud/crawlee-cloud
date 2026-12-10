@@ -152,6 +152,13 @@ class Tx {
     this.changed = true;
   }
 
+  deleteRun(id: string): void {
+    if (this.runs === this.base.runs) this.runs = { ...this.base.runs };
+    delete this.runs[id];
+    this.ownRuns.delete(id);
+    this.changed = true;
+  }
+
   addRunner(runner: RunnerRecord): void {
     if (this.runners === this.base.runners) this.runners = { ...this.base.runners };
     this.runners[runner.id] = runner;
@@ -1123,6 +1130,18 @@ function handle(tx: Tx, m: Message): Outcome {
       return onEnrolled(tx, m.runnerId);
     case 'host.mark_unrecoverable':
       return onMarkUnrecoverable(tx, m.runId, m.reason);
+    case 'host.prune_runs':
+      for (const run of tx.allRuns()) {
+        if (
+          isTerminal(run.status) &&
+          run.finishedAt !== null &&
+          run.finishedAt < m.finishedBefore &&
+          !run.retryPending
+        ) {
+          tx.deleteRun(run.id);
+        }
+      }
+      return {};
     case 'runner.hello':
       return onHello(tx, m);
     case 'runner.ping':

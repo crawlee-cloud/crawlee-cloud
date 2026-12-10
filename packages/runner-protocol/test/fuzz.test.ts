@@ -191,6 +191,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
         'resume',
         'enroll',
         'unrecoverable',
+        'prune',
         'hello',
         'hello',
         'ping',
@@ -234,6 +235,9 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
         return { type: 'host.runner_enrolled', runnerId: pick(RUNNERS) };
       case 'unrecoverable':
         return { type: 'host.mark_unrecoverable', runId, reason: 'cap' };
+      case 'prune':
+        // Everything finished so far (the fuzz clock only moves forward).
+        return { type: 'host.prune_runs', finishedBefore: Number.MAX_SAFE_INTEGER };
       case 'hello': {
         const runnerId = pick(RUNNERS);
         return {
@@ -315,6 +319,18 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
 
     for (const [id, before] of Object.entries(prev.runs)) {
       const after = next.runs[id];
+      if (after === undefined && message.type === 'host.prune_runs') {
+        // Only finished runs that aren't waiting for a retry may be pruned.
+        check(
+          TERMINAL.has(before.status) && !before.retryPending,
+          () => `${where()}: pruned ${id} (${before.status}, retryPending ${before.retryPending})`
+        );
+        // The fuzz reuses run IDs; a real host never does (see host.prune_runs).
+        terminalEvents.delete(id);
+        leaseStarted.delete(id);
+        leaseEnded.delete(id);
+        continue;
+      }
       check(after !== undefined, () => `${where()}: run ${id} vanished`);
       check(after!.epoch >= before.epoch, () => `${where()}: epoch of ${id} decreased`);
       if (TERMINAL.has(before.status)) {

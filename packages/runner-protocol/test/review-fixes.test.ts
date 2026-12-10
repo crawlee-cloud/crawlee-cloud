@@ -432,3 +432,37 @@ describe('runner-side guards', () => {
     expect(decideUpdate({ switchedAt, now: late + 5, healthyAt: switchedAt + 20 })).toBe('keep');
   });
 });
+
+describe('host.prune_runs', () => {
+  it('drops finished runs before the cutoff, keeps live runs and pending retries', () => {
+    const s = new Sim();
+    s.enroll('r1', { slots: 4 });
+    const e = s.startRun('done', 'r1');
+    s.report('done', 'r1', e, 2, 'SUCCEEDED');
+    s.startRun('lost', 'r1', { maxRetriesOnLost: 1 });
+    s.startRun('live', 'r1');
+    // 'lost' stops renewing; 'live' keeps renewing.
+    for (let t = 0; t < s.state.config.leaseTtlMs + s.state.config.lostGraceMs; t += 60_000) {
+      s.advance(60_000);
+      s.metrics('r1', [{ runId: 'live', epoch: s.run('live').epoch }]);
+    }
+    expect(s.run('lost')).toMatchObject({ status: 'FAILED', retryPending: true });
+    s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
+    expect(Object.keys(s.state.runs).sort()).toEqual(['live', 'lost']);
+    // A late message about a pruned run still kills the container.
+    expect(s.report('done', 'r1', e, 3, 'FAILED').rejection?.code).toBe('unknown_run');
+    // The retry still links, and the original can go once it has.
+    s.send({ type: 'api.create_run', runId: 'lost2', retryOf: 'lost', attempt: 1 });
+    s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
+    expect(s.state.runs.lost).toBeUndefined();
+  });
+
+  it('keeps runs that finished at or after the cutoff, and is a no-op otherwise', () => {
+    const s = new Sim();
+    s.send({ type: 'api.create_run', runId: 'q' });
+    s.send({ type: 'api.abort', runId: 'q' });
+    const before = s.state;
+    expect(s.send({ type: 'host.prune_runs', finishedBefore: s.now }).state).toBe(before);
+    expect(s.state.runs.q).toBeDefined();
+  });
+});

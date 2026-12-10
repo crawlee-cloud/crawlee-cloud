@@ -62,6 +62,7 @@ const SHAPES: Record<Message['type'], Record<string, Check>> = {
   'api.release_queue': { queueName: str },
   'host.runner_enrolled': { runnerId: str },
   'host.mark_unrecoverable': { runId: str, reason: message },
+  'host.prune_runs': { finishedBefore: int },
   'runner.hello': { ...conn, instanceId: str, capacity, labels: strArr, leases: claims },
   'runner.ping': conn,
   'runner.metrics': { ...conn, capacity: opt(capacity), leases: claims },
