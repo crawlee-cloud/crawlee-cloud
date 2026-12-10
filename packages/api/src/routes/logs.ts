@@ -9,7 +9,7 @@ import type { FastifyPluginAsync, RouteHandler } from 'fastify';
 import { redis } from '../storage/redis.js';
 import { query } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
-import { zBoolQuery } from '../schemas/common.js';
+import { zBoolQuery } from '@crawlee-cloud/contract';
 
 export const logsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);

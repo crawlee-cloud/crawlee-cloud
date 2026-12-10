@@ -13,7 +13,7 @@ import { query } from '../db/index.js';
 import { escapeLikePattern } from '../db/like.js';
 import { authenticate } from '../auth/middleware.js';
 import { selectDefaultInputSchemas } from '../lib/builds.js';
-import { StoreListQuerySchema } from '../schemas/store.js';
+import { StoreListQuerySchema } from '@crawlee-cloud/contract';
 
 export interface StoreActorRow {
   id: string;

@@ -14,7 +14,7 @@ import {
   ListRunsQuerySchema,
   RunsHistogramQuerySchema,
   type ListRunsQuery,
-} from '../schemas/runs.js';
+} from '@crawlee-cloud/contract';
 import { config } from '../config.js';
 import { computeYourCostUsd, hasRecordedPrice, type CostWindow } from '../lib/run-cost.js';
 import {

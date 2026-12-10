@@ -30,7 +30,7 @@ import { query, getClient } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
 import { redis } from '../storage/redis.js';
 import { resolveActor, ACTOR_NOT_FOUND, type ResolvedActor } from '../lib/resolve-actor.js';
-import { CreateBuildSchema, CreateVersionSchema } from '../schemas/registry.js';
+import { CreateBuildSchema, CreateVersionSchema } from '@crawlee-cloud/contract';
 import {
   BUILD_COLUMNS,
   BUILD_COLUMNS_B,

@@ -22,7 +22,7 @@
 
 import type { FastifyReply } from 'fastify';
 import { listDatasetItems, iterateDatasetItems, countDatasetItems } from '../storage/s3.js';
-import { zBoolQuery } from '../schemas/common.js';
+import { buildItemProjection, isTrueQuery, parseKeyList } from '@crawlee-cloud/contract';
 
 export interface DatasetItemsQuery {
   offset?: string;
@@ -40,53 +40,6 @@ export interface DatasetRef {
   id: string;
   /** Null when the datasets row is missing (run-scoped LEFT JOIN). */
   itemCount: number | null;
-}
-
-/**
- * Boolean query flag via the shared zBoolQuery (`1`/`0`/`true`/`false`;
- * anything else is a 400 validation_error). Absent or empty is false: like
- * `fields=`, apify-client may serialize an unset flag as an empty string.
- */
-export function isTrueQuery(value: string | undefined): boolean {
-  return zBoolQuery.parse(value === '' ? undefined : value) ?? false;
-}
-
-/** `a,b` / `['a', 'b,c']` → `['a', 'b', 'c']`; empty → undefined (absent). */
-export function parseKeyList(value: string | string[] | undefined): string[] | undefined {
-  if (value === undefined) return undefined;
-  const keys = (Array.isArray(value) ? value : [value])
-    .flatMap((v) => v.split(','))
-    .map((k) => k.trim())
-    .filter((k) => k.length > 0);
-  return keys.length > 0 ? keys : undefined;
-}
-
-/**
- * Build the per-item projection for `fields` / `omit`, or null when neither
- * is set (callers skip the map entirely). Only plain objects are projected;
- * a non-object item (a bare string pushed via pushData) passes through.
- */
-export function buildItemProjection(
-  fields: string[] | undefined,
-  omit: string[] | undefined
-): ((item: unknown) => unknown) | null {
-  if (!fields && !omit) return null;
-  const omitSet = omit ? new Set(omit) : null;
-  return (item) => {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
-    const src = item as Record<string, unknown>;
-    let out: Record<string, unknown>;
-    if (fields) {
-      out = {};
-      for (const f of fields) {
-        if (Object.prototype.hasOwnProperty.call(src, f)) out[f] = src[f];
-      }
-    } else {
-      out = { ...src };
-    }
-    if (omitSet) for (const k of omitSet) delete out[k];
-    return out;
-  };
 }
 
 /**

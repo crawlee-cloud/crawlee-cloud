@@ -4,6 +4,12 @@ import { defineConfig } from 'vitest/config';
 // environment, include/exclude). `npm test` runs them per package via turbo.
 export default defineConfig({
   test: {
-    projects: ['packages/cli', 'packages/api', 'packages/runner', 'packages/dashboard'],
+    projects: [
+      'packages/cli',
+      'packages/api',
+      'packages/runner',
+      'packages/dashboard',
+      'packages/contract',
+    ],
   },
 });

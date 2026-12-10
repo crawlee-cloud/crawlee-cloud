@@ -10,8 +10,8 @@ import {
   UpdateActorSchema,
   DeleteActorQuerySchema,
   type ActorDefinition,
-} from '../schemas/actors.js';
-import { ListRunsQuerySchema } from '../schemas/runs.js';
+  ListRunsQuerySchema,
+} from '@crawlee-cloud/contract';
 import { listRuns, loadRun, formatRun } from './runs.js';
 import {
   parseRunStartRequest,

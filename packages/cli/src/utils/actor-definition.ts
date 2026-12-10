@@ -13,7 +13,7 @@
 import path from 'path';
 import fs from 'fs-extra';
 
-// Keep in sync with the API caps (packages/api/src/schemas/actors.ts). Over
+// Keep in sync with the API caps (packages/contract/src/schemas/actors.ts). Over
 // a limit the push fails before the Docker build: the API would 400 the
 // definition anyway.
 export const MAX_ACTOR_INPUT_SCHEMA_BYTES = 500 * 1024;

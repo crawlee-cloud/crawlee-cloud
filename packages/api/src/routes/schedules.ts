@@ -4,7 +4,7 @@
 
 import type { FastifyPluginAsync } from 'fastify';
 import { nanoid } from 'nanoid';
-import { CreateScheduleSchema, UpdateScheduleSchema } from '../schemas/schedules.js';
+import { CreateScheduleSchema, UpdateScheduleSchema } from '@crawlee-cloud/contract';
 import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
 import { authenticate } from '../auth/middleware.js';

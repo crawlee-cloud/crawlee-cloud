@@ -20,7 +20,11 @@
  */
 
 import type { z } from 'zod';
-import { ActorRunQuerySchema, ActorRunSchema, type RunWebhookSchema } from '../schemas/actors.js';
+import {
+  ActorRunQuerySchema,
+  ActorRunSchema,
+  type RunWebhookSchema,
+} from '@crawlee-cloud/contract';
 import { parseWaitForFinish } from './wait-for-terminal.js';
 
 const LEGACY_KEYS: ReadonlySet<string> = new Set([

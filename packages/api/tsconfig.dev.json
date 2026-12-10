@@ -1,0 +1,10 @@
+{
+  // Used by `npm run dev` only (tsx): resolve the contract to its source, so the
+  // dev server needs no contract build and picks up contract edits on reload.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@crawlee-cloud/contract": ["../contract/src/index.ts"]
+    }
+  }
+}

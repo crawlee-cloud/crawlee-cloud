@@ -326,6 +326,7 @@ apt-get install -y nodejs
 git clone https://github.com/crawlee-cloud/crawlee-cloud.git /opt/crawlee-cloud
 cd /opt/crawlee-cloud
 npm install
+npm run build --workspace=@crawlee-cloud/contract
 npm run build --workspace=@crawlee-cloud/api
 npm run build --workspace=@crawlee-cloud/runner
 cat > /etc/systemd/system/crawlee-runner.service << 'EOF'

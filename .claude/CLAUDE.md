@@ -18,6 +18,7 @@ This is a monorepo managed with npm workspaces and Turborepo:
 - `packages/runner` - Docker container orchestrator that polls and executes Actor runs
 - `packages/dashboard` - Next.js web UI for monitoring and management
 - `packages/cli` - Command-line tool for deploying and running Actors
+- `packages/contract` - `@crawlee-cloud/contract`: the Apify v2 request schemas (Zod) and pure helpers, shared with any other server that implements the same API. Runtime-neutral: no Node built-ins (its tsconfig has no Node types). Published to npm with each `v*` release by `publish-cli.yml` (zod is a peer dependency; the first version is published by hand, see its README)
 
 ## Commands
 
@@ -131,7 +132,7 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `scaler.ts` - Autoscaler status (admin-only)
   - `system.ts` - System info and retention status (admin-only)
 
-- **Validation Schemas** (`src/schemas/`) - Zod schemas for request validation:
+- **Validation Schemas** (`packages/contract/src/schemas/`, imported from `@crawlee-cloud/contract`) - Zod schemas for request validation:
   - `actors.ts` - Actor create/update/run schemas
   - `datasets.ts` - Dataset create schema
   - `key-value-stores.ts` - KV store create schema
@@ -242,7 +243,7 @@ Environment variables are defined in `.env.example` (basic) and `.env.secure.exa
 
 ### Adding New API Endpoints
 
-1. Create Zod validation schema in `packages/api/src/schemas/`
+1. Create the Zod validation schema in `packages/contract/src/schemas/` and export it from `packages/contract/src/index.ts`
 2. Create route handler in `packages/api/src/routes/`, importing the schema
 3. Register the route plugin in `registerV2Routes()` (`packages/api/src/routes/index.ts`) with the `/v2` prefix — production and the integration test app both use it
 4. Follow Apify API response format for compatibility
