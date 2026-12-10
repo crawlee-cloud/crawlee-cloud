@@ -1,0 +1,7 @@
+{
+  "actorSpecification": 1,
+  "name": "contract-fixture-sdk-basic",
+  "version": "0.0",
+  "buildTag": "latest",
+  "dockerfile": "../Dockerfile"
+}
