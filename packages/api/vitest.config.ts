@@ -1,6 +1,16 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  // Tests read the contract's source, so they need no prior build and never
+  // run against a stale dist.
+  resolve: {
+    alias: {
+      '@crawlee-cloud/contract': fileURLToPath(
+        new URL('../contract/src/index.ts', import.meta.url)
+      ),
+    },
+  },
   test: {
     globals: true,
     include: ['src/**/*.test.ts', 'test/**/*.test.ts'],

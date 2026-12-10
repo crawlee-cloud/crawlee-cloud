@@ -1,7 +1,7 @@
 name: Publish CLI
 
 # Tag-driven publish. We use a synchronized-version flow across the
-# monorepo (root + api + cli + dashboard + runner all bump in lockstep
+# monorepo (root + api + cli + contract + dashboard + runner all bump in lockstep
 # via a chore(release) PR), so the right trigger is the v* tag we push
 # AFTER that PR merges — not push-to-main, which the previous version
 # of this workflow used and which silently skipped every release commit

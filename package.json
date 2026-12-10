@@ -18,7 +18,7 @@
   "scripts": {
     "prepare": "husky",
     "build": "turbo run build",
-    "dev": "npm run dev --workspace=@crawlee-cloud/api",
+    "dev": "npm run build --workspace=@crawlee-cloud/contract && npm run dev --workspace=@crawlee-cloud/api",
     "start": "npm run start --workspace=@crawlee-cloud/api",
     "lint": "turbo run lint",
     "lint:fix": "turbo run lint:fix",
