@@ -473,3 +473,48 @@ describe('host.prune_runs', () => {
     expect(s.state.runs.q).toBeDefined();
   });
 });
+
+describe('run indexes', () => {
+  it('a declined or expired offer goes back to its FIFO place', () => {
+    const s = new Sim();
+    s.enroll('r1', { slots: 1 });
+    for (const id of ['a', 'b', 'c']) s.send({ type: 'api.create_run', runId: id });
+    expect(s.state.queued).toEqual(['b', 'c']);
+    expect(s.state.active).toEqual(['a']);
+    s.send({
+      type: 'runner.decline',
+      runnerId: 'r1',
+      connectionId: s.conn('r1'),
+      runId: 'a',
+      epoch: 1,
+    });
+    // a is back in front of b and c; with only r1 (who declined it), b is offered.
+    expect(s.state.queued).toEqual(['a', 'c']);
+    expect(s.run('b').status).toBe('LEASED');
+    // b's offer expires and b goes back before c; a (declines reset) is offered.
+    s.advance(s.state.config.offerTimeoutMs);
+    expect(s.run('a').status).toBe('LEASED');
+    expect(s.state.queued).toEqual(['b', 'c']);
+    expect(s.state.queued).toEqual(
+      Object.values(s.state.runs)
+        .filter((r) => r.status === 'QUEUED')
+        .sort((x, y) => x.order - y.order)
+        .map((r) => r.id)
+    );
+  });
+
+  it('finished runs leave the indexes; with no free slot the queue is left alone', () => {
+    const s = new Sim();
+    s.enroll('r1', { slots: 1 });
+    const e = s.startRun('a', 'r1');
+    for (let i = 0; i < 50; i++) s.send({ type: 'api.create_run', runId: 'q' + i });
+    const before = s.state;
+    // A metrics step with nothing to place leaves runs and indexes untouched.
+    s.metrics('r1', [{ runId: 'a', epoch: e }]);
+    expect(s.state.queued).toBe(before.queued);
+    expect(s.state.runs.q0).toBe(before.runs.q0);
+    s.report('a', 'r1', e, 2, 'SUCCEEDED');
+    expect(s.state.active).toEqual(['q0']);
+    expect(s.state.queued).toHaveLength(49);
+  });
+});

@@ -141,6 +141,16 @@ export interface ProtocolState {
   version: 1;
   config: ProtocolConfig;
   runs: Record<string, RunRecord>;
+  /**
+   * Indexes over `runs`, kept by the machine so a step doesn't scan every run:
+   * IDs of `QUEUED` runs, and IDs of the other unfinished runs (`LEASED`
+   * through `LOST`), each in `order` (FIFO). Derived data: hosts persist them
+   * with the rest of the state but must never edit `runs` behind the
+   * machine's back, or a run missing from its index is never dispatched or
+   * settled.
+   */
+  queued: string[];
+  active: string[];
   runners: Record<string, RunnerRecord>;
   /** Named local queue → owning runner. */
   namedQueues: Record<string, string>;

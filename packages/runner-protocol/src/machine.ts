@@ -43,6 +43,8 @@ export function createState(config: Partial<ProtocolConfig> = {}): ProtocolState
     version: 1,
     config: { ...DEFAULT_CONFIG, ...config },
     runs: {},
+    queued: [],
+    active: [],
     runners: {},
     namedQueues: {},
     nextOrder: 0,
@@ -66,6 +68,14 @@ const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k)
 
 class InvariantError extends Error {}
 
+type IndexName = 'queued' | 'active';
+
+/** Which index a run with this status belongs to (finished runs: none). */
+function indexFor(status: RunStatus): IndexName | null {
+  if (status === 'QUEUED') return 'queued';
+  return isTerminal(status) ? null : 'active';
+}
+
 interface Outcome {
   rejection?: Rejection;
   duplicate?: true;
@@ -87,6 +97,8 @@ class Tx {
   private runners: Record<string, RunnerRecord>;
   private queues: Record<string, string>;
   private nextOrder: number;
+  private readonly index: Record<IndexName, string[]>;
+  private readonly ownIndex: Record<IndexName, boolean> = { queued: false, active: false };
   private readonly ownRuns = new Set<string>();
   private readonly ownRunners = new Set<string>();
   private changed = false;
@@ -101,6 +113,7 @@ class Tx {
     this.runners = base.runners;
     this.queues = base.namedQueues;
     this.nextOrder = base.nextOrder;
+    this.index = { queued: base.queued, active: base.active };
   }
 
   // ── records ──────────────────────────────────────────────────────────
@@ -115,6 +128,45 @@ class Tx {
 
   allRuns(): RunRecord[] {
     return Object.values(this.runs);
+  }
+
+  /** QUEUED run IDs, FIFO. Copy before a loop that changes run statuses. */
+  queuedIds(): readonly string[] {
+    return this.index.queued;
+  }
+
+  /** Unfinished non-QUEUED run IDs (LEASED … LOST), in order. Copy before mutating loops. */
+  activeIds(): readonly string[] {
+    return this.index.active;
+  }
+
+  private writableIndex(name: IndexName): string[] {
+    if (!this.ownIndex[name]) {
+      this.index[name] = [...this.index[name]];
+      this.ownIndex[name] = true;
+      this.changed = true;
+    }
+    return this.index[name];
+  }
+
+  /** Insert keeping `order` (a withdrawn offer goes back to its FIFO place). */
+  private indexInsert(name: IndexName, run: RunRecord): void {
+    const ids = this.writableIndex(name);
+    let lo = 0;
+    let hi = ids.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.runs[ids[mid]!]!.order < run.order) lo = mid + 1;
+      else hi = mid;
+    }
+    ids.splice(lo, 0, run.id);
+  }
+
+  private indexRemove(name: IndexName, id: string): void {
+    const ids = this.writableIndex(name);
+    const i = ids.indexOf(id);
+    if (i === -1) throw new InvariantError(`run ${id} missing from the ${name} index`);
+    ids.splice(i, 1);
   }
 
   allRunners(): RunnerRecord[] {
@@ -150,9 +202,14 @@ class Tx {
     this.runs[run.id] = run;
     this.ownRuns.add(run.id);
     this.changed = true;
+    const name = indexFor(run.status);
+    if (name) this.indexInsert(name, run);
   }
 
   deleteRun(id: string): void {
+    const run = this.run(id);
+    const name = run ? indexFor(run.status) : null;
+    if (name) this.indexRemove(name, id);
     if (this.runs === this.base.runs) this.runs = { ...this.base.runs };
     delete this.runs[id];
     this.ownRuns.delete(id);
@@ -188,6 +245,8 @@ class Tx {
     return {
       ...this.base,
       runs: this.runs,
+      queued: this.index.queued,
+      active: this.index.active,
       runners: this.runners,
       namedQueues: this.queues,
       nextOrder: this.nextOrder,
@@ -223,6 +282,12 @@ class Tx {
     const from = run.status;
     if (!canTransition(from, to)) throw new InvariantError(`illegal transition ${from} → ${to}`);
     run.status = to;
+    const fromIndex = indexFor(from);
+    const toIndex = indexFor(to);
+    if (fromIndex !== toIndex) {
+      if (fromIndex) this.indexRemove(fromIndex, run.id);
+      if (toIndex) this.indexInsert(toIndex, run);
+    }
     this.emit({
       type: 'run_status_changed',
       runId: run.id,
@@ -414,9 +479,8 @@ function settleRun(tx: Tx, id: string): void {
 }
 
 function settleAll(tx: Tx): void {
-  for (const run of tx.allRuns()) {
-    if (!isTerminal(run.status) && run.status !== 'QUEUED') settleRun(tx, run.id);
-  }
+  // Copy: settling moves runs between indexes.
+  for (const id of [...tx.activeIds()]) settleRun(tx, id);
 }
 
 /**
@@ -693,7 +757,8 @@ function onSetStatus(tx: Tx, m: Extract<Message, { type: 'api.set_status' }>): O
 }
 
 function withdrawOffersTo(tx: Tx, runnerId: string, reason: string): void {
-  for (const run of tx.allRuns()) {
+  for (const id of [...tx.activeIds()]) {
+    const run = tx.run(id)!;
     if (run.status === 'LEASED' && run.runnerId === runnerId) {
       withdrawOffer(tx, tx.mutRun(run.id), reason, false);
     }
@@ -1029,7 +1094,8 @@ function onDrained(tx: Tx, m: Extract<Message, { type: 'runner.drained' }>): Out
     });
   }
   const active = tx
-    .allRuns()
+    .activeIds()
+    .map((id) => tx.run(id)!)
     .filter((r) => r.runnerId === m.runnerId && SLOT_USING_STATUSES.includes(r.status));
   if (active.length > 0) {
     return reject('leases_active', `runner ${m.runnerId} still holds ${active.length} lease(s)`, {
@@ -1207,14 +1273,11 @@ function reviveFromPings(tx: Tx): void {
  * queued, so a metrics message with nothing to place costs one scan.
  */
 function dispatch(tx: Tx): void {
-  const queued = tx
-    .allRuns()
-    .filter((r) => r.status === 'QUEUED')
-    .sort((a, b) => a.order - b.order);
-  if (queued.length === 0) return;
+  if (tx.queuedIds().length === 0) return;
 
   const usage = new Map<string, { slots: number; memoryMb: number }>();
-  for (const run of tx.allRuns()) {
+  for (const id of tx.activeIds()) {
+    const run = tx.run(id)!;
     if (run.runnerId !== null && SLOT_USING_STATUSES.includes(run.status)) {
       const u = usage.get(run.runnerId) ?? { slots: 0, memoryMb: 0 };
       u.slots += 1;
@@ -1228,8 +1291,14 @@ function dispatch(tx: Tx): void {
     return last !== null && tx.now - last < tx.config.unhealthyAfterMs;
   });
   if (runners.length === 0) return;
+  // No free slot anywhere: nothing can be offered, so don't walk the queue.
+  // (A free slot that fits nothing still walks it: a later run may fit.)
+  const anyFree = () => runners.some((r) => (usage.get(r.id)?.slots ?? 0) < r.capacity.slots);
+  if (!anyFree()) return;
 
-  for (const q of queued) {
+  // Copy: offering moves runs out of the queue index.
+  for (const id of [...tx.queuedIds()]) {
+    const q = tx.run(id)!;
     const fits = runners.filter((r) => {
       const u = usage.get(r.id) ?? { slots: 0, memoryMb: 0 };
       return (
@@ -1267,6 +1336,7 @@ function dispatch(tx: Tx): void {
     });
     const u = usage.get(chosen.id) ?? { slots: 0, memoryMb: 0 };
     usage.set(chosen.id, { slots: u.slots + 1, memoryMb: u.memoryMb + run.memoryMb });
+    if (!anyFree()) return;
   }
 }
 

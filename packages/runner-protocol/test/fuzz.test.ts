@@ -317,6 +317,22 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
     // Plain JSON in, plain JSON out (checked on a sample: it's the slow part).
     if (chance(0.1)) expect(JSON.parse(JSON.stringify(next)), where()).toEqual(next);
 
+    // The indexes are exactly what the statuses say, in order, no duplicates.
+    const derive = (pick: (st: string) => boolean) =>
+      Object.values(next.runs)
+        .filter((r) => pick(r.status))
+        .sort((a, b) => a.order - b.order)
+        .map((r) => r.id);
+    check(
+      JSON.stringify(next.queued) === JSON.stringify(derive((st) => st === 'QUEUED')),
+      () => `${where()}: queued index ${JSON.stringify(next.queued)}`
+    );
+    check(
+      JSON.stringify(next.active) ===
+        JSON.stringify(derive((st) => st !== 'QUEUED' && !TERMINAL.has(st))),
+      () => `${where()}: active index ${JSON.stringify(next.active)}`
+    );
+
     for (const [id, before] of Object.entries(prev.runs)) {
       const after = next.runs[id];
       if (after === undefined && message.type === 'host.prune_runs') {
