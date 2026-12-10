@@ -166,3 +166,34 @@ describe('deadline outcomes are dated when they fell due', () => {
     expect(q.at).toBe(expires);
   });
 });
+
+describe('mark_unrecoverable before a container exists', () => {
+  it('QUEUED: aborted at once, never offered', () => {
+    const s = new Sim();
+    s.send({ type: 'api.create_run', runId: 'q1' });
+    expect(
+      s.send({ type: 'host.mark_unrecoverable', runId: 'q1', reason: 'spending cap' }).rejection
+    ).toBeUndefined();
+    expect(s.run('q1')).toMatchObject({
+      status: 'ABORTED',
+      statusMessage: 'Run aborted: spending cap',
+    });
+    s.enroll('r1');
+    expect(s.sent('r1', 'offer')).toHaveLength(0);
+  });
+
+  it('LEASED: the offer is withdrawn and the run aborted', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.send({ type: 'api.create_run', runId: 'l1' });
+    const epoch = s.run('l1').epoch;
+    const m = s.mark();
+    s.send({ type: 'host.mark_unrecoverable', runId: 'l1', reason: 'spending cap' });
+    expect(s.run('l1').status).toBe('ABORTED');
+    expect(s.sent('r1', 'lease_revoked', m)).toEqual([
+      { type: 'lease_revoked', runId: 'l1', epoch, reason: 'unrecoverable' },
+    ]);
+    expect(s.of('lease_ended', m)).toHaveLength(0); // never accepted, nothing to bill
+    expect(s.accept('l1', 'r1', epoch).rejection?.code).toBe('run_terminal');
+  });
+});

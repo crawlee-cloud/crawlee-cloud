@@ -753,7 +753,24 @@ function onMarkUnrecoverable(tx: Tx, runId: string, reason: string): Outcome {
   if (!run) return reject('unknown_run', `run ${runId} does not exist`, { runId });
   if (isTerminal(run.status))
     return reject('run_terminal', `run ${runId} is ${run.status}`, { runId });
-  tx.mutRun(runId).unrecoverable = reason;
+  const m = tx.mutRun(runId);
+  m.unrecoverable = reason;
+  // No container yet: don't dispatch it, end it now.
+  if (m.status === 'QUEUED' || m.status === 'LEASED') {
+    if (m.status === 'LEASED') {
+      tx.sendToRunner(m.runnerId, {
+        type: 'lease_revoked',
+        runId,
+        epoch: m.epoch,
+        reason: 'unrecoverable',
+      });
+    }
+    tx.finalize(m, 'ABORTED', {
+      leaseEnd: tx.now,
+      reason: 'unrecoverable',
+      statusMessage: `Run aborted: ${reason}`,
+    });
+  }
   return {};
 }
 
