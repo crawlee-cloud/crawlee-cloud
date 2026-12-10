@@ -36,6 +36,13 @@ export interface NormalizeOptions {
    * `<redacted>` (or the more specific placeholder for its key).
    */
   secrets?: string[];
+  /**
+   * Credentials (the token, access-proxy header values): scrubbed like
+   * `secrets`, and from object keys too. Account values in `secrets` are left
+   * alone in keys, since a username can be (part of) a field name; long random
+   * credentials cannot, and a key must never print one in a test failure.
+   */
+  credentials?: string[];
   /** The per-run tag used in resource names; becomes `<tag>`. */
   tag?: string;
   /** The target's base URL; its origin becomes `<base>` inside strings. */
@@ -228,23 +235,25 @@ function collectIds(value: unknown, out: Set<string>, key?: string): void {
 
 interface Replacer {
   /**
-   * `isKey`: the string is an object key. Account values and credentials are
-   * then left alone, so a username like `status` or `contenttype` cannot
-   * rename a schema field on either side of a comparison. A recording still
-   * fails closed: assertNoSecrets finds such a value in a key.
+   * `isKey`: the string is an object key. Account values are then left
+   * alone, so a username like `status` or `contenttype` cannot rename a
+   * schema field on either side of a comparison; credentials are still
+   * replaced. A recording still fails closed: assertNoSecrets finds an
+   * account value left in a key.
    */
   (s: string, isKey?: boolean): string;
 }
 
 function buildStringReplacer(opts: NormalizeOptions, ids: Set<string>): Replacer {
-  const pairs = (opts.secrets ?? [])
+  const credentials = new Set(opts.credentials ?? []);
+  const pairs = [...new Set([...(opts.secrets ?? []), ...credentials])]
     .filter((s) => s.length >= MIN_SECRET_LENGTH)
     .flatMap((s) => secretVariants(s).map((v) => [s, v] as const));
   // Longest first, so an id that contains another id is replaced whole.
   const idList = [...ids].sort((a, b) => b.length - a.length);
   const secretRes = pairs
     .sort((a, b) => b[1].length - a[1].length)
-    .map(([s, v]) => secretPattern(s, v, 'g'));
+    .map(([s, v]) => ({ re: secretPattern(s, v, 'g'), credential: credentials.has(s) }));
   // Tolerant of a trailing slash on either side.
   const webhookRe = opts.webhookUrl
     ? new RegExp(`${escapeRegExp(opts.webhookUrl.replace(/\/+$/, ''))}/?`, 'g')
@@ -261,7 +270,9 @@ function buildStringReplacer(opts: NormalizeOptions, ids: Set<string>): Replacer
     // Apify's own `signature` first; the generic pass skips values already replaced.
     s = s.replace(SIGNATURE_PARAM, `$1${PLACEHOLDER.signature}`);
     s = s.replace(PRESIGNED_PARAMS, `$1${PLACEHOLDER.redacted}`);
-    if (!isKey) for (const re of secretRes) s = s.replace(re, PLACEHOLDER.redacted);
+    for (const { re, credential } of secretRes) {
+      if (credential || !isKey) s = s.replace(re, PLACEHOLDER.redacted);
+    }
     s = s.replace(SIGNATURE_PARAM, `$1${PLACEHOLDER.signature}`);
     if (webhookRe) s = s.replace(webhookRe, PLACEHOLDER.webhookUrl);
     s = s.replace(CONSOLE_ORIGIN, PLACEHOLDER.console);
@@ -343,7 +354,7 @@ export function normalize(value: unknown, opts: NormalizeOptions = {}): unknown 
   const ids = new Set<string>();
   collectIds(value, ids);
   // Never treat a secret as a mere id: it must come out as <redacted>.
-  for (const s of opts.secrets ?? []) ids.delete(s);
+  for (const s of [...(opts.secrets ?? []), ...(opts.credentials ?? [])]) ids.delete(s);
   return walk(value, buildStringReplacer(opts, ids), undefined);
 }
 

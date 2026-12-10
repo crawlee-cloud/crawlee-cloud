@@ -183,6 +183,7 @@ describe('fetchIdentity', () => {
     const c = config(false);
     await expect(fetchIdentity(c, makeClient(c))).resolves.toEqual({
       secrets: ['test-token-value'],
+      credentials: ['test-token-value'],
     });
   });
 
@@ -191,6 +192,7 @@ describe('fetchIdentity', () => {
     const c = config(true);
     await expect(fetchIdentity(c, makeClient(c))).resolves.toEqual({
       secrets: ['test-token-value', 'useridvalue000001', 'jane-doe', 'jane@example.org'],
+      credentials: ['test-token-value'],
     });
   });
 });

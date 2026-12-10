@@ -242,7 +242,10 @@ function createContext(
 const isNonEmptyString = (v: unknown): v is string => typeof v === 'string' && v !== '';
 
 export interface Identity {
+  /** Everything to scrub: the credentials and the account's id, username and email. */
   secrets: string[];
+  /** The token and access-proxy header values; also scrubbed from object keys. */
+  credentials: string[];
 }
 
 /**
@@ -255,8 +258,9 @@ export async function fetchIdentity(
   client: ApifyClient
 ): Promise<Identity> {
   // Extra headers usually carry access-proxy credentials: scrub them like the token.
-  const secrets = [config.token, ...Object.values(config.extraHeaders)];
-  if (config.extraHeadersRaw) secrets.push(config.extraHeadersRaw);
+  const credentials = [config.token, ...Object.values(config.extraHeaders)];
+  if (config.extraHeadersRaw) credentials.push(config.extraHeadersRaw);
+  const secrets = [...credentials];
   let me: Record<string, unknown> | undefined;
   try {
     me = (await client.user('me').get()) as unknown as Record<string, unknown> | undefined;
@@ -276,7 +280,7 @@ export async function fetchIdentity(
     const v = me?.[k];
     if (isNonEmptyString(v)) secrets.push(v);
   }
-  return { secrets };
+  return { secrets, credentials };
 }
 
 let warnedNoTarget = false;
@@ -309,7 +313,7 @@ export function defineContractSuite(
 
   describe(resource, () => {
     const client = makeClient(config);
-    let identity: Identity = { secrets: [config.token] };
+    let identity: Identity = { secrets: [config.token], credentials: [config.token] };
     const ids = new Set<string>();
 
     beforeAll(async () => {
@@ -358,6 +362,7 @@ export function defineContractSuite(
           const normalised = state.observation
             ? normalize(state.observation, {
                 secrets: identity.secrets,
+                credentials: identity.credentials,
                 tag: RUN_TAG,
                 baseUrl: config.baseUrl,
                 webhookUrl: config.webhookUrl,

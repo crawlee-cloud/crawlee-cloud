@@ -55,7 +55,10 @@ describe('fetchIdentity fails closed when recording', () => {
   it('refuses a 404 users/me (apify-client resolves it to undefined)', async () => {
     const notFound = { error: { type: 'record-not-found', message: 'nope' } };
     await expect(withMeAnswer(404, notFound, true)).rejects.toThrow(/users\/me/);
-    await expect(withMeAnswer(404, notFound, false)).resolves.toEqual({ secrets: ['t'] });
+    await expect(withMeAnswer(404, notFound, false)).resolves.toEqual({
+      secrets: ['t'],
+      credentials: ['t'],
+    });
   });
 
   it('refuses an identity without id or username', async () => {
@@ -94,5 +97,29 @@ describe('account values and object keys', () => {
       const golden = JSON.stringify(normalize({ [secret]: 404 }, { secrets: [secret] }));
       expect(() => assertNoSecrets(golden, [secret])).toThrow(SecretLeakError);
     }
+  });
+});
+
+describe('credentials are scrubbed from keys too', () => {
+  const credential = 'proxy-secret-0123456789abcdef';
+
+  it('replaces a credential in a key and in a value', () => {
+    expect(normalize({ [credential]: credential }, { credentials: [credential] })).toEqual({
+      [PLACEHOLDER.redacted]: PLACEHOLDER.redacted,
+    });
+  });
+
+  it('fetchIdentity lists the token and header values as credentials', async () => {
+    const raw = '{"X-Access-Secret":"access-secret-value"}';
+    const config: ContractConfig = {
+      ...loadConfig({
+        CONTRACT_BASE_URL: 'http://127.0.0.1:1',
+        CONTRACT_TOKEN: 'tok-value',
+        CONTRACT_EXTRA_HEADERS: raw,
+      }),
+      maxRetries: 0,
+    };
+    const identity = await fetchIdentity(config, makeClient(config));
+    expect(identity.credentials).toEqual(['tok-value', 'access-secret-value', raw]);
   });
 });
