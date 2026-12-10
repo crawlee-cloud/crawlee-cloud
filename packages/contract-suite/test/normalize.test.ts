@@ -202,3 +202,20 @@ describe('assertNoSecrets', () => {
     expect(containsTokenShape('nothing here')).toBe(false);
   });
 });
+
+describe('normalize: Date values (apify-client parses *At fields into Date)', () => {
+  it('maps a valid Date to <timestamp>, under any key', () => {
+    const out = normalize({
+      ds: { createdAt: new Date('2026-01-01T00:00:00Z'), id: 'aB3dE5fG7hI9jK1lM' },
+      nested: [new Date(1_700_000_000_000)],
+    });
+    expect(out).toEqual({
+      ds: { createdAt: PLACEHOLDER.timestamp, id: PLACEHOLDER.id },
+      nested: [PLACEHOLDER.timestamp],
+    });
+  });
+
+  it('keeps an invalid Date distinguishable from a timestamp and from {}', () => {
+    expect(normalize({ modifiedAt: new Date('nope') })).toEqual({ modifiedAt: 'Invalid Date' });
+  });
+});

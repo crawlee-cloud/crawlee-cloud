@@ -290,9 +290,14 @@ function walk(
   parent?: string
 ): unknown {
   if (value === null || value === undefined) return value ?? null;
+  if (key !== undefined && isDeniedKey(key)) return PLACEHOLDER.redacted;
+  // apify-client turns every *At field into a Date, whatever the server sent.
+  // A Date has no own keys, so without this it would come out as {}.
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? 'Invalid Date' : PLACEHOLDER.timestamp;
+  }
 
   if (key !== undefined) {
-    if (isDeniedKey(key)) return PLACEHOLDER.redacted;
     if (VOLATILE_KEYS.has(key)) {
       const v = normalizeVolatile(value);
       return typeof v === 'string' ? replace(v) : walk(v, replace, undefined);

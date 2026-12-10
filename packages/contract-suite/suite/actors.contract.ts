@@ -1,6 +1,12 @@
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
-import { createFixtureActor, fixtureVersion, expectOk, expectRefused } from './helpers.js';
+import {
+  cleanupIfCreated,
+  createFixtureActor,
+  fixtureVersion,
+  expectOk,
+  expectRefused,
+} from './helpers.js';
 
 defineContractSuite('actors', [
   {
@@ -44,6 +50,7 @@ defineContractSuite('actors', [
       const dupName = await ctx.capture('createInvalidName', () =>
         ctx.client.actors().create({ name: 'Not A Valid Name!' })
       );
+      cleanupIfCreated(ctx, dupName, (id) => ctx.client.actor(id).delete());
       expectRefused(dupName);
     },
   },

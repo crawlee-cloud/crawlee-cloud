@@ -3,6 +3,7 @@
  */
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
+import { cleanupIfCreatedRaw } from './helpers.js';
 
 defineContractSuite('users', [
   {
@@ -87,7 +88,7 @@ defineContractSuite('errors', [
         'meWithInvalidCredentials',
         () => bad.user('me').get(),
         (u) => ({
-          keys: Object.keys(u).sort(),
+          keys: Object.keys(u ?? {}).sort(),
         })
       );
 
@@ -118,11 +119,14 @@ defineContractSuite('errors', [
         contentType: 'application/json',
         query: { name: ctx.name('bad') },
       });
+      cleanupIfCreatedRaw(ctx, badJson, (id) => ctx.client.dataset(id).delete());
       ctx.observe('createDatasetBadJson', { status: badJson.status, body: badJson.body });
 
       const badName = await ctx.http('POST', '/datasets', {
-        query: { name: 'Bad Name With Spaces!' },
+        // Tagged so a lenient target's leftover never collides with a later run.
+        query: { name: `Bad Name ${ctx.tag}!` },
       });
+      cleanupIfCreatedRaw(ctx, badName, (id) => ctx.client.dataset(id).delete());
       ctx.observe('createDatasetBadName', { status: badName.status, body: badName.body });
 
       const badLimit = await ctx.http('GET', '/datasets', { query: { limit: 'abc' } });

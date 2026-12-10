@@ -2,6 +2,7 @@ import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
 import {
   builtFixtureActor,
+  cleanupIfCreated,
   createFixtureActor,
   deleteSharedActors,
   expectOk,
@@ -61,6 +62,7 @@ defineContractSuite(
         const bad = await ctx.capture('createForMissingActor', () =>
           ctx.client.tasks().create({ actId: 'nonexistent-actor-id', name: ctx.name('task-bad') })
         );
+        cleanupIfCreated(ctx, bad, (id) => ctx.client.task(id).delete());
         expectRefused(bad);
       },
     },

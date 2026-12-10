@@ -22,8 +22,10 @@ fi
 PORT="${CONTRACT_API_PORT:-3333}"
 LOG="${CONTRACT_API_LOG:-$ROOT/packages/contract-suite/.core-api.log}"
 PIDFILE="${CONTRACT_API_PIDFILE:-$ROOT/packages/contract-suite/.core-api.pid}"
-ADMIN_EMAIL="contract-admin@example.com"
-# Random per boot; only this script ever uses it.
+# Both random per boot; only this script ever uses them. The API creates the
+# admin only if its email is new, so a fixed email would break a second boot
+# on the same database.
+ADMIN_EMAIL="contract-admin-$(node -e "console.log(require('crypto').randomBytes(6).toString('hex'))")@example.com"
 ADMIN_PASSWORD="$(node -e "console.log(require('crypto').randomBytes(18).toString('hex'))")"
 
 API_SECRET="${API_SECRET:-$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")}"
@@ -36,6 +38,17 @@ export NODE_ENV="${NODE_ENV:-development}"
 PORT="$PORT" ADMIN_EMAIL="$ADMIN_EMAIL" ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   nohup node "$ROOT/packages/api/dist/index.js" >"$LOG" 2>&1 &
 echo $! >"$PIDFILE"
+
+# Any failure from here on (startup timeout, login, API key) stops the API we
+# started, so it does not keep holding the port.
+stop_api_on_failure() {
+  local status=$?
+  if [ "$status" -ne 0 ] && [ -f "$PIDFILE" ]; then
+    kill "$(cat "$PIDFILE")" 2>/dev/null || true
+    rm -f "$PIDFILE"
+  fi
+}
+trap stop_api_on_failure EXIT
 
 BASE="http://127.0.0.1:$PORT"
 for _ in $(seq 1 60); do

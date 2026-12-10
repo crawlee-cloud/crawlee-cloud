@@ -1,6 +1,6 @@
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
-import { createFixtureActor, expectOk, expectRefused } from './helpers.js';
+import { cleanupIfCreated, createFixtureActor, expectOk, expectRefused } from './helpers.js';
 
 const PAYLOAD_TEMPLATE = '{"eventType":{{eventType}},"resource":{{resource}},"marker":"contract"}';
 const HEADERS_TEMPLATE = '{"X-Contract-Header":"yes"}';
@@ -43,6 +43,7 @@ defineContractSuite('webhooks', [
           idempotencyKey: ctx.name('wh-idem'),
         } as never)
       );
+      cleanupIfCreated(ctx, idem, (id) => ctx.client.webhook(id).delete());
       if (idem.ok) expect(idem.value.id).toBe(created.id);
 
       ctx.observe('get', await ctx.client.webhook(created.id).get());
@@ -79,6 +80,7 @@ defineContractSuite('webhooks', [
           requestUrl: ctx.config.webhookUrl,
         } as never)
       );
+      cleanupIfCreated(ctx, bad, (id) => ctx.client.webhook(id).delete());
       expectRefused(bad);
 
       await ctx.client.webhook(created.id).delete();

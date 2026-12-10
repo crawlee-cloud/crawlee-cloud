@@ -1,6 +1,6 @@
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
-import { createFixtureActor, expectRefused } from './helpers.js';
+import { cleanupIfCreated, createFixtureActor, expectRefused } from './helpers.js';
 
 defineContractSuite('schedules', [
   {
@@ -71,6 +71,7 @@ defineContractSuite('schedules', [
           actions: [{ type: 'RUN_ACTOR', actorId: actor.id }],
         } as never)
       );
+      cleanupIfCreated(ctx, badCron, (id) => ctx.client.schedule(id).delete());
       expectRefused(badCron);
 
       await ctx.client.schedule(created.id).delete();

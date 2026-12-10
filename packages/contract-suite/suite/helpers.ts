@@ -178,3 +178,27 @@ export function expectOk(c: Captured<unknown>): void {
 export function expectRefused(c: Captured<unknown>): void {
   expect(c.ok, 'expected the target to refuse the call').toBe(false);
 }
+
+/**
+ * A call the target should refuse may still be accepted. When it created
+ * something, delete it after the scenario so nothing outlives the run.
+ */
+export function cleanupIfCreated(
+  ctx: ScenarioContext,
+  c: Captured<unknown>,
+  del: (id: string) => Promise<unknown>
+): void {
+  const id = c.ok ? (c.value as { id?: unknown } | undefined)?.id : undefined;
+  if (typeof id === 'string' && id) ctx.cleanup(() => del(id));
+}
+
+/** The same for a raw HTTP answer: `{ data: { id } }` on a 2xx. */
+export function cleanupIfCreatedRaw(
+  ctx: ScenarioContext,
+  r: { status: number; body: unknown },
+  del: (id: string) => Promise<unknown>
+): void {
+  if (r.status < 200 || r.status >= 300) return;
+  const id = (r.body as { data?: { id?: unknown } } | null)?.data?.id;
+  if (typeof id === 'string' && id) ctx.cleanup(() => del(id));
+}

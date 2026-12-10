@@ -182,6 +182,8 @@ defineContractSuite(
           () => ctx.client.run(done.id).resurrect(),
           (r) => ({ status: r.status })
         );
+        // A resurrected run is running again: stop it even if a check below fails.
+        ctx.cleanup(() => ctx.client.run(done.id).abort());
         expectOk(resurrected);
         await waitForStatus(ctx, done.id, TERMINAL, 300_000);
 
@@ -194,6 +196,7 @@ defineContractSuite(
 
         // Running run: reboot and metamorph are allowed, then abort.
         const slow = await ctx.client.actor(actor.id).start({ sleepSecs: 120 });
+        ctx.cleanup(() => ctx.client.run(slow.id).abort());
         await waitForStatus(ctx, slow.id, ['RUNNING'], 180_000);
         const reboot = await ctx.capture(
           'rebootRunning',
@@ -220,6 +223,7 @@ defineContractSuite(
         expect(final?.status).toBe('ABORTED');
 
         const gracefully = await ctx.client.actor(actor.id).start({ sleepSecs: 120 });
+        ctx.cleanup(() => ctx.client.run(gracefully.id).abort());
         await waitForStatus(ctx, gracefully.id, ['RUNNING'], 180_000);
         await ctx.capture(
           'abortGracefully',
@@ -236,6 +240,7 @@ defineContractSuite(
       async run(ctx) {
         const actor = await builtFixtureActor(ctx, 'sdk-basic');
         const run = await ctx.client.actor(actor.id).start({ sleepSecs: 60 });
+        ctx.cleanup(() => ctx.client.run(run.id).abort());
         await waitForStatus(ctx, run.id, ['RUNNING'], 180_000);
         await ctx.capture(
           'charge',
