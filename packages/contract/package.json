@@ -8,12 +8,17 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "src"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "sideEffects": false,
   "scripts": {
     "build": "tsc",
@@ -21,7 +26,8 @@
     "lint": "eslint src --ext .ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "prepack": "npm run clean && npm run build"
   },
   "keywords": [
     "crawlee",
@@ -32,17 +38,18 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/crawlee-cloud/crawlee-cloud",
+    "url": "git+https://github.com/crawlee-cloud/crawlee-cloud.git",
     "directory": "packages/contract"
   },
   "engines": {
     "node": ">=20.0.0"
   },
-  "dependencies": {
+  "peerDependencies": {
     "zod": "^3.24.0"
   },
   "devDependencies": {
     "typescript": "^5.7.2",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "zod": "^3.24.0"
   }
 }
