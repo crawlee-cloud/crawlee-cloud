@@ -647,7 +647,7 @@ describe('second review round', () => {
     const r = step(big, { type: 'host.prune_runs', finishedBefore: s.now + 1 }, s.now);
     expect(r.rejection).toBeUndefined();
     expect(r.state.runShards).toEqual({});
-  });
+  }, 60_000); // 200k runs (past the ~150k spread limit): slow under coverage on CI
 });
 
 describe('deadlines always move forward', () => {
