@@ -39,6 +39,13 @@ export const DEFAULT_CONFIG: Readonly<ProtocolConfig> = {
   keySwapWindowMs: KEY_SWAP_WINDOW_MS,
 };
 
+/**
+ * Bounds that keep every deadline strictly after `now`: `now` is at most the
+ * latest valid Date (8.64e15 ms) and a timer at most 2^31 - 1 ms (setTimeout's
+ * own limit, ~24.8 days), so `now + timer` stays far below 2^53 and is exact.
+ */
+export const MAX_NOW_MS = 8.64e15;
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Timers that must move time forward (a zero offer timeout would re-offer forever). */
 const POSITIVE_CONFIG = [
   'offerTimeoutMs',
@@ -56,14 +63,18 @@ export function createState(config: Partial<ProtocolConfig> = {}): ProtocolState
   const merged: ProtocolConfig = { ...DEFAULT_CONFIG, ...config };
   for (const key of POSITIVE_CONFIG) {
     const v = merged[key];
-    if (!Number.isSafeInteger(v) || v <= 0) {
-      throw new RangeError(`${key} must be a positive integer (ms), got ${String(v)}`);
+    if (!Number.isSafeInteger(v) || v <= 0 || v > MAX_TIMER_MS) {
+      throw new RangeError(
+        `${key} must be an integer in 1..${MAX_TIMER_MS} (ms), got ${String(v)}`
+      );
     }
   }
   for (const key of NON_NEGATIVE_CONFIG) {
     const v = merged[key];
-    if (!Number.isSafeInteger(v) || v < 0) {
-      throw new RangeError(`${key} must be a non-negative integer (ms), got ${String(v)}`);
+    if (!Number.isSafeInteger(v) || v < 0 || v > MAX_TIMER_MS) {
+      throw new RangeError(
+        `${key} must be an integer in 0..${MAX_TIMER_MS} (ms), got ${String(v)}`
+      );
     }
   }
   return {
@@ -1501,11 +1512,14 @@ export function step(
     const invalid = validateMessage(message);
     if (invalid !== null)
       return { state, effects: [], rejection: { code: 'invalid_message', message: invalid } };
-    if (!Number.isFinite(now)) {
+    if (!Number.isSafeInteger(now) || now < 0 || now > MAX_NOW_MS) {
       return {
         state,
         effects: [],
-        rejection: { code: 'invalid_message', message: 'now must be a finite number' },
+        rejection: {
+          code: 'invalid_message',
+          message: `now must be an integer timestamp in 0..${MAX_NOW_MS} (ms)`,
+        },
       };
     }
     const tx = new Tx(state, now, sanePings(observed, now));

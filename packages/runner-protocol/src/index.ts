@@ -19,7 +19,15 @@ export {
   MAX_LIST_LENGTH,
 } from './validate.js';
 export { runnerHealth, lastSignOfLife, type RunnerHealth } from './health.js';
-export { step, createState, DEFAULT_CONFIG, webhookEventId, requirementClass } from './machine.js';
+export {
+  step,
+  createState,
+  DEFAULT_CONFIG,
+  webhookEventId,
+  requirementClass,
+  MAX_NOW_MS,
+  MAX_TIMER_MS,
+} from './machine.js';
 export {
   getRun,
   listRuns,

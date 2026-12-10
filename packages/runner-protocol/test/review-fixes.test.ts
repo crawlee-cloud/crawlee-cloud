@@ -11,6 +11,8 @@ import {
   listRuns,
   runShardKey,
   listQueued,
+  MAX_NOW_MS,
+  MAX_TIMER_MS,
 } from '../src/index.js';
 import { Sim } from './sim.js';
 
@@ -645,5 +647,25 @@ describe('second review round', () => {
     const r = step(big, { type: 'host.prune_runs', finishedBefore: s.now + 1 }, s.now);
     expect(r.rejection).toBeUndefined();
     expect(r.state.runShards).toEqual({});
+  });
+});
+
+describe('deadlines always move forward', () => {
+  it('rejects a now where now + timer could round back to now', () => {
+    const s = createState();
+    const m = { type: 'api.create_run', runId: 'a' } as const;
+    for (const now of [2 ** 53, MAX_NOW_MS + 1, 1.5, -1, Number.NaN]) {
+      const r = step(s, m, now);
+      expect(r.rejection?.code).toBe('invalid_message');
+      expect(r.state).toBe(s);
+    }
+    expect(step(s, m, MAX_NOW_MS).rejection).toBeUndefined();
+  });
+
+  it('caps timers so the largest deadline stays exact', () => {
+    expect(() => createState({ offerTimeoutMs: MAX_TIMER_MS + 1 })).toThrow(RangeError);
+    expect(() => createState({ lostGraceMs: MAX_TIMER_MS + 1 })).toThrow(RangeError);
+    expect(MAX_NOW_MS + MAX_TIMER_MS).toBeLessThan(Number.MAX_SAFE_INTEGER);
+    expect(MAX_NOW_MS + 1).toBeGreaterThan(MAX_NOW_MS);
   });
 });
