@@ -114,7 +114,10 @@ describe('server-checked transitions', () => {
     sim.report('run1', 'r1', 1, 2, 'SUCCEEDED');
     const m = sim.mark();
     expect(sim.report('run1', 'r1', 1, 3, 'FAILED').rejection?.code).toBe('run_terminal');
-    expect(sim.send({ type: 'api.abort', runId: 'run1' }).rejection?.code).toBe('run_terminal');
+    // Aborting a finished run does nothing (Apify), and isn't an error.
+    const abort = sim.send({ type: 'api.abort', runId: 'run1' });
+    expect(abort.rejection).toBeUndefined();
+    expect(abort.effects).toEqual([]);
     expect(sim.sent('r1', 'lease_revoked', m)).toHaveLength(1);
     expect(sim.run('run1').status).toBe('SUCCEEDED');
   });
@@ -415,10 +418,10 @@ describe('abort', () => {
     setup(sim);
     expect(sim.send({ type: 'api.abort', runId: 'x' }).rejection).toBeUndefined();
     expect(sim.run('x').status).toBe(expected);
-    // Aborting again while ABORTING is a no-op; after terminal it's run_terminal.
+    // Aborting again is a no-op, while ABORTING and once terminal.
     const again = sim.send({ type: 'api.abort', runId: 'x' });
-    if (expected === 'ABORTING') expect(again.rejection).toBeUndefined();
-    else expect(again.rejection?.code).toBe('run_terminal');
+    expect(again.rejection).toBeUndefined();
+    expect(sim.run('x').status).toBe(expected);
   });
 
   it('aborting a run that is timing out is an idempotent no-op', () => {

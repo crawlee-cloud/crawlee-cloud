@@ -601,12 +601,8 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
 function onAbort(tx: Tx, runId: string): Outcome {
   const current = tx.run(runId);
   if (!current) return reject('unknown_run', `run ${runId} does not exist`, { runId });
-  if (isTerminal(current.status)) {
-    return reject('run_terminal', `run ${runId} is ${current.status}`, {
-      runId,
-      from: current.status,
-    });
-  }
+  // Apify: aborting a finished run "does nothing". Clients retry aborts.
+  if (isTerminal(current.status)) return {};
   const run = tx.mutRun(runId);
   switch (run.status) {
     case 'QUEUED':
@@ -652,7 +648,9 @@ function onSetStatus(tx: Tx, m: Extract<Message, { type: 'api.set_status' }>): O
   if (!run) return reject('unknown_run', `run ${m.runId} does not exist`, { runId: m.runId });
   const to = parseRequestedStatus(m.status);
   if (to === 'ABORTING' || to === 'ABORTED') return onAbort(tx, m.runId);
-  if (to === run.status) return {};
+  // The current status, as the API shows it, is a no-op (READY covers
+  // QUEUED, LEASED and STARTING; RUNNING covers LOST).
+  if (to !== null && APIFY_STATUS[to] === APIFY_STATUS[run.status]) return {};
   return reject('illegal_transition', `the API can't set ${run.status} → ${m.status}`, {
     runId: m.runId,
     from: run.status,
