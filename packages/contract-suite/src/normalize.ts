@@ -228,10 +228,10 @@ function collectIds(value: unknown, out: Set<string>, key?: string): void {
 
 interface Replacer {
   /**
-   * `isKey`: the string is an object key. Short account values (see
-   * isLooseSecret) are then left alone, so a username like `status` cannot
-   * rename a schema field; a recording still fails closed, because
-   * assertNoSecrets finds such a value in the key.
+   * `isKey`: the string is an object key. Account values and credentials are
+   * then left alone, so a username like `status` or `contenttype` cannot
+   * rename a schema field on either side of a comparison. A recording still
+   * fails closed: assertNoSecrets finds such a value in a key.
    */
   (s: string, isKey?: boolean): string;
 }
@@ -244,7 +244,7 @@ function buildStringReplacer(opts: NormalizeOptions, ids: Set<string>): Replacer
   const idList = [...ids].sort((a, b) => b.length - a.length);
   const secretRes = pairs
     .sort((a, b) => b[1].length - a[1].length)
-    .map(([s, v]) => ({ re: secretPattern(s, v, 'g'), loose: isLooseSecret(s) }));
+    .map(([s, v]) => secretPattern(s, v, 'g'));
   // Tolerant of a trailing slash on either side.
   const webhookRe = opts.webhookUrl
     ? new RegExp(`${escapeRegExp(opts.webhookUrl.replace(/\/+$/, ''))}/?`, 'g')
@@ -261,9 +261,7 @@ function buildStringReplacer(opts: NormalizeOptions, ids: Set<string>): Replacer
     // Apify's own `signature` first; the generic pass skips values already replaced.
     s = s.replace(SIGNATURE_PARAM, `$1${PLACEHOLDER.signature}`);
     s = s.replace(PRESIGNED_PARAMS, `$1${PLACEHOLDER.redacted}`);
-    for (const { re, loose } of secretRes) {
-      if (loose || !isKey) s = s.replace(re, PLACEHOLDER.redacted);
-    }
+    if (!isKey) for (const re of secretRes) s = s.replace(re, PLACEHOLDER.redacted);
     s = s.replace(SIGNATURE_PARAM, `$1${PLACEHOLDER.signature}`);
     if (webhookRe) s = s.replace(webhookRe, PLACEHOLDER.webhookUrl);
     s = s.replace(CONSOLE_ORIGIN, PLACEHOLDER.console);

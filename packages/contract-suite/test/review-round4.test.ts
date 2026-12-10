@@ -65,7 +65,7 @@ describe('fetchIdentity fails closed when recording', () => {
   });
 });
 
-describe('short account values and object keys', () => {
+describe('account values and object keys', () => {
   it('leaves a field name alone when a short username equals it', () => {
     expect(normalize({ status: 404, note: 'by status' }, { secrets: ['status'] })).toEqual({
       status: 404,
@@ -73,14 +73,26 @@ describe('short account values and object keys', () => {
     });
   });
 
-  it('still scrubs long account values from keys', () => {
-    expect(normalize({ 'alice-long-username': 1 }, { secrets: ['alice-long-username'] })).toEqual({
-      [PLACEHOLDER.redacted]: 1,
+  it('leaves keys alone for long usernames too (matched as substrings in values)', () => {
+    expect(
+      normalize(
+        { contentType: 'text/plain', processedRequests: [], owner: 'contenttype' },
+        { secrets: ['contenttype', 'requests'] }
+      )
+    ).toEqual({ contentType: 'text/plain', owner: PLACEHOLDER.redacted, processedRequests: [] });
+  });
+
+  it('still replaces server ids used as keys', () => {
+    expect(normalize({ id: 'aB3dE5fG7hI9jK1lM', byId: { aB3dE5fG7hI9jK1lM: 1 } })).toEqual({
+      byId: { [PLACEHOLDER.id]: 1 },
+      id: PLACEHOLDER.id,
     });
   });
 
-  it('a recording still fails closed on a short username left in a key', () => {
-    const golden = JSON.stringify(normalize({ status: 404 }, { secrets: ['status'] }));
-    expect(() => assertNoSecrets(golden, ['status'])).toThrow(SecretLeakError);
+  it('a recording still fails closed on an account value left in a key', () => {
+    for (const secret of ['status', 'alice-long-username']) {
+      const golden = JSON.stringify(normalize({ [secret]: 404 }, { secrets: [secret] }));
+      expect(() => assertNoSecrets(golden, [secret])).toThrow(SecretLeakError);
+    }
   });
 });
