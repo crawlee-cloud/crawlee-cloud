@@ -5,6 +5,7 @@
  */
 import { UPDATE_HEALTH_DEADLINE_MS } from './constants.js';
 import type { ServerMessage } from './types.js';
+import { MAX_ID_LENGTH } from './validate.js';
 
 // ── Job spec hard refusals ─────────────────────────────────────────────────
 //
@@ -27,8 +28,8 @@ export interface JobSpecContainer {
   image: string;
   /** Absent, `bridge` or `none`. */
   networkMode?: 'bridge' | 'none';
-  /** Absent, `''` or `private`. */
-  pidMode?: '' | 'private';
+  /** Absent or `''` (Docker has no `private` PID mode; `''` is the private default). */
+  pidMode?: '';
   /** Absent, `''`, `private` or `none`. */
   ipcMode?: '' | 'private' | 'none';
   mounts?: JobSpecMount[];
@@ -88,9 +89,11 @@ export function isImageAllowed(allowlist: readonly string[], image: string): boo
 }
 
 const NETWORK_MODES = new Set(['bridge', 'none']);
-const PID_MODES = new Set(['', 'private']);
+const PID_MODES = new Set(['']);
 const IPC_MODES = new Set(['', 'private', 'none']);
 const SECURITY_OPTS = new Set(['no-new-privileges', 'no-new-privileges:true']);
+/** Only one option is allowed anyway; this caps what a spec can make us copy. */
+const MAX_SECURITY_OPTS = 16;
 /** Fields with a dedicated refusal code; every other unknown field is `unknown_field`. */
 const NAMED_FORBIDDEN: Record<string, JobSpecRefusal> = {
   privileged: 'privileged',
@@ -129,11 +132,14 @@ function checkMode(
 export interface JobSpecPolicy {
   /**
    * Runner-chosen prefix for this run's volumes, e.g. `ccrun-<runId>-`. A
-   * volume mount is accepted only if its name starts with it (and has
-   * something after it), so a spec can't mount the runner's own state, spool
-   * or key volumes, another run's volumes, or any pre-existing volume. The
-   * prefix must end with `-`, `_` or `.`, so `run-ab-` can't match
-   * `run-abc-...`. Without a valid prefix, every volume mount is refused.
+   * volume mount is accepted only if its name is the prefix followed by
+   * letters and digits only, so a spec can't mount the runner's own state,
+   * spool or key volumes, another run's volumes, or any pre-existing volume.
+   * The prefix must end with `-`, `_` or `.`. Because the rest has no
+   * separator, a name has exactly one possible prefix (everything up to its
+   * last separator): `ccrun-a-` can't take `ccrun-a-b-data` from run `a-b`,
+   * even when run IDs contain separators. Without a valid prefix, every
+   * volume mount is refused.
    */
   volumePrefix?: string;
 }
@@ -205,7 +211,11 @@ export function checkJobSpec(
           typeof source === 'string' &&
           /^[A-Za-z0-9][\w.-]*$/.test(source)
         ) {
-          if (prefix === null || !source.startsWith(prefix) || source.length === prefix.length) {
+          if (
+            prefix === null ||
+            !source.startsWith(prefix) ||
+            !/^[A-Za-z0-9]+$/.test(source.slice(prefix.length))
+          ) {
             refusals.push('volume_not_allowed');
           } else {
             mounts.push({ type: 'volume', source, target });
@@ -222,15 +232,16 @@ export function checkJobSpec(
     }
   }
 
-  const securityOpt: string[] = [];
+  let securityOpt: string[] = [];
   if (input.securityOpt !== undefined) {
     if (
       !Array.isArray(input.securityOpt) ||
+      input.securityOpt.length > MAX_SECURITY_OPTS ||
       !(input.securityOpt as unknown[]).every((o) => typeof o === 'string' && SECURITY_OPTS.has(o))
     ) {
       refusals.push('security_options');
     } else {
-      securityOpt.push(...(input.securityOpt as string[]));
+      securityOpt = (input.securityOpt as string[]).slice();
     }
   }
 
@@ -254,12 +265,20 @@ export function checkJobSpec(
 
 // ── Server message parsing ─────────────────────────────────────────────────
 
-const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, 'string' | 'number'>> = {
-  offer: { runId: 'string', epoch: 'number', leaseTtlMs: 'number' },
-  lease_revoked: { runId: 'string', epoch: 'number', reason: 'string' },
-  abort: { runId: 'string', epoch: 'number', reason: 'string' },
-  ack: { runId: 'string', seq: 'number' },
-  queue_opened: { runId: 'string', queueName: 'string' },
+type FieldCheck = (v: unknown) => boolean;
+const id: FieldCheck = (v) => typeof v === 'string' && v.length > 0 && v.length <= MAX_ID_LENGTH;
+const text: FieldCheck = (v) => typeof v === 'string' && v.length <= MAX_ID_LENGTH;
+/** Epochs and sequence numbers start at 1; lease TTLs are positive. */
+const positive: FieldCheck = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
+/** `lease_revoked` echoes the epoch a runner claimed, which may be 0. */
+const nonNegative: FieldCheck = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
+const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, FieldCheck>> = {
+  offer: { runId: id, epoch: positive, leaseTtlMs: positive },
+  lease_revoked: { runId: id, epoch: nonNegative, reason: text },
+  abort: { runId: id, epoch: positive, reason: (v) => v === 'user' || v === 'timeout' },
+  ack: { runId: id, seq: positive },
+  queue_opened: { runId: id, queueName: id },
   drain: {},
   resume: {},
 };
@@ -281,16 +300,20 @@ export function parseServerMessage(
     typeof type !== 'string' ||
     !Object.prototype.hasOwnProperty.call(SERVER_MESSAGE_FIELDS, type)
   ) {
-    return { ok: false, error: `unknown server message type: ${String(type)}` };
+    // Never coerce an untrusted value to a string: it may throw.
+    return {
+      ok: false,
+      error:
+        typeof type === 'string'
+          ? `unknown server message type: ${type.slice(0, MAX_ID_LENGTH)}`
+          : 'server message type must be a string',
+    };
   }
   const fields = SERVER_MESSAGE_FIELDS[type as ServerMessage['type']];
   const out: Record<string, unknown> = { type };
-  for (const [field, kind] of Object.entries(fields)) {
-    if (typeof o[field] !== kind) return { ok: false, error: `${type}: invalid field "${field}"` };
+  for (const [field, check] of Object.entries(fields)) {
+    if (!check(o[field])) return { ok: false, error: `${type}: invalid field "${field}"` };
     out[field] = o[field];
-  }
-  if (type === 'abort' && out.reason !== 'user' && out.reason !== 'timeout') {
-    return { ok: false, error: 'abort: invalid field "reason"' };
   }
   // Only the known fields are copied: extra fields never reach the runner.
   return { ok: true, message: out as unknown as ServerMessage };
@@ -313,7 +336,10 @@ export function decideUpdate(input: {
   deadlineMs?: number;
 }): UpdateDecision {
   const deadline = input.switchedAt + (input.deadlineMs ?? UPDATE_HEALTH_DEADLINE_MS);
-  if (input.healthyAt != null && input.healthyAt <= deadline) return 'keep';
+  // Only a report about the new image counts: after the switch, on time, and
+  // not from the future.
+  const h = input.healthyAt;
+  if (h != null && h >= input.switchedAt && h <= Math.min(input.now, deadline)) return 'keep';
   if (input.healthCheckFailed === true) return 'rollback';
   return input.now >= deadline ? 'rollback' : 'wait';
 }

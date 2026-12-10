@@ -17,6 +17,13 @@ describe('checkJobSpec allowlist', () => {
     ['named network', { networkMode: 'some-user-network' }, 'network_mode_not_allowed'],
     ['ipc shareable', { ipcMode: 'shareable' }, 'ipc_mode_not_allowed'],
     ['pid non-string', { pidMode: 1 }, 'pid_mode_not_allowed'],
+    // Docker rejects it at create ("invalid PID mode: private").
+    ['pid private', { pidMode: 'private' }, 'pid_mode_not_allowed'],
+    [
+      'too many security options',
+      { securityOpt: Array(17).fill('no-new-privileges') },
+      'security_options',
+    ],
     ['seccomp=unconfined', { securityOpt: ['seccomp=unconfined'] }, 'security_options'],
     ['seccomp:unconfined', { securityOpt: ['seccomp:unconfined'] }, 'security_options'],
     ['seccomp profile path', { securityOpt: ['seccomp=/tmp/allow-all.json'] }, 'security_options'],
@@ -87,7 +94,7 @@ describe('checkJobSpec allowlist', () => {
     ['minimal', {}],
     ['bridge network', { networkMode: 'bridge' }],
     ['no network', { networkMode: 'none' }],
-    ['private pid/ipc', { pidMode: 'private', ipcMode: 'private' }],
+    ['private ipc', { ipcMode: 'private' }],
     ['empty pid/ipc', { pidMode: '', ipcMode: '' }],
     ['ipc none', { ipcMode: 'none' }],
     ['no-new-privileges', { securityOpt: ['no-new-privileges', 'no-new-privileges:true'] }],

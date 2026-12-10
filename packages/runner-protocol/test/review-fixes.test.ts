@@ -1,5 +1,13 @@
 // Regression tests for the PR #177 review findings.
 import { describe, expect, it } from 'vitest';
+import {
+  checkJobSpec,
+  createState,
+  decideUpdate,
+  parseServerMessage,
+  step,
+  validateMessage,
+} from '../src/index.js';
 import { Sim } from './sim.js';
 
 describe('a stop sent while the runner is disconnected', () => {
@@ -354,5 +362,73 @@ describe('re-offer after every fitting runner declined', () => {
     expect(s.timers.has('offer:x')).toBe(true);
     s.send({ type: 'api.abort', runId: 'x' });
     expect([...s.timers.keys()].filter((k) => k.endsWith(':x'))).toEqual([]);
+  });
+});
+
+describe('runner-side guards', () => {
+  const IMAGE = `registry.example.com/acme/scraper@sha256:${'b'.repeat(64)}`;
+  const ALLOW = ['registry.example.com/acme/'];
+  const vol = (source: string) => ({
+    image: IMAGE,
+    mounts: [{ type: 'volume', source, target: '/v' }],
+  });
+
+  it('a run whose ID extends another run ID cannot take its volumes', () => {
+    // nanoid run IDs may contain '-': runs `a` and `a-b`.
+    expect(
+      checkJobSpec(vol('ccrun-a-b-data'), ALLOW, { volumePrefix: 'ccrun-a-' }).refusals
+    ).toEqual(['volume_not_allowed']);
+    expect(checkJobSpec(vol('ccrun-a-b-data'), ALLOW, { volumePrefix: 'ccrun-a-b-' }).ok).toBe(
+      true
+    );
+    expect(checkJobSpec(vol('ccrun-a-data'), ALLOW, { volumePrefix: 'ccrun-a-' }).ok).toBe(true);
+    expect(checkJobSpec(vol('ccrun-a-'), ALLOW, { volumePrefix: 'ccrun-a-' }).ok).toBe(false);
+  });
+
+  it('a long securityOpt array is refused, not thrown', () => {
+    const r = checkJobSpec(
+      { image: IMAGE, securityOpt: Array(200_000).fill('no-new-privileges') },
+      ALLOW
+    );
+    expect(r.refusals).toEqual(['security_options']);
+  });
+
+  it('parseServerMessage checks bounds, not just types', () => {
+    expect(parseServerMessage({ type: 'ack', runId: 'x', seq: 0 }).ok).toBe(false);
+    expect(parseServerMessage({ type: 'ack', runId: 'x', seq: 1.5 }).ok).toBe(false);
+    expect(parseServerMessage({ type: 'ack', runId: '', seq: 1 }).ok).toBe(false);
+    expect(parseServerMessage({ type: 'offer', runId: 'x', epoch: 0, leaseTtlMs: 1 }).ok).toBe(
+      false
+    );
+    expect(parseServerMessage({ type: 'offer', runId: 'x', epoch: 1, leaseTtlMs: -1 }).ok).toBe(
+      false
+    );
+    expect(
+      parseServerMessage({ type: 'offer', runId: 'x', epoch: 1, leaseTtlMs: 180_000 }).ok
+    ).toBe(true);
+    // The machine echoes a claimed epoch back when it refuses it.
+    expect(
+      parseServerMessage({ type: 'lease_revoked', runId: 'x', epoch: 0, reason: 'unknown_run' }).ok
+    ).toBe(true);
+  });
+
+  it('a non-string message type is an error, not a throw', () => {
+    const evil = { type: { toString: null } };
+    expect(parseServerMessage(evil)).toEqual({
+      ok: false,
+      error: 'server message type must be a string',
+    });
+    expect(validateMessage(evil)).toBe('message type must be a string');
+    expect(step(createState(), evil as never, 1).rejection?.code).toBe('invalid_message');
+  });
+
+  it('decideUpdate ignores health reports from before the switch or from the future', () => {
+    const switchedAt = 1000;
+    const late = switchedAt + 300_000;
+    expect(decideUpdate({ switchedAt, now: late, healthyAt: 999 })).toBe('rollback');
+    expect(decideUpdate({ switchedAt, now: switchedAt + 10, healthyAt: switchedAt + 20 })).toBe(
+      'wait'
+    );
+    expect(decideUpdate({ switchedAt, now: late + 5, healthyAt: switchedAt + 20 })).toBe('keep');
   });
 });

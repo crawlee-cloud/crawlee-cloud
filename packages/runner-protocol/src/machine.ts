@@ -800,14 +800,15 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   }
   const r = tx.mutRunner(m.runnerId);
   const wasAway = r.connectionId === null || r.offline;
-  const replaced = r.connectionId !== null && r.connectionId !== m.connectionId;
-  if (replaced) {
+  const oldConnection = r.connectionId;
+  const replaced = oldConnection !== null && oldConnection !== m.connectionId;
+  if (oldConnection !== null && oldConnection !== m.connectionId) {
     // A new signed connection replaces the old one (the common case is a
     // network flap where the old socket looks open long after it died).
     tx.emit({
       type: 'close_socket',
       runnerId: r.id,
-      connectionId: r.connectionId,
+      connectionId: oldConnection,
       reason: 'replaced',
     });
     if (r.instanceId !== null && r.instanceId !== m.instanceId) {

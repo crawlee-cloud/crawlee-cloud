@@ -90,7 +90,10 @@ export function validateMessage(input: unknown): string | null {
   if (!obj(input)) return 'message must be an object';
   const type = input.type;
   if (typeof type !== 'string' || !Object.prototype.hasOwnProperty.call(SHAPES, type)) {
-    return `unknown message type: ${String(type)}`;
+    // Never coerce an untrusted value to a string: it may throw.
+    return typeof type === 'string'
+      ? `unknown message type: ${type.slice(0, MAX_ID_LENGTH)}`
+      : 'message type must be a string';
   }
   const shape = SHAPES[type as Message['type']];
   for (const [field, check] of Object.entries(shape)) {
