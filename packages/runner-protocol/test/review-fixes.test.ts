@@ -324,3 +324,35 @@ describe('named queues', () => {
     expect(s.state.namedQueues).toEqual({ q: 'r1' });
   });
 });
+
+describe('re-offer after every fitting runner declined', () => {
+  it('a late accept that expires the offer itself still gets a re-offer without other traffic', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.send({ type: 'api.create_run', runId: 'x' });
+    const offerTimeout = s.state.config.offerTimeoutMs;
+    s.timers.clear(); // the offer timer is late; the accept arrives first
+    s.now += offerTimeout + 1;
+    expect(s.accept('x', 'r1', 1).rejection?.code).toBe('offer_not_pending');
+    expect(s.run('x')).toMatchObject({ status: 'QUEUED', declinedBy: [] });
+    // Only the timers fire from here on: the wake-up re-offers.
+    s.advance(offerTimeout);
+    expect(s.run('x')).toMatchObject({ status: 'LEASED', runnerId: 'r1', epoch: 2 });
+  });
+
+  it('aborting a queued run cancels its wake-up', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.send({ type: 'api.create_run', runId: 'x' });
+    s.send({
+      type: 'runner.decline',
+      runnerId: 'r1',
+      connectionId: s.conn('r1'),
+      runId: 'x',
+      epoch: 1,
+    });
+    expect(s.timers.has('offer:x')).toBe(true);
+    s.send({ type: 'api.abort', runId: 'x' });
+    expect([...s.timers.keys()].filter((k) => k.endsWith(':x'))).toEqual([]);
+  });
+});

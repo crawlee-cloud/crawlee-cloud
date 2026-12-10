@@ -260,7 +260,9 @@ class Tx {
     to: TerminalRunStatus,
     opts: { leaseEnd: number; reason: string; statusMessage?: string | null; at?: number }
   ): void {
-    if (run.offerExpiresAt !== null) this.cancel({ kind: 'offer', runId: run.id });
+    // A QUEUED run may hold a re-offer wake-up (see dispatch).
+    if (run.offerExpiresAt !== null || run.status === 'QUEUED')
+      this.cancel({ kind: 'offer', runId: run.id });
     if (run.lease) this.cancel({ kind: 'lease', runId: run.id });
     if (run.lost) this.cancel({ kind: 'grace', runId: run.id });
     if (run.timeoutAt !== null) this.cancel({ kind: 'run_timeout', runId: run.id });
@@ -1220,8 +1222,11 @@ function dispatch(tx: Tx): void {
     if (candidates.length === 0) {
       // Every runner that fits has declined: start over, but not in this
       // pass, so a lone runner that keeps declining isn't re-offered at
-      // round-trip speed. The next message (ping, metrics) offers again.
+      // round-trip speed. The next step offers again; the wake-up bounds
+      // when that is (a late accept that expired the offer itself cancelled
+      // the offer timer, and a host that answers pings may send nothing).
       run.declinedBy = [];
+      tx.schedule({ kind: 'offer', runId: run.id }, tx.now + tx.config.offerTimeoutMs);
       continue;
     }
     const free = (r: RunnerRecord) => r.capacity.slots - (usage.get(r.id)?.slots ?? 0);
