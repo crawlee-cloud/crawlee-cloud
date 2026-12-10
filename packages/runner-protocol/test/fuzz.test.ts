@@ -466,6 +466,19 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
           `${where()}: runner ${runnerId} overbooked (${used.length}/${r.capacity.slots} slots, ${memory}/${r.capacity.memoryMb} MB)`
       );
     }
+    // A stopping run has a stop deadline and its lease never runs past it;
+    // no other run has one.
+    for (const run of listRuns(next)) {
+      const stopping = run.status === 'ABORTING' || run.status === 'TIMING_OUT';
+      check(
+        stopping
+          ? run.stopDeadlineAt !== null &&
+              (run.lease === null || run.lease.expiresAt <= run.stopDeadlineAt)
+          : run.stopDeadlineAt === null,
+        () =>
+          `${where()}: ${run.id} is ${run.status} with stopDeadlineAt ${run.stopDeadlineAt}, lease ${run.lease?.expiresAt}`
+      );
+    }
     // No run timer is left pending once a run is terminal.
     for (const run of listRuns(next)) {
       if (!TERMINAL.has(run.status)) continue;

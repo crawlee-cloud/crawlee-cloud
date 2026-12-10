@@ -26,7 +26,6 @@ export {
   webhookEventId,
   requirementClass,
   MAX_NOW_MS,
-  MAX_TIMER_MS,
 } from './machine.js';
 export {
   getRun,

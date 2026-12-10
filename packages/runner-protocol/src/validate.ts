@@ -1,3 +1,4 @@
+import { MAX_TIMER_MS } from './constants.js';
 import type { Message } from './types.js';
 
 /** Longest ID (run, runner, connection, instance, queue, status, reason). */
@@ -14,6 +15,8 @@ const str: Check = (v) =>
   typeof v === 'string' && v.length > 0 && v.length <= MAX_ID_LENGTH && v !== '__proto__';
 const message: Check = (v) => typeof v === 'string' && v.length <= MAX_STATUS_MESSAGE_LENGTH;
 const int: Check = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+/** A delay the host can schedule: larger ones would fire at once (see MAX_TIMER_MS). */
+const timerMs: Check = (v) => int(v) && (v as number) <= MAX_TIMER_MS;
 // State-change sequence numbers start at 1 (lastSeq starts at 0).
 const seq: Check = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
 const strArr: Check = (v) => Array.isArray(v) && v.length <= MAX_LIST_LENGTH && v.every(str);
@@ -50,7 +53,7 @@ const SHAPES: Record<Message['type'], Record<string, Check>> = {
     runId: str,
     memoryMb: opt(int),
     labels: opt(strArr),
-    timeoutMs: opt(nullable(int)),
+    timeoutMs: opt(nullable(timerMs)),
     maxRetriesOnLost: opt(int),
     retryOf: opt(str),
     attempt: opt(int),

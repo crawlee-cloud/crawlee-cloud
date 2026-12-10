@@ -345,11 +345,22 @@ describe('leases', () => {
     sim.enroll('r1');
     sim.startRun('run1', 'r1');
     const before = sim.state;
-    for (const kind of ['offer', 'lease', 'grace', 'run_timeout'] as const) {
+    // No offer, grace or run timeout is pending for this run.
+    for (const kind of ['offer', 'grace', 'run_timeout'] as const) {
       const r = sim.send({ type: 'timer.fired', timer: { kind, runId: 'run1' } });
       expect(r.state).toBe(before);
       expect(r.effects).toEqual([]);
     }
+    // The lease is pending, so this firing is early: it is only armed again.
+    const lease = sim.send({ type: 'timer.fired', timer: { kind: 'lease', runId: 'run1' } });
+    expect(lease.state).toBe(before);
+    expect(lease.effects).toEqual([
+      {
+        type: 'schedule_timer',
+        timer: { kind: 'lease', runId: 'run1' },
+        at: sim.run('run1').lease.expiresAt,
+      },
+    ]);
     expect(
       sim.send({ type: 'timer.fired', timer: { kind: 'offline', runnerId: 'nobody' } }).effects
     ).toEqual([]);

@@ -25,6 +25,19 @@ export const OFFLINE_AFTER_MS = 120_000;
 /** A lease not renewed for this long (3 x metrics) makes the run `LOST`. */
 export const LEASE_TTL_MS = 180_000;
 
+/**
+ * A run that is `ABORTING` or `TIMING_OUT` ends this long after the stop was
+ * asked for, even while its runner keeps renewing the lease (a container that
+ * ignores the stop, or a runner that lost track of it).
+ */
+export const STOP_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * The longest timer, and so the longest run timeout: setTimeout's own limit
+ * (2^31 - 1 ms, ~24.8 days). Larger delays fire at once in Node and browsers.
+ */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /** Default `LOST` grace period (a per-workspace setting). */
 export const DEFAULT_LOST_GRACE_MS = 15 * 60_000;
 

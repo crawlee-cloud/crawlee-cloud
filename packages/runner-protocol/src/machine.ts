@@ -3,8 +3,10 @@ import {
   DEFAULT_LOST_GRACE_MS,
   KEY_SWAP_WINDOW_MS,
   LEASE_TTL_MS,
+  MAX_TIMER_MS,
   OFFER_TIMEOUT_MS,
   OFFLINE_AFTER_MS,
+  STOP_TIMEOUT_MS,
   UNHEALTHY_AFTER_MS,
 } from './constants.js';
 import { lastSignOfLife } from './health.js';
@@ -20,6 +22,7 @@ import type {
   Rejection,
   RejectionCode,
   RunRecord,
+  RunTimerKind,
   RunStatus,
   RunnerRecord,
   ServerMessage,
@@ -37,6 +40,7 @@ export const DEFAULT_CONFIG: Readonly<ProtocolConfig> = {
   unhealthyAfterMs: UNHEALTHY_AFTER_MS,
   offlineAfterMs: OFFLINE_AFTER_MS,
   keySwapWindowMs: KEY_SWAP_WINDOW_MS,
+  stopTimeoutMs: STOP_TIMEOUT_MS,
 };
 
 /**
@@ -45,13 +49,13 @@ export const DEFAULT_CONFIG: Readonly<ProtocolConfig> = {
  * own limit, ~24.8 days), so `now + timer` stays far below 2^53 and is exact.
  */
 export const MAX_NOW_MS = 8.64e15;
-export const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Timers that must move time forward (a zero offer timeout would re-offer forever). */
 const POSITIVE_CONFIG = [
   'offerTimeoutMs',
   'leaseTtlMs',
   'unhealthyAfterMs',
   'offlineAfterMs',
+  'stopTimeoutMs',
 ] as const;
 const NON_NEGATIVE_CONFIG = ['lostGraceMs', 'keySwapWindowMs'] as const;
 
@@ -461,6 +465,7 @@ class Tx {
     run.offerExpiresAt = null;
     run.lost = null;
     run.timeoutAt = null;
+    run.stopDeadlineAt = null;
     if (opts.statusMessage !== undefined) run.statusMessage = opts.statusMessage;
     this.setStatus(run, to, opts.at ?? this.now);
   }
@@ -515,8 +520,27 @@ function markLost(tx: Tx, run: RunRecord): void {
   tx.schedule({ kind: 'grace', runId: run.id }, run.lost.graceEndsAt);
 }
 
+/**
+ * Start stopping a run. The stop must end within `stopTimeoutMs` of `at`:
+ * the lease is never renewed past that, so a runner that keeps renewing but
+ * never reports the container's end can't hold the run (and its slot) forever.
+ */
+function beginStop(tx: Tx, run: RunRecord, to: 'ABORTING' | 'TIMING_OUT', at: number): void {
+  tx.setStatus(run, to, at);
+  run.stopDeadlineAt = at + tx.config.stopTimeoutMs;
+  capLease(tx, run);
+}
+
+/** Keep a stopping run's lease within its stop deadline. */
+function capLease(tx: Tx, run: RunRecord): void {
+  if (run.lease === null || run.stopDeadlineAt === null) return;
+  if (run.lease.expiresAt <= run.stopDeadlineAt) return;
+  run.lease = { ...run.lease, expiresAt: run.stopDeadlineAt };
+  tx.schedule({ kind: 'lease', runId: run.id }, run.lease.expiresAt);
+}
+
 function startTimeout(tx: Tx, run: RunRecord, at: number = tx.now): void {
-  tx.setStatus(run, 'TIMING_OUT', at);
+  beginStop(tx, run, 'TIMING_OUT', at);
   tx.sendToRunner(run.runnerId, {
     type: 'abort',
     runId: run.id,
@@ -583,7 +607,8 @@ function settleRun(tx: Tx, id: string): void {
       if (run.lease.expiresAt <= now) {
         tx.finalize(tx.mutRun(id), run.status === 'ABORTING' ? 'ABORTED' : 'TIMED_OUT', {
           leaseEnd: run.lease.expiresAt,
-          reason: 'lease_expired',
+          // A renewed lease only lapses at the stop deadline (capLease).
+          reason: run.lease.expiresAt === run.stopDeadlineAt ? 'stop_timeout' : 'lease_expired',
           at: run.lease.expiresAt,
         });
         continue;
@@ -635,6 +660,7 @@ function renew(tx: Tx, run: RunRecord): void {
   if (run.unrecoverable !== null || run.lease === null) return;
   run.lease = { ...run.lease, expiresAt: tx.now + tx.config.leaseTtlMs };
   tx.schedule({ kind: 'lease', runId: run.id }, run.lease.expiresAt);
+  capLease(tx, run);
 }
 
 // ── runner message checks ──────────────────────────────────────────────────
@@ -786,7 +812,8 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
     lastSeq: 0,
     memoryMb: m.memoryMb ?? 0,
     labels: m.labels ? [...m.labels] : [],
-    timeoutMs: m.timeoutMs ?? null,
+    // Apify: a timeout of 0 means no limit.
+    timeoutMs: m.timeoutMs || null,
     timeoutAt: null,
     maxRetriesOnLost: m.maxRetriesOnLost ?? 0,
     attempt: m.attempt ?? 0,
@@ -797,6 +824,7 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
     declinedBy: [],
     lease: null,
     lost: null,
+    stopDeadlineAt: null,
     unrecoverable: null,
     statusMessage: null,
     finishedAt: null,
@@ -837,7 +865,7 @@ function onAbort(tx: Tx, runId: string): Outcome {
       return {};
     case 'STARTING':
     case 'RUNNING':
-      tx.setStatus(run, 'ABORTING');
+      beginStop(tx, run, 'ABORTING', tx.now);
       tx.sendToRunner(run.runnerId, { type: 'abort', runId, epoch: run.epoch, reason: 'user' });
       return {};
     case 'ABORTING':
@@ -1273,10 +1301,33 @@ function onDisconnected(tx: Tx, m: Extract<Message, { type: 'runner.disconnected
   return {};
 }
 
+/** The pending deadline a run timer wakes the host for, if the run still has one. */
+function runTimerDeadline(run: RunRecord, kind: RunTimerKind): number | null {
+  if (isTerminal(run.status)) return null;
+  switch (kind) {
+    // A QUEUED run's re-offer wake-up has no deadline: any step re-offers it.
+    case 'offer':
+      return run.status === 'LEASED' ? run.offerExpiresAt : null;
+    case 'lease':
+      return run.status !== 'LOST' && run.lease !== null ? run.lease.expiresAt : null;
+    case 'grace':
+      return run.lost !== null ? run.lost.graceEndsAt : null;
+    case 'run_timeout':
+      return run.timeoutAt;
+  }
+}
+
 function onTimer(tx: Tx, m: Extract<Message, { type: 'timer.fired' }>): Outcome {
   // Run deadlines were already applied by settleAll: a run timer is only a
-  // wake-up. Late, duplicate and cancelled firings fall through as no-ops.
-  if (m.timer.kind !== 'offline') return {};
+  // wake-up. Late, duplicate and cancelled firings fall through as no-ops. An
+  // early one (a host clock or setTimeout can be a millisecond ahead) must not
+  // use up the wake-up, so it is armed again for the deadline it stands for.
+  if (m.timer.kind !== 'offline') {
+    const run = tx.run(m.timer.runId);
+    const at = run ? runTimerDeadline(run, m.timer.kind) : null;
+    if (at !== null && at > tx.now) tx.schedule(m.timer, at);
+    return {};
+  }
   const runnerId = m.timer.runnerId;
   const r = tx.runner(runnerId);
   if (!r || r.revoked || r.offline || r.offlineCheckAt === null) return {};

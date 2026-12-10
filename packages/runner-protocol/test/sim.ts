@@ -121,7 +121,8 @@ export class Sim {
     if (accepted.rejection) throw new Error(`accept of ${runId}: ${accepted.rejection.code}`);
     const reported = this.report(runId, runnerId, epoch, 1, 'RUNNING');
     if (reported.rejection) throw new Error(`RUNNING of ${runId}: ${reported.rejection.code}`);
-    // e.g. timeoutMs: 0 ends up TIMING_OUT: use the single-step helpers for that.
+    // A run that times out on accept (a timeout shorter than the steps to
+    // RUNNING) isn't RUNNING: use the single-step helpers for that.
     const status = this.run(runId).status;
     if (status !== 'RUNNING') throw new Error(`run ${runId} is ${status}, not RUNNING`);
     return epoch;

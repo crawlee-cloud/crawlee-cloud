@@ -669,3 +669,126 @@ describe('deadlines always move forward', () => {
     expect(MAX_NOW_MS + 1).toBeGreaterThan(MAX_NOW_MS);
   });
 });
+
+describe('third review round', () => {
+  it('timeoutMs 0 means no limit (Apify), and a timeout above MAX_TIMER_MS is refused', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.startRun('z', 'r1', { timeoutMs: 0 });
+    expect(s.run('z')).toMatchObject({ status: 'RUNNING', timeoutMs: null, timeoutAt: null });
+    expect(s.of('schedule_timer').some((e) => e.timer.kind === 'run_timeout')).toBe(false);
+
+    const tooLong = s.send({ type: 'api.create_run', runId: 'big', timeoutMs: MAX_TIMER_MS + 1 });
+    expect(tooLong.rejection?.code).toBe('invalid_message');
+    expect(
+      s.send({ type: 'api.create_run', runId: 'max', timeoutMs: MAX_TIMER_MS }).rejection
+    ).toBeUndefined();
+  });
+
+  for (const kind of ['abort', 'timeout'] as const) {
+    it(`${kind}: a stop the runner never confirms ends at the stop deadline, renewals or not`, () => {
+      const s = new Sim();
+      s.enroll('r1', { slots: 1 });
+      const e = s.startRun('x', 'r1', kind === 'timeout' ? { timeoutMs: 60_000 } : {});
+      if (kind === 'abort') s.send({ type: 'api.abort', runId: 'x' });
+      else s.advance(60_000);
+      const stopping = kind === 'abort' ? 'ABORTING' : 'TIMING_OUT';
+      expect(s.run('x').status).toBe(stopping);
+      const deadline = s.run('x').stopDeadlineAt;
+      expect(deadline).toBe(s.now + s.state.config.stopTimeoutMs);
+      // The runner keeps renewing every 60 s but never reports the end.
+      const m = s.mark();
+      while (s.run('x').status === stopping) {
+        expect(s.now).toBeLessThan(deadline + 60_000);
+        s.metrics('r1', [{ runId: 'x', epoch: e }]);
+        expect(s.run('x').lease.expiresAt).toBeLessThanOrEqual(deadline);
+        s.advance(60_000);
+      }
+      expect(s.run('x')).toMatchObject({
+        status: kind === 'abort' ? 'ABORTED' : 'TIMED_OUT',
+        finishedAt: deadline,
+        stopDeadlineAt: null,
+      });
+      expect(s.of('lease_ended', m).map((l) => [l.at, l.reason])).toEqual([
+        [deadline, 'stop_timeout'],
+      ]);
+      // A runner still claiming it is told to kill the container.
+      const k = s.mark();
+      s.metrics('r1', [{ runId: 'x', epoch: e }]);
+      expect(s.sent('r1', 'lease_revoked', k)).toEqual([
+        { type: 'lease_revoked', runId: 'x', epoch: e, reason: 'run_terminal' },
+      ]);
+      // The slot is free again.
+      s.send({ type: 'api.create_run', runId: 'next' });
+      expect(s.run('next').status).toBe('LEASED');
+    });
+  }
+
+  it('a stop deadline shorter than the lease TTL caps the lease at once', () => {
+    const s = new Sim({ stopTimeoutMs: 30_000 });
+    s.enroll('r1');
+    s.startRun('x', 'r1');
+    s.send({ type: 'api.abort', runId: 'x' });
+    expect(s.run('x').lease.expiresAt).toBe(s.now + 30_000);
+    s.advance(30_000);
+    expect(s.run('x')).toMatchObject({ status: 'ABORTED', finishedAt: s.now });
+  });
+
+  it('createState refuses a stopTimeoutMs that does not move time forward', () => {
+    expect(() => createState({ stopTimeoutMs: 0 })).toThrow(RangeError);
+    expect(() => createState({ stopTimeoutMs: MAX_TIMER_MS + 1 })).toThrow(RangeError);
+  });
+
+  it('a run timer that fires early is armed again, and its deadline still applies with no other traffic', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.startRun('x', 'r1');
+    const expires = s.run('x').lease.expiresAt;
+    // The host's lease timer fires 1 ms before the deadline.
+    s.timers.clear();
+    s.now = expires - 1;
+    const early = s.send({ type: 'timer.fired', timer: { kind: 'lease', runId: 'x' } });
+    expect(s.run('x').status).toBe('RUNNING');
+    expect(early.effects).toEqual([
+      { type: 'schedule_timer', timer: { kind: 'lease', runId: 'x' }, at: expires },
+    ]);
+    // Nothing else happens: the re-armed timer alone makes the run LOST, then FAILED.
+    s.advance(1);
+    expect(s.run('x').status).toBe('LOST');
+    s.advance(s.state.config.lostGraceMs);
+    expect(s.run('x')).toMatchObject({ status: 'FAILED' });
+  });
+
+  it('early firings of offer, grace and run_timeout timers are armed again too', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.send({ type: 'api.create_run', runId: 'o' });
+    const offerAt = s.run('o').offerExpiresAt;
+    s.now = offerAt - 1;
+    expect(s.send({ type: 'timer.fired', timer: { kind: 'offer', runId: 'o' } }).effects).toEqual([
+      { type: 'schedule_timer', timer: { kind: 'offer', runId: 'o' }, at: offerAt },
+    ]);
+
+    const t = new Sim();
+    t.enroll('r1');
+    t.startRun('t', 'r1', { timeoutMs: 60_000 });
+    const timeoutAt = t.run('t').timeoutAt;
+    t.now = timeoutAt - 1;
+    expect(
+      t.send({ type: 'timer.fired', timer: { kind: 'run_timeout', runId: 't' } }).effects
+    ).toEqual([
+      { type: 'schedule_timer', timer: { kind: 'run_timeout', runId: 't' }, at: timeoutAt },
+    ]);
+
+    const g = new Sim();
+    g.enroll('r1');
+    g.startRun('g', 'r1');
+    g.advance(g.state.config.leaseTtlMs);
+    expect(g.run('g').status).toBe('LOST');
+    const graceAt = g.run('g').lost.graceEndsAt;
+    g.now = graceAt - 1;
+    expect(g.send({ type: 'timer.fired', timer: { kind: 'grace', runId: 'g' } }).effects).toEqual([
+      { type: 'schedule_timer', timer: { kind: 'grace', runId: 'g' }, at: graceAt },
+    ]);
+  });
+});

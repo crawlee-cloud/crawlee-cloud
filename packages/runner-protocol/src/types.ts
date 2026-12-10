@@ -43,6 +43,8 @@ export interface ProtocolConfig {
   unhealthyAfterMs: number;
   offlineAfterMs: number;
   keySwapWindowMs: number;
+  /** How long `ABORTING` / `TIMING_OUT` may last before the run ends anyway. */
+  stopTimeoutMs: number;
 }
 
 export interface RunLease {
@@ -77,6 +79,7 @@ export interface RunRecord {
   lastSeq: number;
   memoryMb: number;
   labels: string[];
+  /** Run timeout in ms, 1..MAX_TIMER_MS; null (or 0 on create, as in Apify) is no limit. */
   timeoutMs: number | null;
   /** Run timeout deadline: set at accept when the run has a timeout. */
   timeoutAt: number | null;
@@ -94,6 +97,11 @@ export interface RunRecord {
   declinedBy: string[];
   lease: RunLease | null;
   lost: RunLost | null;
+  /**
+   * Set when the run starts stopping (`ABORTING` / `TIMING_OUT`): the lease
+   * is never renewed past it, so the stop ends by then whatever the runner says.
+   */
+  stopDeadlineAt: number | null;
   /**
    * Set by the host when the run must not be recovered (for example a
    * spending cap stopped its lease renewal). Renewals are ignored, and a
