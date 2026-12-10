@@ -1,0 +1,477 @@
+/**
+ * Types for the runner protocol v2 server-side state machine.
+ *
+ * Everything here is plain JSON (no Map, Set, Date or class instances), so a
+ * host can persist the state as-is and replay messages against it.
+ */
+
+// ── Run lifecycle ──────────────────────────────────────────────────────────
+
+export type RunStatus =
+  | 'QUEUED'
+  | 'LEASED'
+  | 'STARTING'
+  | 'RUNNING'
+  | 'ABORTING'
+  | 'TIMING_OUT'
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'ABORTED'
+  | 'TIMED_OUT'
+  | 'LOST';
+
+export type TerminalRunStatus = 'SUCCEEDED' | 'FAILED' | 'ABORTED' | 'TIMED_OUT';
+
+/** Run statuses as the Apify API returns them. */
+export type ApifyRunStatus =
+  | 'READY'
+  | 'RUNNING'
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'TIMING-OUT'
+  | 'TIMED-OUT'
+  | 'ABORTING'
+  | 'ABORTED';
+
+/** Statuses a runner may propose for a run it holds. */
+export type RunnerReportedStatus = 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'ABORTED' | 'TIMED_OUT';
+
+export interface ProtocolConfig {
+  offerTimeoutMs: number;
+  leaseTtlMs: number;
+  lostGraceMs: number;
+  unhealthyAfterMs: number;
+  offlineAfterMs: number;
+  keySwapWindowMs: number;
+  /** How long `ABORTING` / `TIMING_OUT` may last before the run ends anyway. */
+  stopTimeoutMs: number;
+}
+
+export interface RunLease {
+  /** Server time the runner accepted the offer. */
+  startedAt: number;
+  /** Server time the lease lapses unless renewed. */
+  expiresAt: number;
+}
+
+export interface RunLost {
+  /** When the lease lapsed (server-computed from the last renewal). */
+  at: number;
+  graceEndsAt: number;
+  /** Status the run had when its lease lapsed; recovery returns to it. */
+  from: 'STARTING' | 'RUNNING';
+}
+
+export interface RunRecord {
+  id: string;
+  status: RunStatus;
+  /** FIFO position for dispatch. */
+  order: number;
+  createdAt: number;
+  /**
+   * Lease epoch, the fencing token. Incremented on every offer. Any runner
+   * message for this run carrying another epoch is rejected.
+   */
+  epoch: number;
+  /** Runner that holds (or was offered) the current epoch. */
+  runnerId: string | null;
+  /** Highest state-change sequence number applied. */
+  lastSeq: number;
+  memoryMb: number;
+  labels: string[];
+  /** Run timeout in ms, 1..MAX_TIMER_MS; null (or 0 on create, as in Apify) is no limit. */
+  timeoutMs: number | null;
+  /** Run timeout deadline: set at accept when the run has a timeout. */
+  timeoutAt: number | null;
+  maxRetriesOnLost: number;
+  attempt: number;
+  retryOf: string | null;
+  retryRunId: string | null;
+  /**
+   * Set when grace expiry emitted `create_retry_run`: the only state in which
+   * an `api.create_run` with `retryOf` this run is accepted. Cleared by it.
+   */
+  retryPending: boolean;
+  offerExpiresAt: number | null;
+  /** Runners that declined or let an offer for this run expire. */
+  declinedBy: string[];
+  lease: RunLease | null;
+  lost: RunLost | null;
+  /**
+   * Set when the run starts stopping (`ABORTING` / `TIMING_OUT`): the lease
+   * is never renewed past it, so the stop ends by then whatever the runner says.
+   */
+  stopDeadlineAt: number | null;
+  /**
+   * Set by the host when the run must not be recovered (for example a
+   * spending cap stopped its lease renewal). Renewals are ignored, and a
+   * reconnect aborts the run instead of recovering it.
+   */
+  unrecoverable: string | null;
+  statusMessage: string | null;
+  finishedAt: number | null;
+}
+
+export type RunnerMode = 'active' | 'draining' | 'drained';
+
+export interface RunnerCapacity {
+  /** Total run slots. */
+  slots: number;
+  /** Total memory for runs, in MB. */
+  memoryMb: number;
+}
+
+export interface KeySwap {
+  at: number;
+  from: string;
+  to: string;
+}
+
+export interface RunnerRecord {
+  id: string;
+  revoked: boolean;
+  mode: RunnerMode;
+  /** Current connection, or null when disconnected. */
+  connectionId: string | null;
+  /** Process instance behind the current connection (from hello). */
+  instanceId: string | null;
+  capacity: RunnerCapacity;
+  labels: string[];
+  lastSeenAt: number | null;
+  offline: boolean;
+  /** Deadline for the OFFLINE check. */
+  offlineCheckAt: number | null;
+  /** Connection replacements between different instances (stolen-key detection). */
+  swaps: KeySwap[];
+}
+
+export interface ProtocolState {
+  version: 1;
+  config: ProtocolConfig;
+  /**
+   * Runs, split into shards by `runShardKey(runId, runShardCount)`, so a
+   * step that writes a run copies one shard rather than every run. Read them
+   * with `getRun` and `listRuns`.
+   */
+  runShards: Record<string, Record<string, RunRecord>>;
+  /** Fixed when the state is created; never change it on a persisted state. */
+  runShardCount: number;
+  /**
+   * Indexes over the runs, kept by the machine so a step doesn't scan every run:
+   * IDs of `QUEUED` runs grouped by requirement class (`requirementClass`:
+   * memory and labels), and IDs of the other unfinished runs (`LEASED`
+   * through `LOST`), each list in `order` (FIFO). Derived data: hosts persist them
+   * with the rest of the state but must never edit the runs behind the
+   * machine's back, or a run missing from its index is never dispatched or
+   * settled.
+   */
+  queued: Record<string, string[]>;
+  active: string[];
+  runners: Record<string, RunnerRecord>;
+  /** Named local queue → owning runner. */
+  namedQueues: Record<string, string>;
+  nextOrder: number;
+}
+
+// ── Timers ─────────────────────────────────────────────────────────────────
+
+export type RunTimerKind = 'offer' | 'lease' | 'grace' | 'run_timeout';
+
+export type TimerRef =
+  | { kind: RunTimerKind; runId: string }
+  | { kind: 'offline'; runnerId: string };
+
+// ── Messages (input) ───────────────────────────────────────────────────────
+
+export interface LeaseClaim {
+  runId: string;
+  epoch: number;
+}
+
+export interface CreateRunMessage {
+  type: 'api.create_run';
+  runId: string;
+  memoryMb?: number;
+  labels?: string[];
+  timeoutMs?: number | null;
+  maxRetriesOnLost?: number;
+  /** Set when the host creates this run as a retry of a lost run. */
+  retryOf?: string;
+  attempt?: number;
+}
+
+export interface AbortRunMessage {
+  type: 'api.abort';
+  runId: string;
+}
+
+/** `PUT /actor-runs/:id` with a status: server-checked, only aborting is allowed. */
+export interface SetStatusMessage {
+  type: 'api.set_status';
+  runId: string;
+  status: string;
+}
+
+export interface DrainMessage {
+  type: 'api.drain';
+  runnerId: string;
+}
+
+export interface ResumeMessage {
+  type: 'api.resume';
+  runnerId: string;
+}
+
+export interface ReleaseQueueMessage {
+  type: 'api.release_queue';
+  queueName: string;
+}
+
+/** The host enrolled (or re-enrolled) a runner key. Clears a revocation. */
+export interface RunnerEnrolledMessage {
+  type: 'host.runner_enrolled';
+  runnerId: string;
+}
+
+/**
+ * Drop finished runs from the state. The machine never forgets a run by
+ * itself, so without this the state (and what the host persists) grows with
+ * history; steps themselves don't scan finished runs. A long-lived host
+ * should send it regularly (it keeps its own run history elsewhere). Runs that finished
+ * at or after `finishedBefore`, unfinished runs, and runs still waiting for
+ * a retry (`retryPending`) are kept. A runner message about a pruned run is
+ * `unknown_run` (kill), as it would be `run_terminal` before.
+ */
+export interface PruneRunsMessage {
+  type: 'host.prune_runs';
+  finishedBefore: number;
+  /**
+   * Also drop runs still waiting for a retry, so a retry the host never
+   * minted (a lost `create_retry_run` effect) can't pin its run forever.
+   * The retry can't be linked afterwards (`invalid_retry`).
+   */
+  includePendingRetries?: boolean;
+}
+
+export interface MarkUnrecoverableMessage {
+  type: 'host.mark_unrecoverable';
+  runId: string;
+  reason: string;
+}
+
+/** Sent by the host after the runner signed the nonce (auth is the host's job). */
+export interface RunnerHelloMessage {
+  type: 'runner.hello';
+  runnerId: string;
+  connectionId: string;
+  /** Random per runner process; tells a reconnect from a second machine. */
+  instanceId: string;
+  capacity: RunnerCapacity;
+  labels: string[];
+  leases: LeaseClaim[];
+}
+
+/** For hosts that route pings through the machine. Hosts that answer pings with an auto-response pass observed pings instead. */
+export interface RunnerPingMessage {
+  type: 'runner.ping';
+  runnerId: string;
+  connectionId: string;
+}
+
+export interface RunnerMetricsMessage {
+  type: 'runner.metrics';
+  runnerId: string;
+  connectionId: string;
+  capacity?: RunnerCapacity;
+  leases: LeaseClaim[];
+}
+
+export interface RunnerAcceptMessage {
+  type: 'runner.accept';
+  runnerId: string;
+  connectionId: string;
+  runId: string;
+  epoch: number;
+}
+
+export interface RunnerDeclineMessage {
+  type: 'runner.decline';
+  runnerId: string;
+  connectionId: string;
+  runId: string;
+  epoch: number;
+}
+
+export interface RunnerRunStatusMessage {
+  type: 'runner.run_status';
+  runnerId: string;
+  connectionId: string;
+  runId: string;
+  epoch: number;
+  seq: number;
+  status: RunnerReportedStatus;
+  statusMessage?: string;
+  /** Runner clock. Recorded nowhere: lease bounds use server time only. */
+  reportedAt?: number;
+}
+
+export interface RunnerDrainedMessage {
+  type: 'runner.drained';
+  runnerId: string;
+  connectionId: string;
+}
+
+export interface RunnerQueueOpenMessage {
+  type: 'runner.queue_open';
+  runnerId: string;
+  connectionId: string;
+  runId: string;
+  epoch: number;
+  queueName: string;
+}
+
+export interface RunnerDisconnectedMessage {
+  type: 'runner.disconnected';
+  runnerId: string;
+  connectionId: string;
+}
+
+export interface TimerFiredMessage {
+  type: 'timer.fired';
+  timer: TimerRef;
+}
+
+export type Message =
+  | CreateRunMessage
+  | AbortRunMessage
+  | SetStatusMessage
+  | DrainMessage
+  | ResumeMessage
+  | ReleaseQueueMessage
+  | RunnerEnrolledMessage
+  | MarkUnrecoverableMessage
+  | PruneRunsMessage
+  | RunnerHelloMessage
+  | RunnerPingMessage
+  | RunnerMetricsMessage
+  | RunnerAcceptMessage
+  | RunnerDeclineMessage
+  | RunnerRunStatusMessage
+  | RunnerDrainedMessage
+  | RunnerQueueOpenMessage
+  | RunnerDisconnectedMessage
+  | TimerFiredMessage;
+
+export type MessageType = Message['type'];
+
+/**
+ * Facts the host observed outside the machine. An edge host may answer pings
+ * with an auto-response and reads the last ping time when it wakes; it passes
+ * it here instead of writing it into the state.
+ */
+export interface Observations {
+  /** runnerId → server time of the last ping seen on its current socket. */
+  lastPingAt?: Record<string, number>;
+}
+
+// ── Effects (output) ───────────────────────────────────────────────────────
+
+/** Messages the control plane sends to a runner. */
+export type ServerMessage =
+  | { type: 'offer'; runId: string; epoch: number; leaseTtlMs: number }
+  | { type: 'lease_revoked'; runId: string; epoch: number; reason: string }
+  | { type: 'abort'; runId: string; epoch: number; reason: 'user' | 'timeout' }
+  | { type: 'ack'; runId: string; seq: number }
+  | { type: 'queue_opened'; runId: string; queueName: string }
+  | { type: 'drain' }
+  | { type: 'resume' };
+
+export type ServerMessageType = ServerMessage['type'];
+
+export type WebhookEventType =
+  | 'ACTOR.RUN.CREATED'
+  | 'ACTOR.RUN.SUCCEEDED'
+  | 'ACTOR.RUN.FAILED'
+  | 'ACTOR.RUN.ABORTED'
+  | 'ACTOR.RUN.TIMED_OUT';
+
+export type RunnerStatusChange =
+  | 'online'
+  | 'offline'
+  | 'draining'
+  | 'drained'
+  | 'active'
+  | 'revoked';
+
+export type Effect =
+  | { type: 'send'; runnerId: string; connectionId: string; message: ServerMessage }
+  | { type: 'close_socket'; runnerId: string; connectionId: string; reason: string }
+  | { type: 'schedule_timer'; timer: TimerRef; at: number }
+  | { type: 'cancel_timer'; timer: TimerRef }
+  | {
+      type: 'run_status_changed';
+      runId: string;
+      from: RunStatus;
+      to: RunStatus;
+      at: number;
+      apifyStatus: ApifyRunStatus;
+    }
+  | { type: 'emit_webhook'; eventId: string; eventType: WebhookEventType; runId: string }
+  | { type: 'lease_started'; runId: string; runnerId: string; epoch: number; at: number }
+  | {
+      type: 'lease_ended';
+      runId: string;
+      runnerId: string;
+      epoch: number;
+      startedAt: number;
+      at: number;
+      reason: string;
+    }
+  | { type: 'create_retry_run'; fromRunId: string; attempt: number }
+  | { type: 'runner_status_changed'; runnerId: string; status: RunnerStatusChange }
+  | { type: 'alert'; kind: 'runner_offline' | 'key_revoked'; runnerId: string }
+  | { type: 'revoke_key'; runnerId: string; reason: string };
+
+export type EffectType = Effect['type'];
+
+// ── Rejections ─────────────────────────────────────────────────────────────
+
+export type RejectionCode =
+  | 'invalid_message'
+  | 'unknown_run'
+  | 'unknown_runner'
+  | 'duplicate_run'
+  | 'invalid_retry'
+  | 'runner_revoked'
+  | 'stale_connection'
+  | 'stale_epoch'
+  | 'not_lease_holder'
+  | 'run_terminal'
+  | 'illegal_transition'
+  | 'offer_not_pending'
+  | 'not_draining'
+  | 'leases_active'
+  | 'queue_owned_by_other_runner'
+  | 'internal_error';
+
+export interface Rejection {
+  code: RejectionCode;
+  message: string;
+  runId?: string;
+  runnerId?: string;
+  from?: RunStatus;
+  to?: string;
+}
+
+export interface StepResult {
+  state: ProtocolState;
+  effects: Effect[];
+  /**
+   * Set when the message was refused. Effects may still be present (e.g. kill
+   * a stale container), and so may state changes (due deadlines; the abort of
+   * an unrecoverable LOST run): always commit `state` and apply `effects`.
+   */
+  rejection?: Rejection;
+  /** Set when the message was an already-applied state change (replay); acked, nothing else. */
+  duplicate?: true;
+}
