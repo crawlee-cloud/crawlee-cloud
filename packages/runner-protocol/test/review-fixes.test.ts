@@ -197,3 +197,51 @@ describe('mark_unrecoverable before a container exists', () => {
     expect(s.accept('l1', 'r1', epoch).rejection?.code).toBe('run_terminal');
   });
 });
+
+describe('hello', () => {
+  it('sends resume to an active runner whose resume was dropped', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.send({ type: 'api.drain', runnerId: 'r1' });
+    s.send({ type: 'runner.disconnected', runnerId: 'r1', connectionId: s.conn('r1') });
+    s.send({ type: 'api.resume', runnerId: 'r1' });
+    const m = s.mark();
+    s.hello('r1', { conn: 'c2' });
+    expect(s.state.runners.r1.mode).toBe('active');
+    expect(s.sent('r1', 'resume', m)).toHaveLength(1);
+    expect(s.sent('r1', 'drain', m)).toHaveLength(0);
+  });
+
+  it('sends drain to a drained runner', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.send({ type: 'api.drain', runnerId: 'r1' });
+    s.send({ type: 'runner.drained', runnerId: 'r1', connectionId: s.conn('r1') });
+    expect(s.state.runners.r1.mode).toBe('drained');
+    const m = s.mark();
+    s.hello('r1', { conn: 'c2' });
+    expect(s.sent('r1', 'drain', m)).toHaveLength(1);
+  });
+
+  it('withdraws offers sent on a replaced connection and re-offers at once', () => {
+    const s = new Sim();
+    s.enroll('r1', { conn: 'c1', slots: 4 });
+    s.send({ type: 'api.create_run', runId: 'x' });
+    expect(s.run('x')).toMatchObject({ status: 'LEASED', runnerId: 'r1', epoch: 1 });
+    s.enroll('r2', { slots: 1 });
+    const m = s.mark();
+    s.hello('r1', { conn: 'c2', slots: 4 });
+    // Withdrawn on the new socket, not counted as a decline, offered again.
+    expect(s.of('send', m).filter((e) => e.message.type === 'lease_revoked')).toMatchObject([
+      { runnerId: 'r1', connectionId: 'c2', message: { runId: 'x', epoch: 1, reason: 'replaced' } },
+    ]);
+    expect(s.run('x')).toMatchObject({
+      status: 'LEASED',
+      runnerId: 'r1',
+      epoch: 2,
+      declinedBy: [],
+    });
+    s.send({ type: 'runner.disconnected', runnerId: 'r1', connectionId: 'c1' });
+    expect(s.accept('x', 'r1', 2).rejection).toBeUndefined();
+  });
+});

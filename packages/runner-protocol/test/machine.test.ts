@@ -496,8 +496,9 @@ describe('drain', () => {
     sim.send({ type: 'runner.drained', runnerId: 'r1', connectionId: 'r1-c1' });
     expect(sim.state.runners.r1.mode).toBe('drained');
     expect(runnerHealth(sim.state.runners.r1, sim.now, DEFAULT_CONFIG)).toBe('DRAINED');
+    const m = sim.mark();
     sim.send({ type: 'api.resume', runnerId: 'r1' });
-    expect(sim.sent('r1', 'resume')).toHaveLength(1);
+    expect(sim.sent('r1', 'resume', m)).toHaveLength(1);
     expect(sim.run('run2').runnerId).toBe('r1');
   });
 

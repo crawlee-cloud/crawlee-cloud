@@ -798,7 +798,8 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   }
   const r = tx.mutRunner(m.runnerId);
   const wasAway = r.connectionId === null || r.offline;
-  if (r.connectionId !== null && r.connectionId !== m.connectionId) {
+  const replaced = r.connectionId !== null && r.connectionId !== m.connectionId;
+  if (replaced) {
     // A new signed connection replaces the old one (the common case is a
     // network flap where the old socket looks open long after it died).
     tx.emit({
@@ -840,7 +841,13 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   r.offline = false;
   if (wasAway) tx.emit({ type: 'runner_status_changed', runnerId: r.id, status: 'online' });
   rescheduleOffline(tx, r);
-  if (r.mode === 'draining') tx.sendToRunner(r.id, { type: 'drain' });
+  // Offers sent on the replaced socket: the old socket's disconnect will be
+  // ignored as stale, so withdraw them here (to the new socket) rather than
+  // let each wait out its timeout and count as a decline.
+  if (replaced) withdrawOffersTo(tx, r.id, 'replaced');
+  // The current mode, every time: a drain or resume sent while the runner had
+  // no socket was dropped, and a runner may keep its mode across reconnects.
+  tx.sendToRunner(r.id, { type: r.mode === 'active' ? 'resume' : 'drain' });
   processClaims(tx, r.id, m.connectionId, m.leases, true);
   return {};
 }
