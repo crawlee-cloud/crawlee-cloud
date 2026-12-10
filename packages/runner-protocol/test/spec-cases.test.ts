@@ -13,6 +13,7 @@ import {
   parseServerMessage,
   toApifyStatus,
   UPDATE_HEALTH_DEADLINE_MS,
+  getRun,
 } from '../src/index.js';
 import { Sim } from './sim.js';
 
@@ -164,7 +165,7 @@ const cases: Array<[string, () => void]> = [
       expect(sim.run('run1')).toMatchObject({ status: 'LEASED', runnerId: 'r2', epoch: 2 });
       sim.accept('run1', 'r2', 2);
       sim.report('run1', 'r2', 2, 1, 'RUNNING');
-      const before = sim.state.runs.run1;
+      const before = getRun(sim.state, 'run1');
 
       // r1 accepts late, then (having started a container anyway) reports.
       const m = sim.mark();
@@ -181,7 +182,7 @@ const cases: Array<[string, () => void]> = [
         { type: 'lease_revoked', runId: 'run1', epoch: 1, reason: 'stale_epoch' },
         { type: 'lease_revoked', runId: 'run1', epoch: 1, reason: 'stale_epoch' },
       ]);
-      expect(sim.state.runs.run1).toBe(before);
+      expect(getRun(sim.state, 'run1')).toBe(before);
       expect(sim.run('run1')).toMatchObject({ status: 'RUNNING', runnerId: 'r2', epoch: 2 });
     },
   ],

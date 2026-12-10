@@ -14,6 +14,10 @@ import {
   type ProtocolState,
   type RunRecord,
   type TimerRef,
+  getRun,
+  listRuns,
+  runShardKey,
+  requirementClass,
 } from '../src/index.js';
 
 // Written out here on purpose, not imported from src: the test checks the
@@ -120,7 +124,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
   const leaseEnded = new Map<string, number>();
 
   const epochFor = (runId: string): number => {
-    const e = state.runs[runId]?.epoch ?? 0;
+    const e = getRun(state, runId)?.epoch ?? 0;
     return chance(0.75) ? e : Math.max(0, e + pick([-2, -1, 1]));
   };
   const runnerFields = () => {
@@ -133,7 +137,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
   };
   /** A message as a well-behaved holder of `runId` would send it. */
   const holder = (runId: string) => {
-    const run = state.runs[runId];
+    const run = getRun(state, runId);
     const runnerId = run?.runnerId;
     const connectionId = runnerId ? state.runners[runnerId]?.connectionId : null;
     if (!run || !runnerId || !connectionId) return null;
@@ -317,14 +321,31 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
     // Plain JSON in, plain JSON out (checked on a sample: it's the slow part).
     if (chance(0.1)) expect(JSON.parse(JSON.stringify(next)), where()).toEqual(next);
 
+    // Every run sits in its own shard, and no shard is empty.
+    for (const [key, shard] of Object.entries(next.runShards)) {
+      check(Object.keys(shard).length > 0, () => `${where()}: empty shard ${key}`);
+      for (const id of Object.keys(shard)) {
+        check(
+          runShardKey(id, next.runShardCount) === key,
+          () => `${where()}: run ${id} in shard ${key}`
+        );
+      }
+    }
     // The indexes are exactly what the statuses say, in order, no duplicates.
     const derive = (pick: (st: string) => boolean) =>
-      Object.values(next.runs)
+      listRuns(next)
         .filter((r) => pick(r.status))
         .sort((a, b) => a.order - b.order)
         .map((r) => r.id);
+    const queuedByClass: Record<string, string[]> = {};
+    for (const id of derive((st) => st === 'QUEUED')) {
+      const cls = requirementClass(getRun(next, id));
+      (queuedByClass[cls] ??= []).push(id);
+    }
+    const sortedEntries = (o: Record<string, string[]>) =>
+      JSON.stringify(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1)));
     check(
-      JSON.stringify(next.queued) === JSON.stringify(derive((st) => st === 'QUEUED')),
+      sortedEntries(next.queued) === sortedEntries(queuedByClass),
       () => `${where()}: queued index ${JSON.stringify(next.queued)}`
     );
     check(
@@ -333,8 +354,8 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
       () => `${where()}: active index ${JSON.stringify(next.active)}`
     );
 
-    for (const [id, before] of Object.entries(prev.runs)) {
-      const after = next.runs[id];
+    for (const [id, before] of listRuns(prev).map((r) => [r.id, r] as const)) {
+      const after = getRun(next, id);
       if (after === undefined && message.type === 'host.prune_runs') {
         // Only finished runs that aren't waiting for a retry may be pruned.
         check(
@@ -348,19 +369,19 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
         continue;
       }
       check(after !== undefined, () => `${where()}: run ${id} vanished`);
-      check(after!.epoch >= before.epoch, () => `${where()}: epoch of ${id} decreased`);
+      check(after.epoch >= before.epoch, () => `${where()}: epoch of ${id} decreased`);
       if (TERMINAL.has(before.status)) {
         check(
-          after!.status === before.status,
+          after.status === before.status,
           () => `${where()}: terminal ${id} left ${before.status}`
         );
         check(
-          after!.finishedAt === before.finishedAt,
+          after.finishedAt === before.finishedAt,
           () => `${where()}: finishedAt of ${id} changed`
         );
       }
     }
-    for (const run of Object.values(next.runs)) checkRun(run, where);
+    for (const run of listRuns(next)) checkRun(run, where);
     for (const r of Object.values(next.runners)) {
       // A live runner always has an armed offline deadline.
       if (r.connectionId !== null && !r.offline && !r.revoked) {
@@ -420,7 +441,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
     );
     for (const runnerId of offeredTo) {
       const r = next.runners[runnerId]!;
-      const used = Object.values(next.runs).filter(
+      const used = listRuns(next).filter(
         (run) => run.runnerId === runnerId && SLOT_USING.has(run.status)
       );
       let memory = 0;
@@ -432,7 +453,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
       );
     }
     // No run timer is left pending once a run is terminal.
-    for (const run of Object.values(next.runs)) {
+    for (const run of listRuns(next)) {
       if (!TERMINAL.has(run.status)) continue;
       for (const kind of ['offer', 'lease', 'grace', 'run_timeout'] as const) {
         check(
@@ -463,7 +484,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
   }
 
   // Terminal webhook iff terminal status, for every run.
-  for (const run of Object.values(state.runs)) {
+  for (const run of listRuns(state)) {
     expect(terminalEvents.get(run.id) ?? 0, `seed ${seed}: run ${run.id}`).toBe(
       TERMINAL.has(run.status) ? 1 : 0
     );

@@ -7,6 +7,10 @@ import {
   parseServerMessage,
   step,
   validateMessage,
+  getRun,
+  listRuns,
+  runShardKey,
+  listQueued,
 } from '../src/index.js';
 import { Sim } from './sim.js';
 
@@ -448,20 +452,24 @@ describe('host.prune_runs', () => {
     }
     expect(s.run('lost')).toMatchObject({ status: 'FAILED', retryPending: true });
     s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
-    expect(Object.keys(s.state.runs).sort()).toEqual(['live', 'lost']);
+    expect(
+      listRuns(s.state)
+        .map((r) => r.id)
+        .sort()
+    ).toEqual(['live', 'lost']);
     // Asked explicitly, a retry that was never minted stops pinning its run.
     const r = step(
       s.state,
       { type: 'host.prune_runs', finishedBefore: s.now + 1, includePendingRetries: true },
       s.now
     );
-    expect(Object.keys(r.state.runs)).toEqual(['live']);
+    expect(listRuns(r.state).map((x) => x.id)).toEqual(['live']);
     // A late message about a pruned run still kills the container.
     expect(s.report('done', 'r1', e, 3, 'FAILED').rejection?.code).toBe('unknown_run');
     // The retry still links, and the original can go once it has.
     s.send({ type: 'api.create_run', runId: 'lost2', retryOf: 'lost', attempt: 1 });
     s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
-    expect(s.state.runs.lost).toBeUndefined();
+    expect(getRun(s.state, 'lost')).toBeUndefined();
   });
 
   it('keeps runs that finished at or after the cutoff, and is a no-op otherwise', () => {
@@ -470,7 +478,7 @@ describe('host.prune_runs', () => {
     s.send({ type: 'api.abort', runId: 'q' });
     const before = s.state;
     expect(s.send({ type: 'host.prune_runs', finishedBefore: s.now }).state).toBe(before);
-    expect(s.state.runs.q).toBeDefined();
+    expect(getRun(s.state, 'q')).toBeDefined();
   });
 });
 
@@ -479,7 +487,7 @@ describe('run indexes', () => {
     const s = new Sim();
     s.enroll('r1', { slots: 1 });
     for (const id of ['a', 'b', 'c']) s.send({ type: 'api.create_run', runId: id });
-    expect(s.state.queued).toEqual(['b', 'c']);
+    expect(listQueued(s.state)).toEqual(['b', 'c']);
     expect(s.state.active).toEqual(['a']);
     s.send({
       type: 'runner.decline',
@@ -489,14 +497,14 @@ describe('run indexes', () => {
       epoch: 1,
     });
     // a is back in front of b and c; with only r1 (who declined it), b is offered.
-    expect(s.state.queued).toEqual(['a', 'c']);
+    expect(listQueued(s.state)).toEqual(['a', 'c']);
     expect(s.run('b').status).toBe('LEASED');
     // b's offer expires and b goes back before c; a (declines reset) is offered.
     s.advance(s.state.config.offerTimeoutMs);
     expect(s.run('a').status).toBe('LEASED');
-    expect(s.state.queued).toEqual(['b', 'c']);
-    expect(s.state.queued).toEqual(
-      Object.values(s.state.runs)
+    expect(listQueued(s.state)).toEqual(['b', 'c']);
+    expect(listQueued(s.state)).toEqual(
+      listRuns(s.state)
         .filter((r) => r.status === 'QUEUED')
         .sort((x, y) => x.order - y.order)
         .map((r) => r.id)
@@ -512,9 +520,74 @@ describe('run indexes', () => {
     // A metrics step with nothing to place leaves runs and indexes untouched.
     s.metrics('r1', [{ runId: 'a', epoch: e }]);
     expect(s.state.queued).toBe(before.queued);
-    expect(s.state.runs.q0).toBe(before.runs.q0);
+    expect(getRun(s.state, 'q0')).toBe(getRun(before, 'q0'));
     s.report('a', 'r1', e, 2, 'SUCCEEDED');
     expect(s.state.active).toEqual(['q0']);
-    expect(s.state.queued).toHaveLength(49);
+    expect(listQueued(s.state)).toHaveLength(49);
+  });
+});
+
+describe('run shards', () => {
+  it('shard keys are pinned (persisted states depend on them)', () => {
+    // FNV-1a 32-bit: "a" → 0xe40c292c.
+    expect(['a', 'run1', 'xYz-_9', 'é'].map((id) => runShardKey(id, 256))).toEqual([
+      '44',
+      '33',
+      '243',
+      '68',
+    ]);
+    expect(runShardKey('a', 1)).toBe('0');
+  });
+
+  it('a write copies only the shard it touches', () => {
+    const s = new Sim();
+    for (let i = 0; i < 2000; i++) s.send({ type: 'api.create_run', runId: 'q' + i });
+    const before = s.state;
+    s.send({ type: 'api.abort', runId: 'q7' });
+    const touched = runShardKey('q7', before.runShardCount);
+    const keys = Object.keys(before.runShards);
+    expect(keys.length).toBeGreaterThan(200);
+    for (const k of keys) {
+      if (k === touched) expect(s.state.runShards[k]).not.toBe(before.runShards[k]);
+      else expect(s.state.runShards[k]).toBe(before.runShards[k]);
+    }
+    expect(before.runShards[touched].q7.status).toBe('QUEUED'); // input not mutated
+    expect(getRun(s.state, 'q7').status).toBe('ABORTED');
+  });
+
+  it('pruning drops shards that become empty', () => {
+    const s = new Sim();
+    s.send({ type: 'api.create_run', runId: 'only' });
+    s.send({ type: 'api.abort', runId: 'only' });
+    expect(Object.keys(s.state.runShards)).toEqual([runShardKey('only', s.state.runShardCount)]);
+    s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
+    expect(s.state.runShards).toEqual({});
+    expect(listRuns(s.state)).toEqual([]);
+  });
+});
+
+describe('dispatch by requirement class', () => {
+  it('offers the oldest run that fits, across classes, in FIFO order', () => {
+    const s = new Sim();
+    s.enroll('plain', { slots: 2, labels: [] });
+    // Fill plain so everything below queues first.
+    s.startRun('f1', 'plain');
+    s.startRun('f2', 'plain');
+    s.send({ type: 'api.create_run', runId: 'b1', labels: ['browser'] });
+    s.send({ type: 'api.create_run', runId: 'p1' });
+    s.send({ type: 'api.create_run', runId: 'b2', labels: ['browser'] });
+    s.send({ type: 'api.create_run', runId: 'big', memoryMb: 999_999 });
+    s.send({ type: 'api.create_run', runId: 'p2' });
+    expect(Object.keys(s.state.queued)).toHaveLength(3);
+    expect(listQueued(s.state)).toEqual(['b1', 'p1', 'b2', 'big', 'p2']);
+    // A browser runner with one slot takes b1 (oldest browser run), not b2.
+    s.enroll('chrome', { slots: 1, labels: ['browser'] });
+    expect(s.run('b1')).toMatchObject({ status: 'LEASED', runnerId: 'chrome' });
+    // plain frees both slots: p1 then p2 (big never fits, b2 needs the label).
+    s.report('f1', 'plain', s.run('f1').epoch, 2, 'SUCCEEDED');
+    s.report('f2', 'plain', s.run('f2').epoch, 2, 'SUCCEEDED');
+    expect(s.run('p1')).toMatchObject({ status: 'LEASED', runnerId: 'plain' });
+    expect(s.run('p2')).toMatchObject({ status: 'LEASED', runnerId: 'plain' });
+    expect(listQueued(s.state)).toEqual(['b2', 'big']);
   });
 });

@@ -5,6 +5,7 @@
  */
 import {
   createState,
+  getRun,
   step,
   timerKey,
   type Effect,
@@ -98,7 +99,7 @@ export class Sim {
   }
 
   run(id: string): RunRecord {
-    const r = this.state.runs[id];
+    const r = getRun(this.state, id);
     if (!r) throw new Error(`no run ${id}`);
     return r;
   }

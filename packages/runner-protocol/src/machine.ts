@@ -8,6 +8,7 @@ import {
   UNHEALTHY_AFTER_MS,
 } from './constants.js';
 import { lastSignOfLife } from './health.js';
+import { DEFAULT_RUN_SHARD_COUNT, runShardIndex } from './runs.js';
 import { canTransition, isTerminal, SLOT_USING_STATUSES } from './transitions.js';
 import type {
   Effect,
@@ -42,8 +43,9 @@ export function createState(config: Partial<ProtocolConfig> = {}): ProtocolState
   return {
     version: 1,
     config: { ...DEFAULT_CONFIG, ...config },
-    runs: {},
-    queued: [],
+    runShards: {},
+    runShardCount: DEFAULT_RUN_SHARD_COUNT,
+    queued: {},
     active: [],
     runners: {},
     namedQueues: {},
@@ -76,6 +78,15 @@ function indexFor(status: RunStatus): IndexName | null {
   return isTerminal(status) ? null : 'active';
 }
 
+/**
+ * Requirement class of a run: runs with the same memory and labels fit the
+ * same runners. The queue is grouped by it so dispatch looks at one run per
+ * class rather than every queued run.
+ */
+export function requirementClass(run: Pick<RunRecord, 'memoryMb' | 'labels'>): string {
+  return JSON.stringify([run.memoryMb, [...new Set(run.labels)].sort()]);
+}
+
 interface Outcome {
   rejection?: Rejection;
   duplicate?: true;
@@ -93,12 +104,17 @@ const reject = (code: RejectionCode, message: string, extra: Partial<Rejection> 
 class Tx {
   readonly effects: Effect[] = [];
   readonly config: ProtocolConfig;
-  private runs: Record<string, RunRecord>;
+  private shards: Record<string, Record<string, RunRecord>>;
+  private shardsCopied = false;
+  private readonly ownShards = new Set<number>();
   private runners: Record<string, RunnerRecord>;
   private queues: Record<string, string>;
   private nextOrder: number;
-  private readonly index: Record<IndexName, string[]>;
-  private readonly ownIndex: Record<IndexName, boolean> = { queued: false, active: false };
+  private active: string[];
+  private ownActive = false;
+  private queued: Record<string, string[]>;
+  private queuedCopied = false;
+  private readonly ownQueued = new Set<string>();
   private readonly ownRuns = new Set<string>();
   private readonly ownRunners = new Set<string>();
   private changed = false;
@@ -109,64 +125,118 @@ class Tx {
     readonly pings: Record<string, number>
   ) {
     this.config = base.config;
-    this.runs = base.runs;
+    this.shards = base.runShards;
     this.runners = base.runners;
     this.queues = base.namedQueues;
     this.nextOrder = base.nextOrder;
-    this.index = { queued: base.queued, active: base.active };
+    this.active = base.active;
+    this.queued = base.queued;
   }
 
   // ── records ──────────────────────────────────────────────────────────
 
+  private shardKey(id: string): number {
+    return runShardIndex(id, this.base.runShardCount);
+  }
+
   run(id: string): RunRecord | undefined {
-    return has(this.runs, id) ? this.runs[id] : undefined;
+    // Shard keys are integers: no inherited property can answer for one.
+    const shard = this.shards[this.shardKey(id)];
+    return shard !== undefined && has(shard, id) ? shard[id] : undefined;
+  }
+
+  /** The shard holding `id`, copied (with the shard map) on first write. */
+  private writableShard(id: string): Record<string, RunRecord> {
+    const key = this.shardKey(id);
+    if (!this.shardsCopied) {
+      this.shards = { ...this.shards };
+      this.shardsCopied = true;
+    }
+    if (!this.ownShards.has(key)) {
+      const current = this.shards[key];
+      this.shards[key] = current !== undefined ? { ...current } : {};
+      this.ownShards.add(key);
+    }
+    this.changed = true;
+    return this.shards[key]!;
   }
 
   runner(id: string): RunnerRecord | undefined {
     return has(this.runners, id) ? this.runners[id] : undefined;
   }
 
+  /** Every run: a full scan, for rare host messages only (prune). */
   allRuns(): RunRecord[] {
-    return Object.values(this.runs);
+    const out: RunRecord[] = [];
+    for (const shard of Object.values(this.shards)) out.push(...Object.values(shard));
+    return out;
   }
 
-  /** QUEUED run IDs, FIFO. Copy before a loop that changes run statuses. */
-  queuedIds(): readonly string[] {
-    return this.index.queued;
+  /** Requirement classes with queued runs. */
+  queuedClasses(): string[] {
+    return Object.keys(this.queued);
+  }
+
+  /** QUEUED run IDs of one class, FIFO (live: re-read after a status change). */
+  queuedIn(cls: string): readonly string[] {
+    return has(this.queued, cls) ? this.queued[cls]! : [];
   }
 
   /** Unfinished non-QUEUED run IDs (LEASED … LOST), in order. Copy before mutating loops. */
   activeIds(): readonly string[] {
-    return this.index.active;
+    return this.active;
   }
 
-  private writableIndex(name: IndexName): string[] {
-    if (!this.ownIndex[name]) {
-      this.index[name] = [...this.index[name]];
-      this.ownIndex[name] = true;
-      this.changed = true;
+  private writableList(name: IndexName, run: RunRecord): string[] {
+    this.changed = true;
+    if (name === 'active') {
+      if (!this.ownActive) {
+        this.active = [...this.active];
+        this.ownActive = true;
+      }
+      return this.active;
     }
-    return this.index[name];
+    const cls = requirementClass(run);
+    if (!this.queuedCopied) {
+      this.queued = { ...this.queued };
+      this.queuedCopied = true;
+    }
+    if (!this.ownQueued.has(cls)) {
+      this.queued[cls] = has(this.queued, cls) ? [...this.queued[cls]!] : [];
+      this.ownQueued.add(cls);
+    }
+    return this.queued[cls]!;
   }
 
   /** Insert keeping `order` (a withdrawn offer goes back to its FIFO place). */
   private indexInsert(name: IndexName, run: RunRecord): void {
-    const ids = this.writableIndex(name);
+    const ids = this.writableList(name, run);
+    // New runs always come last: skip the search.
+    const last = ids.length > 0 ? this.run(ids[ids.length - 1]!)! : undefined;
+    if (last === undefined || last.order < run.order) {
+      ids.push(run.id);
+      return;
+    }
     let lo = 0;
     let hi = ids.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (this.runs[ids[mid]!]!.order < run.order) lo = mid + 1;
+      if (this.run(ids[mid]!)!.order < run.order) lo = mid + 1;
       else hi = mid;
     }
     ids.splice(lo, 0, run.id);
   }
 
-  private indexRemove(name: IndexName, id: string): void {
-    const ids = this.writableIndex(name);
-    const i = ids.indexOf(id);
-    if (i === -1) throw new InvariantError(`run ${id} missing from the ${name} index`);
+  private indexRemove(name: IndexName, run: RunRecord): void {
+    const ids = this.writableList(name, run);
+    const i = ids.indexOf(run.id);
+    if (i === -1) throw new InvariantError(`run ${run.id} missing from the ${name} index`);
     ids.splice(i, 1);
+    if (name === 'queued' && ids.length === 0) {
+      const cls = requirementClass(run);
+      delete this.queued[cls];
+      this.ownQueued.delete(cls);
+    }
   }
 
   allRunners(): RunnerRecord[] {
@@ -175,14 +245,12 @@ class Tx {
 
   mutRun(id: string): RunRecord {
     if (!this.ownRuns.has(id)) {
-      if (this.runs === this.base.runs) this.runs = { ...this.base.runs };
-      const current = this.runs[id];
+      const current = this.run(id);
       if (!current) throw new InvariantError(`no run ${id}`);
-      this.runs[id] = { ...current };
+      this.writableShard(id)[id] = { ...current };
       this.ownRuns.add(id);
-      this.changed = true;
     }
-    return this.runs[id]!;
+    return this.run(id)!;
   }
 
   mutRunner(id: string): RunnerRecord {
@@ -198,10 +266,8 @@ class Tx {
   }
 
   addRun(run: RunRecord): void {
-    if (this.runs === this.base.runs) this.runs = { ...this.base.runs };
-    this.runs[run.id] = run;
+    this.writableShard(run.id)[run.id] = run;
     this.ownRuns.add(run.id);
-    this.changed = true;
     const name = indexFor(run.status);
     if (name) this.indexInsert(name, run);
   }
@@ -209,9 +275,15 @@ class Tx {
   deleteRun(id: string): void {
     const run = this.run(id);
     const name = run ? indexFor(run.status) : null;
-    if (name) this.indexRemove(name, id);
-    if (this.runs === this.base.runs) this.runs = { ...this.base.runs };
-    delete this.runs[id];
+    if (run && name) this.indexRemove(name, run);
+    const shard = this.writableShard(id);
+    delete shard[id];
+    // Keep the state minimal: drop a shard once it's empty.
+    if (Object.keys(shard).length === 0) {
+      const key = this.shardKey(id);
+      delete this.shards[key];
+      this.ownShards.delete(key);
+    }
     this.ownRuns.delete(id);
     this.changed = true;
   }
@@ -244,9 +316,9 @@ class Tx {
     if (!this.changed) return this.base;
     return {
       ...this.base,
-      runs: this.runs,
-      queued: this.index.queued,
-      active: this.index.active,
+      runShards: this.shards,
+      queued: this.queued,
+      active: this.active,
       runners: this.runners,
       namedQueues: this.queues,
       nextOrder: this.nextOrder,
@@ -285,7 +357,7 @@ class Tx {
     const fromIndex = indexFor(from);
     const toIndex = indexFor(to);
     if (fromIndex !== toIndex) {
-      if (fromIndex) this.indexRemove(fromIndex, run.id);
+      if (fromIndex) this.indexRemove(fromIndex, run);
       if (toIndex) this.indexInsert(toIndex, run);
     }
     this.emit({
@@ -1269,11 +1341,15 @@ function reviveFromPings(tx: Tx): void {
 // ── dispatch ───────────────────────────────────────────────────────────────
 
 /**
- * Offer queued runs (FIFO) to eligible runners. Runs only when a run is
- * queued, so a metrics message with nothing to place costs one scan.
+ * Offer queued runs (FIFO) to eligible runners: repeatedly, the oldest queued
+ * run that fits a runner with a free slot. Runs of one requirement class fit
+ * the same runners, and usage only grows during a pass, so only the head of
+ * each class is looked at, and a class that fits nothing is done for the pass.
+ * Cost: O(classes) per offer, not O(queued runs).
  */
 function dispatch(tx: Tx): void {
-  if (tx.queuedIds().length === 0) return;
+  const classes = tx.queuedClasses();
+  if (classes.length === 0) return;
 
   const usage = new Map<string, { slots: number; memoryMb: number }>();
   for (const id of tx.activeIds()) {
@@ -1291,15 +1367,9 @@ function dispatch(tx: Tx): void {
     return last !== null && tx.now - last < tx.config.unhealthyAfterMs;
   });
   if (runners.length === 0) return;
-  // No free slot anywhere: nothing can be offered, so don't walk the queue.
-  // (A free slot that fits nothing still walks it: a later run may fit.)
   const anyFree = () => runners.some((r) => (usage.get(r.id)?.slots ?? 0) < r.capacity.slots);
-  if (!anyFree()) return;
-
-  // Copy: offering moves runs out of the queue index.
-  for (const id of [...tx.queuedIds()]) {
-    const q = tx.run(id)!;
-    const fits = runners.filter((r) => {
+  const fitting = (q: RunRecord) =>
+    runners.filter((r) => {
       const u = usage.get(r.id) ?? { slots: 0, memoryMb: 0 };
       return (
         u.slots < r.capacity.slots &&
@@ -1307,7 +1377,29 @@ function dispatch(tx: Tx): void {
         q.labels.every((l) => r.labels.includes(l))
       );
     });
-    if (fits.length === 0) continue;
+
+  // Per class: how many runs at its head were skipped this pass (declines reset).
+  const skipped = new Map<string, number>(classes.map((c) => [c, 0]));
+  for (;;) {
+    if (!anyFree()) return;
+    let best: { cls: string; q: RunRecord; fits: RunnerRecord[] } | null = null;
+    for (const [cls, skip] of skipped) {
+      const id = tx.queuedIn(cls)[skip];
+      if (id === undefined) {
+        skipped.delete(cls);
+        continue;
+      }
+      const q = tx.run(id)!;
+      if (best !== null && best.q.order < q.order) continue;
+      const fits = fitting(q);
+      if (fits.length === 0) {
+        skipped.delete(cls); // fits nothing now, so nothing later in this pass
+        continue;
+      }
+      best = { cls, q, fits };
+    }
+    if (best === null) return;
+    const { cls, q, fits } = best;
     const candidates = fits.filter((r) => !q.declinedBy.includes(r.id));
     const run = tx.mutRun(q.id);
     if (candidates.length === 0) {
@@ -1318,6 +1410,7 @@ function dispatch(tx: Tx): void {
       // the offer timer, and a host that answers pings may send nothing).
       run.declinedBy = [];
       tx.schedule({ kind: 'offer', runId: run.id }, tx.now + tx.config.offerTimeoutMs);
+      skipped.set(cls, skipped.get(cls)! + 1);
       continue;
     }
     const free = (r: RunnerRecord) => r.capacity.slots - (usage.get(r.id)?.slots ?? 0);
@@ -1336,7 +1429,6 @@ function dispatch(tx: Tx): void {
     });
     const u = usage.get(chosen.id) ?? { slots: 0, memoryMb: 0 };
     usage.set(chosen.id, { slots: u.slots + 1, memoryMb: u.memoryMb + run.memoryMb });
-    if (!anyFree()) return;
   }
 }
 

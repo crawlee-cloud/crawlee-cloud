@@ -22,6 +22,7 @@ import {
   validateMessage,
   type Message,
   type RunStatus,
+  getRun,
 } from '../src/index.js';
 import { Sim } from './sim.js';
 
@@ -768,7 +769,7 @@ describe('fix round 1', () => {
     expect(
       sim.send({ type: 'api.create_run', runId: 'n2', retryOf: 'ghost' }).rejection?.code
     ).toBe('invalid_retry');
-    expect(sim.state.runs.n1).toBeUndefined();
+    expect(getRun(sim.state, 'n1')).toBeUndefined();
     sim.advance(LEASE_TTL_MS + DEFAULT_CONFIG.lostGraceMs);
     expect(sim.run('lost').status).toBe('FAILED');
     expect(
