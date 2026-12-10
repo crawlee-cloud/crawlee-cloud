@@ -19,6 +19,7 @@ This is a monorepo managed with npm workspaces and Turborepo:
 - `packages/dashboard` - Next.js web UI for monitoring and management
 - `packages/cli` - Command-line tool for deploying and running Actors
 - `packages/contract` - `@crawlee-cloud/contract`: the Apify v2 request schemas (Zod) and pure helpers, shared with any other server that implements the same API. Runtime-neutral: no Node built-ins (its tsconfig has no Node types). Published to npm with each `v*` release by `publish-cli.yml` (zod is a peer dependency; the first version is published by hand, see its README)
+- `packages/runner-protocol` - `@crawlee-cloud/runner-protocol`: the runner protocol v2 server-side state machine (`step(state, message, now) → { state, effects }`: runs, leases with epochs, timers as effects, `LOST`, drain) plus pure runner-side guards. Pure and runtime-neutral (no Node types, no dependencies, no clock or I/O); hosts own persistence, sockets and timers. Not wired into the API or runner yet. Published to npm with each `v*` release by `publish-cli.yml`, like the contract (the first version is published by hand, see its README)
 
 ## Commands
 

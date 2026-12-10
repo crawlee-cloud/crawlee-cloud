@@ -1,0 +1,1175 @@
+import { APIFY_STATUS, parseRequestedStatus } from './apify.js';
+import {
+  DEFAULT_LOST_GRACE_MS,
+  KEY_SWAP_WINDOW_MS,
+  LEASE_TTL_MS,
+  OFFER_TIMEOUT_MS,
+  OFFLINE_AFTER_MS,
+  UNHEALTHY_AFTER_MS,
+} from './constants.js';
+import { lastSignOfLife } from './health.js';
+import { canTransition, isTerminal, SLOT_USING_STATUSES } from './transitions.js';
+import type {
+  Effect,
+  LeaseClaim,
+  Message,
+  Observations,
+  ProtocolConfig,
+  ProtocolState,
+  Rejection,
+  RejectionCode,
+  RunRecord,
+  RunStatus,
+  RunnerRecord,
+  ServerMessage,
+  StepResult,
+  TerminalRunStatus,
+  TimerRef,
+  WebhookEventType,
+} from './types.js';
+import { validateMessage } from './validate.js';
+
+export const DEFAULT_CONFIG: Readonly<ProtocolConfig> = {
+  offerTimeoutMs: OFFER_TIMEOUT_MS,
+  leaseTtlMs: LEASE_TTL_MS,
+  lostGraceMs: DEFAULT_LOST_GRACE_MS,
+  unhealthyAfterMs: UNHEALTHY_AFTER_MS,
+  offlineAfterMs: OFFLINE_AFTER_MS,
+  keySwapWindowMs: KEY_SWAP_WINDOW_MS,
+};
+
+export function createState(config: Partial<ProtocolConfig> = {}): ProtocolState {
+  return {
+    version: 1,
+    config: { ...DEFAULT_CONFIG, ...config },
+    runs: {},
+    runners: {},
+    namedQueues: {},
+    nextOrder: 0,
+  };
+}
+
+const TERMINAL_WEBHOOK: Record<TerminalRunStatus, WebhookEventType> = {
+  SUCCEEDED: 'ACTOR.RUN.SUCCEEDED',
+  FAILED: 'ACTOR.RUN.FAILED',
+  ABORTED: 'ACTOR.RUN.ABORTED',
+  TIMED_OUT: 'ACTOR.RUN.TIMED_OUT',
+};
+
+/** Stable webhook event IDs: one created event and exactly one terminal event per run. */
+export const webhookEventId = {
+  created: (runId: string) => `${runId}:created`,
+  terminal: (runId: string) => `${runId}:terminal`,
+};
+
+const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+
+class InvariantError extends Error {}
+
+interface Outcome {
+  rejection?: Rejection;
+  duplicate?: true;
+}
+
+const reject = (code: RejectionCode, message: string, extra: Partial<Rejection> = {}): Outcome => ({
+  rejection: { code, message, ...extra },
+});
+
+/**
+ * One step's working copy. Copy-on-write: records are copied the first time
+ * they are written, so the input state is never mutated and unchanged
+ * records keep their identity.
+ */
+class Tx {
+  readonly effects: Effect[] = [];
+  readonly config: ProtocolConfig;
+  private runs: Record<string, RunRecord>;
+  private runners: Record<string, RunnerRecord>;
+  private queues: Record<string, string>;
+  private nextOrder: number;
+  private readonly ownRuns = new Set<string>();
+  private readonly ownRunners = new Set<string>();
+  private changed = false;
+
+  constructor(
+    private readonly base: ProtocolState,
+    readonly now: number,
+    readonly pings: Record<string, number>
+  ) {
+    this.config = base.config;
+    this.runs = base.runs;
+    this.runners = base.runners;
+    this.queues = base.namedQueues;
+    this.nextOrder = base.nextOrder;
+  }
+
+  // ── records ──────────────────────────────────────────────────────────
+
+  run(id: string): RunRecord | undefined {
+    return has(this.runs, id) ? this.runs[id] : undefined;
+  }
+
+  runner(id: string): RunnerRecord | undefined {
+    return has(this.runners, id) ? this.runners[id] : undefined;
+  }
+
+  allRuns(): RunRecord[] {
+    return Object.values(this.runs);
+  }
+
+  allRunners(): RunnerRecord[] {
+    return Object.values(this.runners);
+  }
+
+  mutRun(id: string): RunRecord {
+    if (!this.ownRuns.has(id)) {
+      if (this.runs === this.base.runs) this.runs = { ...this.base.runs };
+      const current = this.runs[id];
+      if (!current) throw new InvariantError(`no run ${id}`);
+      this.runs[id] = { ...current };
+      this.ownRuns.add(id);
+      this.changed = true;
+    }
+    return this.runs[id]!;
+  }
+
+  mutRunner(id: string): RunnerRecord {
+    if (!this.ownRunners.has(id)) {
+      if (this.runners === this.base.runners) this.runners = { ...this.base.runners };
+      const current = this.runners[id];
+      if (!current) throw new InvariantError(`no runner ${id}`);
+      this.runners[id] = { ...current };
+      this.ownRunners.add(id);
+      this.changed = true;
+    }
+    return this.runners[id]!;
+  }
+
+  addRun(run: RunRecord): void {
+    if (this.runs === this.base.runs) this.runs = { ...this.base.runs };
+    this.runs[run.id] = run;
+    this.ownRuns.add(run.id);
+    this.changed = true;
+  }
+
+  addRunner(runner: RunnerRecord): void {
+    if (this.runners === this.base.runners) this.runners = { ...this.base.runners };
+    this.runners[runner.id] = runner;
+    this.ownRunners.add(runner.id);
+    this.changed = true;
+  }
+
+  takeOrder(): number {
+    this.changed = true;
+    return this.nextOrder++;
+  }
+
+  queueOwner(name: string): string | undefined {
+    return has(this.queues, name) ? this.queues[name] : undefined;
+  }
+
+  setQueueOwner(name: string, runnerId: string | null): void {
+    const next = { ...this.queues };
+    if (runnerId === null) delete next[name];
+    else next[name] = runnerId;
+    this.queues = next;
+    this.changed = true;
+  }
+
+  finish(): ProtocolState {
+    if (!this.changed) return this.base;
+    return {
+      ...this.base,
+      runs: this.runs,
+      runners: this.runners,
+      namedQueues: this.queues,
+      nextOrder: this.nextOrder,
+    };
+  }
+
+  // ── effects ──────────────────────────────────────────────────────────
+
+  emit(effect: Effect): void {
+    this.effects.push(effect);
+  }
+
+  schedule(timer: TimerRef, at: number): void {
+    this.emit({ type: 'schedule_timer', timer, at });
+  }
+
+  cancel(timer: TimerRef): void {
+    this.emit({ type: 'cancel_timer', timer });
+  }
+
+  /** Send to a runner's current connection; dropped if it has none. */
+  sendToRunner(runnerId: string | null, message: ServerMessage): void {
+    if (runnerId === null) return;
+    const runner = this.runner(runnerId);
+    if (!runner?.connectionId) return;
+    this.emit({ type: 'send', runnerId, connectionId: runner.connectionId, message });
+  }
+
+  // ── run transitions ──────────────────────────────────────────────────
+
+  /** The only place a run's status changes. Checks the transition table. */
+  setStatus(run: RunRecord, to: RunStatus, at: number = this.now): void {
+    const from = run.status;
+    if (!canTransition(from, to)) throw new InvariantError(`illegal transition ${from} → ${to}`);
+    run.status = to;
+    this.emit({
+      type: 'run_status_changed',
+      runId: run.id,
+      from,
+      to,
+      at,
+      apifyStatus: APIFY_STATUS[to],
+    });
+    if (isTerminal(to)) {
+      run.finishedAt = at;
+      this.emit({
+        type: 'emit_webhook',
+        eventId: webhookEventId.terminal(run.id),
+        eventType: TERMINAL_WEBHOOK[to],
+        runId: run.id,
+      });
+    }
+  }
+
+  endLease(run: RunRecord, at: number, reason: string): void {
+    if (run.lease && run.runnerId !== null) {
+      this.emit({
+        type: 'lease_ended',
+        runId: run.id,
+        runnerId: run.runnerId,
+        epoch: run.epoch,
+        startedAt: run.lease.startedAt,
+        at: Math.max(at, run.lease.startedAt),
+        reason,
+      });
+    }
+    run.lease = null;
+  }
+
+  /** Move a run to a terminal status, closing its lease and timers. */
+  finalize(
+    run: RunRecord,
+    to: TerminalRunStatus,
+    opts: { leaseEnd: number; reason: string; statusMessage?: string | null }
+  ): void {
+    if (run.offerExpiresAt !== null) this.cancel({ kind: 'offer', runId: run.id });
+    if (run.lease) this.cancel({ kind: 'lease', runId: run.id });
+    if (run.lost) this.cancel({ kind: 'grace', runId: run.id });
+    if (run.timeoutAt !== null) this.cancel({ kind: 'run_timeout', runId: run.id });
+    this.endLease(run, opts.leaseEnd, opts.reason);
+    run.offerExpiresAt = null;
+    run.lost = null;
+    run.timeoutAt = null;
+    if (opts.statusMessage !== undefined) run.statusMessage = opts.statusMessage;
+    this.setStatus(run, to);
+  }
+
+  revokeLease(
+    runnerId: string,
+    connectionId: string,
+    runId: string,
+    epoch: number,
+    reason: string
+  ) {
+    this.emit({
+      type: 'send',
+      runnerId,
+      connectionId,
+      message: { type: 'lease_revoked', runId, epoch, reason },
+    });
+  }
+}
+
+// ── run helpers ────────────────────────────────────────────────────────────
+
+function withdrawOffer(tx: Tx, run: RunRecord, reason: string, decline: boolean): void {
+  if (run.runnerId !== null) {
+    tx.sendToRunner(run.runnerId, {
+      type: 'lease_revoked',
+      runId: run.id,
+      epoch: run.epoch,
+      reason,
+    });
+    if (decline && !run.declinedBy.includes(run.runnerId)) {
+      run.declinedBy = [...run.declinedBy, run.runnerId];
+    }
+  }
+  tx.cancel({ kind: 'offer', runId: run.id });
+  run.offerExpiresAt = null;
+  run.runnerId = null;
+  tx.setStatus(run, 'QUEUED');
+}
+
+function markLost(tx: Tx, run: RunRecord): void {
+  const lease = run.lease!;
+  const from = run.status as 'STARTING' | 'RUNNING';
+  run.lost = { at: lease.expiresAt, graceEndsAt: lease.expiresAt + tx.config.lostGraceMs, from };
+  tx.setStatus(run, 'LOST', lease.expiresAt);
+  tx.schedule({ kind: 'grace', runId: run.id }, run.lost.graceEndsAt);
+}
+
+function startTimeout(tx: Tx, run: RunRecord): void {
+  tx.setStatus(run, 'TIMING_OUT');
+  tx.sendToRunner(run.runnerId, {
+    type: 'abort',
+    runId: run.id,
+    epoch: run.epoch,
+    reason: 'timeout',
+  });
+}
+
+function lostMessage(run: RunRecord): string {
+  const base = `Run lost: runner ${run.runnerId ?? 'unknown'} stopped renewing its lease.`;
+  return run.retryRunId ? `${base} Retried as run ${run.retryRunId}.` : base;
+}
+
+function expireGrace(tx: Tx, run: RunRecord): void {
+  const lost = run.lost!;
+  if (run.unrecoverable !== null) {
+    tx.finalize(run, 'ABORTED', {
+      leaseEnd: lost.at,
+      reason: 'unrecoverable',
+      statusMessage: `Run aborted: ${run.unrecoverable}`,
+    });
+    return;
+  }
+  tx.finalize(run, 'FAILED', {
+    leaseEnd: lost.at,
+    reason: 'lost',
+    statusMessage: lostMessage(run),
+  });
+  if (run.attempt < run.maxRetriesOnLost) {
+    tx.emit({ type: 'create_retry_run', fromRunId: run.id, attempt: run.attempt + 1 });
+  }
+}
+
+/** Apply every deadline of this run that is due at `now`, earliest first. */
+function settleRun(tx: Tx, id: string): void {
+  for (let guard = 0; guard < 8; guard++) {
+    const run = tx.run(id)!;
+    const now = tx.now;
+    if (run.status === 'LEASED' && run.offerExpiresAt !== null && run.offerExpiresAt <= now) {
+      withdrawOffer(tx, tx.mutRun(id), 'offer_expired', true);
+      continue;
+    }
+    if (run.status === 'STARTING' || run.status === 'RUNNING') {
+      const leaseDue = run.lease !== null && run.lease.expiresAt <= now;
+      const timeoutDue = run.timeoutAt !== null && run.timeoutAt <= now;
+      if (timeoutDue && (!leaseDue || run.timeoutAt! < run.lease!.expiresAt)) {
+        const m = tx.mutRun(id);
+        tx.cancel({ kind: 'run_timeout', runId: id });
+        m.timeoutAt = null;
+        startTimeout(tx, m);
+        continue;
+      }
+      if (leaseDue) {
+        markLost(tx, tx.mutRun(id));
+        continue;
+      }
+    }
+    if ((run.status === 'ABORTING' || run.status === 'TIMING_OUT') && run.lease !== null) {
+      if (run.lease.expiresAt <= now) {
+        tx.finalize(tx.mutRun(id), run.status === 'ABORTING' ? 'ABORTED' : 'TIMED_OUT', {
+          leaseEnd: run.lease.expiresAt,
+          reason: 'lease_expired',
+        });
+        continue;
+      }
+    }
+    if (run.status === 'LOST' && run.lost !== null && run.lost.graceEndsAt <= now) {
+      expireGrace(tx, tx.mutRun(id));
+      continue;
+    }
+    return;
+  }
+  throw new InvariantError(`settle did not converge for run ${id}`);
+}
+
+function settleAll(tx: Tx): void {
+  for (const run of tx.allRuns()) {
+    if (!isTerminal(run.status) && run.status !== 'QUEUED') settleRun(tx, run.id);
+  }
+}
+
+/**
+ * Recover a LOST run for its lease holder. Returns false when the run was
+ * aborted instead (host marked it unrecoverable).
+ */
+function recover(tx: Tx, run: RunRecord, connectionId: string): boolean {
+  const lost = run.lost!;
+  if (run.unrecoverable !== null) {
+    tx.revokeLease(run.runnerId!, connectionId, run.id, run.epoch, 'unrecoverable');
+    tx.finalize(run, 'ABORTED', {
+      leaseEnd: lost.at,
+      reason: 'unrecoverable',
+      statusMessage: `Run aborted: ${run.unrecoverable}`,
+    });
+    return false;
+  }
+  tx.cancel({ kind: 'grace', runId: run.id });
+  run.lost = null;
+  tx.setStatus(run, lost.from);
+  run.lease = { startedAt: run.lease!.startedAt, expiresAt: tx.now + tx.config.leaseTtlMs };
+  tx.schedule({ kind: 'lease', runId: run.id }, run.lease.expiresAt);
+  if (run.timeoutAt !== null && run.timeoutAt <= tx.now) {
+    tx.cancel({ kind: 'run_timeout', runId: run.id });
+    run.timeoutAt = null;
+    startTimeout(tx, run);
+  }
+  return true;
+}
+
+function renew(tx: Tx, run: RunRecord): void {
+  if (run.unrecoverable !== null || run.lease === null) return;
+  run.lease = { ...run.lease, expiresAt: tx.now + tx.config.leaseTtlMs };
+  tx.schedule({ kind: 'lease', runId: run.id }, run.lease.expiresAt);
+}
+
+// ── runner message checks ──────────────────────────────────────────────────
+
+type RunnerCheck = { ok: true; runner: RunnerRecord } | { ok: false; outcome: Outcome };
+
+function checkConnection(tx: Tx, runnerId: string, connectionId: string): RunnerCheck {
+  const runner = tx.runner(runnerId);
+  if (!runner) {
+    tx.emit({ type: 'close_socket', runnerId, connectionId, reason: 'unknown_runner' });
+    return {
+      ok: false,
+      outcome: reject('unknown_runner', `runner ${runnerId} is not enrolled`, { runnerId }),
+    };
+  }
+  if (runner.revoked) {
+    tx.emit({ type: 'close_socket', runnerId, connectionId, reason: 'runner_revoked' });
+    return {
+      ok: false,
+      outcome: reject('runner_revoked', `runner ${runnerId} is revoked`, { runnerId }),
+    };
+  }
+  if (runner.connectionId !== connectionId) {
+    tx.emit({ type: 'close_socket', runnerId, connectionId, reason: 'stale_connection' });
+    return {
+      ok: false,
+      outcome: reject('stale_connection', `connection ${connectionId} was replaced`, { runnerId }),
+    };
+  }
+  return { ok: true, runner: touch(tx, runner.id) };
+}
+
+function touch(tx: Tx, runnerId: string): RunnerRecord {
+  const r = tx.mutRunner(runnerId);
+  r.lastSeenAt = tx.now;
+  if (r.offline) {
+    r.offline = false;
+    tx.emit({ type: 'runner_status_changed', runnerId, status: 'online' });
+  }
+  // Back from OFFLINE (or never armed): arm the deadline again, or a runner
+  // that goes silent before its next metrics message would never alert.
+  if (r.offlineCheckAt === null) rescheduleOffline(tx, r);
+  return r;
+}
+
+function rescheduleOffline(tx: Tx, runner: RunnerRecord): void {
+  runner.offlineCheckAt = tx.now + tx.config.offlineAfterMs;
+  tx.schedule({ kind: 'offline', runnerId: runner.id }, runner.offlineCheckAt);
+}
+
+type ClaimCheck = { ok: true; run: RunRecord } | { ok: false; outcome: Outcome; revoked: boolean };
+
+/**
+ * A runner message about a run must come from the lease holder with the
+ * current epoch, for a run that isn't finished. Anything else is rejected
+ * and the runner is told to kill the container.
+ */
+function checkClaim(
+  tx: Tx,
+  runnerId: string,
+  connectionId: string,
+  runId: string,
+  epoch: number
+): ClaimCheck {
+  const run = tx.run(runId);
+  const kill = (code: RejectionCode, message: string): ClaimCheck => {
+    tx.revokeLease(runnerId, connectionId, runId, epoch, code);
+    return { ok: false, outcome: reject(code, message, { runId, runnerId }), revoked: true };
+  };
+  if (!run) return kill('unknown_run', `run ${runId} does not exist`);
+  if (epoch !== run.epoch) {
+    return kill(
+      'stale_epoch',
+      `epoch ${epoch} is not the current epoch ${run.epoch} of run ${runId}`
+    );
+  }
+  if (run.runnerId !== runnerId) {
+    return kill('not_lease_holder', `runner ${runnerId} does not hold run ${runId}`);
+  }
+  if (isTerminal(run.status)) return kill('run_terminal', `run ${runId} is ${run.status}`);
+  return { ok: true, run };
+}
+
+function processClaims(tx: Tx, runnerId: string, connectionId: string, claims: LeaseClaim[]): void {
+  for (const claim of claims) {
+    const c = checkClaim(tx, runnerId, connectionId, claim.runId, claim.epoch);
+    if (!c.ok) continue;
+    if (c.run.status === 'LEASED') continue; // offer pending; accept starts the lease
+    const run = tx.mutRun(c.run.id);
+    if (run.status === 'LOST') recover(tx, run, connectionId);
+    else renew(tx, run);
+  }
+}
+
+// ── handlers ───────────────────────────────────────────────────────────────
+
+function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): Outcome {
+  if (tx.run(m.runId))
+    return reject('duplicate_run', `run ${m.runId} already exists`, { runId: m.runId });
+  if (m.retryOf !== undefined) {
+    const original = tx.run(m.retryOf);
+    // Only a FAILED (lost) run gets a retry, and only one.
+    if (!original || original.status !== 'FAILED' || original.retryRunId !== null) {
+      return reject('invalid_retry', `run ${m.retryOf} is not a failed run waiting for a retry`, {
+        runId: m.runId,
+        ...(original ? { from: original.status } : {}),
+      });
+    }
+  }
+  tx.addRun({
+    id: m.runId,
+    status: 'QUEUED',
+    order: tx.takeOrder(),
+    createdAt: tx.now,
+    epoch: 0,
+    runnerId: null,
+    lastSeq: 0,
+    memoryMb: m.memoryMb ?? 0,
+    labels: m.labels ? [...m.labels] : [],
+    timeoutMs: m.timeoutMs ?? null,
+    timeoutAt: null,
+    maxRetriesOnLost: m.maxRetriesOnLost ?? 0,
+    attempt: m.attempt ?? 0,
+    retryOf: m.retryOf ?? null,
+    retryRunId: null,
+    offerExpiresAt: null,
+    declinedBy: [],
+    lease: null,
+    lost: null,
+    unrecoverable: null,
+    statusMessage: null,
+    finishedAt: null,
+  });
+  tx.emit({
+    type: 'emit_webhook',
+    eventId: webhookEventId.created(m.runId),
+    eventType: 'ACTOR.RUN.CREATED',
+    runId: m.runId,
+  });
+  if (m.retryOf !== undefined) {
+    const original = tx.mutRun(m.retryOf);
+    original.retryRunId = m.runId;
+    original.statusMessage = lostMessage(original);
+  }
+  return {};
+}
+
+function onAbort(tx: Tx, runId: string): Outcome {
+  const current = tx.run(runId);
+  if (!current) return reject('unknown_run', `run ${runId} does not exist`, { runId });
+  if (isTerminal(current.status)) {
+    return reject('run_terminal', `run ${runId} is ${current.status}`, {
+      runId,
+      from: current.status,
+    });
+  }
+  const run = tx.mutRun(runId);
+  switch (run.status) {
+    case 'QUEUED':
+      tx.finalize(run, 'ABORTED', { leaseEnd: tx.now, reason: 'aborted' });
+      return {};
+    case 'LEASED':
+      tx.sendToRunner(run.runnerId, {
+        type: 'lease_revoked',
+        runId,
+        epoch: run.epoch,
+        reason: 'aborted',
+      });
+      tx.finalize(run, 'ABORTED', { leaseEnd: tx.now, reason: 'aborted' });
+      return {};
+    case 'STARTING':
+    case 'RUNNING':
+      tx.setStatus(run, 'ABORTING');
+      tx.sendToRunner(run.runnerId, { type: 'abort', runId, epoch: run.epoch, reason: 'user' });
+      return {};
+    case 'ABORTING':
+    case 'TIMING_OUT':
+      return {}; // already stopping; idempotent
+    case 'LOST':
+      tx.sendToRunner(run.runnerId, {
+        type: 'lease_revoked',
+        runId,
+        epoch: run.epoch,
+        reason: 'aborted',
+      });
+      tx.finalize(run, 'ABORTED', { leaseEnd: run.lost!.at, reason: 'aborted' });
+      return {};
+    default:
+      return reject('illegal_transition', `run ${runId} is ${run.status} and can't be aborted`, {
+        runId,
+        from: run.status,
+        to: 'ABORTING',
+      });
+  }
+}
+
+function onSetStatus(tx: Tx, m: Extract<Message, { type: 'api.set_status' }>): Outcome {
+  const run = tx.run(m.runId);
+  if (!run) return reject('unknown_run', `run ${m.runId} does not exist`, { runId: m.runId });
+  const to = parseRequestedStatus(m.status);
+  if (to === 'ABORTING' || to === 'ABORTED') return onAbort(tx, m.runId);
+  if (to === run.status) return {};
+  return reject('illegal_transition', `the API can't set ${run.status} → ${m.status}`, {
+    runId: m.runId,
+    from: run.status,
+    to: m.status,
+  });
+}
+
+function withdrawOffersTo(tx: Tx, runnerId: string, reason: string): void {
+  for (const run of tx.allRuns()) {
+    if (run.status === 'LEASED' && run.runnerId === runnerId) {
+      withdrawOffer(tx, tx.mutRun(run.id), reason, false);
+    }
+  }
+}
+
+function onDrain(tx: Tx, runnerId: string): Outcome {
+  if (!tx.runner(runnerId))
+    return reject('unknown_runner', `runner ${runnerId} is not enrolled`, { runnerId });
+  const r = tx.runner(runnerId)!;
+  if (r.mode !== 'active') return {};
+  tx.mutRunner(runnerId).mode = 'draining';
+  withdrawOffersTo(tx, runnerId, 'draining');
+  tx.sendToRunner(runnerId, { type: 'drain' });
+  tx.emit({ type: 'runner_status_changed', runnerId, status: 'draining' });
+  return {};
+}
+
+function onResume(tx: Tx, runnerId: string): Outcome {
+  const r = tx.runner(runnerId);
+  if (!r) return reject('unknown_runner', `runner ${runnerId} is not enrolled`, { runnerId });
+  if (r.mode === 'active') return {};
+  tx.mutRunner(runnerId).mode = 'active';
+  tx.sendToRunner(runnerId, { type: 'resume' });
+  tx.emit({ type: 'runner_status_changed', runnerId, status: 'active' });
+  return {};
+}
+
+function onEnrolled(tx: Tx, runnerId: string): Outcome {
+  const r = tx.runner(runnerId);
+  if (!r) {
+    tx.addRunner({
+      id: runnerId,
+      revoked: false,
+      mode: 'active',
+      connectionId: null,
+      instanceId: null,
+      capacity: { slots: 0, memoryMb: 0 },
+      labels: [],
+      lastSeenAt: null,
+      offline: false,
+      offlineCheckAt: null,
+      swaps: [],
+    });
+    return {};
+  }
+  // Offers made to the old key can't be accepted any more.
+  withdrawOffersTo(tx, runnerId, 're_enrolled');
+  const m = tx.mutRunner(runnerId);
+  if (m.connectionId !== null) {
+    tx.emit({
+      type: 'close_socket',
+      runnerId,
+      connectionId: m.connectionId,
+      reason: 're_enrolled',
+    });
+    m.connectionId = null;
+  }
+  m.revoked = false;
+  m.swaps = [];
+  return {};
+}
+
+function onMarkUnrecoverable(tx: Tx, runId: string, reason: string): Outcome {
+  const run = tx.run(runId);
+  if (!run) return reject('unknown_run', `run ${runId} does not exist`, { runId });
+  if (isTerminal(run.status))
+    return reject('run_terminal', `run ${runId} is ${run.status}`, { runId });
+  tx.mutRun(runId).unrecoverable = reason;
+  return {};
+}
+
+function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome {
+  const existing = tx.runner(m.runnerId);
+  if (!existing) {
+    tx.emit({
+      type: 'close_socket',
+      runnerId: m.runnerId,
+      connectionId: m.connectionId,
+      reason: 'unknown_runner',
+    });
+    return reject('unknown_runner', `runner ${m.runnerId} is not enrolled`, {
+      runnerId: m.runnerId,
+    });
+  }
+  if (existing.revoked) {
+    tx.emit({
+      type: 'close_socket',
+      runnerId: m.runnerId,
+      connectionId: m.connectionId,
+      reason: 'runner_revoked',
+    });
+    return reject('runner_revoked', `runner ${m.runnerId} is revoked`, { runnerId: m.runnerId });
+  }
+  const r = tx.mutRunner(m.runnerId);
+  const wasAway = r.connectionId === null || r.offline;
+  if (r.connectionId !== null && r.connectionId !== m.connectionId) {
+    // A new signed connection replaces the old one (the common case is a
+    // network flap where the old socket looks open long after it died).
+    tx.emit({
+      type: 'close_socket',
+      runnerId: r.id,
+      connectionId: r.connectionId,
+      reason: 'replaced',
+    });
+    if (r.instanceId !== null && r.instanceId !== m.instanceId) {
+      const windowStart = tx.now - tx.config.keySwapWindowMs;
+      const swaps = r.swaps.filter((s) => s.at >= windowStart);
+      const alternating = swaps.some((s) => s.from === m.instanceId && s.to === r.instanceId);
+      r.swaps = [...swaps, { at: tx.now, from: r.instanceId, to: m.instanceId }];
+      if (alternating) {
+        // Stolen key: two machines keep taking turns on one key.
+        r.revoked = true;
+        r.connectionId = null;
+        tx.emit({
+          type: 'close_socket',
+          runnerId: r.id,
+          connectionId: m.connectionId,
+          reason: 'key_revoked',
+        });
+        tx.emit({ type: 'revoke_key', runnerId: r.id, reason: 'alternating_connections' });
+        tx.emit({ type: 'alert', kind: 'key_revoked', runnerId: r.id });
+        tx.emit({ type: 'runner_status_changed', runnerId: r.id, status: 'revoked' });
+        withdrawOffersTo(tx, r.id, 'key_revoked');
+        return reject('runner_revoked', `runner ${r.id} key revoked: alternating connections`, {
+          runnerId: r.id,
+        });
+      }
+    }
+  }
+  r.connectionId = m.connectionId;
+  r.instanceId = m.instanceId;
+  r.capacity = { ...m.capacity };
+  r.labels = [...m.labels];
+  r.lastSeenAt = tx.now;
+  r.offline = false;
+  if (wasAway) tx.emit({ type: 'runner_status_changed', runnerId: r.id, status: 'online' });
+  rescheduleOffline(tx, r);
+  if (r.mode === 'draining') tx.sendToRunner(r.id, { type: 'drain' });
+  processClaims(tx, r.id, m.connectionId, m.leases);
+  return {};
+}
+
+function onMetrics(tx: Tx, m: Extract<Message, { type: 'runner.metrics' }>): Outcome {
+  const c = checkConnection(tx, m.runnerId, m.connectionId);
+  if (!c.ok) return c.outcome;
+  if (m.capacity) c.runner.capacity = { ...m.capacity };
+  rescheduleOffline(tx, c.runner);
+  processClaims(tx, m.runnerId, m.connectionId, m.leases);
+  return {};
+}
+
+function onAccept(tx: Tx, m: Extract<Message, { type: 'runner.accept' }>): Outcome {
+  const c = checkConnection(tx, m.runnerId, m.connectionId);
+  if (!c.ok) return c.outcome;
+  const current = tx.run(m.runId);
+  if (current?.status === 'QUEUED' && current.epoch === m.epoch) {
+    tx.revokeLease(m.runnerId, m.connectionId, m.runId, m.epoch, 'offer_not_pending');
+    return reject('offer_not_pending', `the offer of run ${m.runId} expired`, { runId: m.runId });
+  }
+  const claim = checkClaim(tx, m.runnerId, m.connectionId, m.runId, m.epoch);
+  if (!claim.ok) return claim.outcome;
+  if (claim.run.status !== 'LEASED') return { duplicate: true }; // already accepted
+  const run = tx.mutRun(m.runId);
+  tx.cancel({ kind: 'offer', runId: run.id });
+  run.offerExpiresAt = null;
+  run.declinedBy = [];
+  run.lease = { startedAt: tx.now, expiresAt: tx.now + tx.config.leaseTtlMs };
+  tx.setStatus(run, 'STARTING');
+  tx.schedule({ kind: 'lease', runId: run.id }, run.lease.expiresAt);
+  // The run timeout counts from accept, so a container stuck starting (image
+  // pull, create) with a renewing lease still times out.
+  if (run.timeoutMs !== null) {
+    run.timeoutAt = tx.now + run.timeoutMs;
+    tx.schedule({ kind: 'run_timeout', runId: run.id }, run.timeoutAt);
+  }
+  tx.emit({
+    type: 'lease_started',
+    runId: run.id,
+    runnerId: m.runnerId,
+    epoch: run.epoch,
+    at: tx.now,
+  });
+  return {};
+}
+
+function onDecline(tx: Tx, m: Extract<Message, { type: 'runner.decline' }>): Outcome {
+  const c = checkConnection(tx, m.runnerId, m.connectionId);
+  if (!c.ok) return c.outcome;
+  const run = tx.run(m.runId);
+  if (!run || run.status !== 'LEASED' || run.epoch !== m.epoch || run.runnerId !== m.runnerId) {
+    return reject('offer_not_pending', `no pending offer of run ${m.runId} for this runner`, {
+      runId: m.runId,
+    });
+  }
+  withdrawOffer(tx, tx.mutRun(m.runId), 'declined', true);
+  return {};
+}
+
+function onRunStatus(tx: Tx, m: Extract<Message, { type: 'runner.run_status' }>): Outcome {
+  const c = checkConnection(tx, m.runnerId, m.connectionId);
+  if (!c.ok) return c.outcome;
+  const known = tx.run(m.runId);
+  if (known && known.epoch === m.epoch && known.runnerId === m.runnerId && m.seq <= known.lastSeq) {
+    // Replay of a state change already applied: ack, change nothing.
+    tx.emit({
+      type: 'send',
+      runnerId: m.runnerId,
+      connectionId: m.connectionId,
+      message: { type: 'ack', runId: m.runId, seq: m.seq },
+    });
+    return { duplicate: true };
+  }
+  const claim = checkClaim(tx, m.runnerId, m.connectionId, m.runId, m.epoch);
+  if (!claim.ok) return claim.outcome;
+  if (claim.run.status === 'LEASED') {
+    return reject('illegal_transition', `run ${m.runId} offer not accepted yet`, {
+      runId: m.runId,
+      from: 'LEASED',
+      to: m.status,
+    });
+  }
+  // Validate before touching anything, so a rejected report changes nothing.
+  const from = claim.run.status === 'LOST' ? claim.run.lost!.from : claim.run.status;
+  const plan = planReport(from, m.status);
+  if (plan === null) {
+    return reject(
+      'illegal_transition',
+      `runner can't move run ${m.runId} from ${from} to ${m.status}`,
+      {
+        runId: m.runId,
+        from,
+        to: m.status,
+      }
+    );
+  }
+  const run = tx.mutRun(m.runId);
+  if (run.status === 'LOST' && !recover(tx, run, m.connectionId)) {
+    return reject('run_terminal', `run ${m.runId} could not be recovered and was aborted`, {
+      runId: m.runId,
+    });
+  }
+  for (const to of plan) {
+    // Recovery may have timed the run out already (TIMING_OUT): stop there.
+    if (!canTransition(run.status, to)) break;
+    applyReport(tx, run, to, m.statusMessage);
+  }
+  // A container that ended while the run was timing out: it timed out.
+  if (run.status === 'TIMING_OUT' && plan.some(isTerminal)) {
+    applyReport(tx, run, 'TIMED_OUT', m.statusMessage);
+  }
+  run.lastSeq = m.seq;
+  tx.emit({
+    type: 'send',
+    runnerId: m.runnerId,
+    connectionId: m.connectionId,
+    message: { type: 'ack', runId: m.runId, seq: m.seq },
+  });
+  return {};
+}
+
+/**
+ * The server decides what a runner's report means. Returns the transitions
+ * to apply (possibly none), or null if the report is illegal from `from`.
+ */
+function planReport(from: RunStatus, reported: string): RunStatus[] | null {
+  switch (from) {
+    case 'STARTING':
+      if (reported === 'RUNNING' || reported === 'FAILED') return [reported];
+      if (reported === 'SUCCEEDED' || reported === 'TIMED_OUT') return ['RUNNING', reported];
+      return null;
+    case 'RUNNING':
+      if (reported === 'RUNNING') return [];
+      if (reported === 'SUCCEEDED' || reported === 'FAILED' || reported === 'TIMED_OUT')
+        return [reported];
+      return null;
+    case 'ABORTING':
+      // The user asked to stop: any end of the container is ABORTED.
+      return reported === 'RUNNING' ? [] : ['ABORTED'];
+    case 'TIMING_OUT':
+      return reported === 'RUNNING' ? [] : ['TIMED_OUT'];
+    default:
+      return null;
+  }
+}
+
+function applyReport(tx: Tx, run: RunRecord, to: RunStatus, statusMessage?: string): void {
+  if (isTerminal(to)) {
+    tx.finalize(run, to, {
+      leaseEnd: tx.now,
+      reason: 'finished',
+      ...(statusMessage !== undefined ? { statusMessage } : {}),
+    });
+    return;
+  }
+  tx.setStatus(run, to);
+}
+
+function onDrained(tx: Tx, m: Extract<Message, { type: 'runner.drained' }>): Outcome {
+  const c = checkConnection(tx, m.runnerId, m.connectionId);
+  if (!c.ok) return c.outcome;
+  if (c.runner.mode === 'drained') return {};
+  if (c.runner.mode !== 'draining') {
+    return reject('not_draining', `runner ${m.runnerId} was not asked to drain`, {
+      runnerId: m.runnerId,
+    });
+  }
+  const active = tx
+    .allRuns()
+    .filter((r) => r.runnerId === m.runnerId && SLOT_USING_STATUSES.includes(r.status));
+  if (active.length > 0) {
+    return reject('leases_active', `runner ${m.runnerId} still holds ${active.length} lease(s)`, {
+      runnerId: m.runnerId,
+    });
+  }
+  c.runner.mode = 'drained';
+  tx.emit({ type: 'runner_status_changed', runnerId: m.runnerId, status: 'drained' });
+  return {};
+}
+
+function onQueueOpen(tx: Tx, m: Extract<Message, { type: 'runner.queue_open' }>): Outcome {
+  const c = checkConnection(tx, m.runnerId, m.connectionId);
+  if (!c.ok) return c.outcome;
+  const claim = checkClaim(tx, m.runnerId, m.connectionId, m.runId, m.epoch);
+  if (!claim.ok) return claim.outcome;
+  const owner = tx.queueOwner(m.queueName);
+  if (owner !== undefined && owner !== m.runnerId) {
+    return reject(
+      'queue_owned_by_other_runner',
+      `named local queue "${m.queueName}" is owned by runner ${owner}; open it from a run on that runner`,
+      { runId: m.runId, runnerId: m.runnerId }
+    );
+  }
+  if (owner === undefined) tx.setQueueOwner(m.queueName, m.runnerId);
+  tx.emit({
+    type: 'send',
+    runnerId: m.runnerId,
+    connectionId: m.connectionId,
+    message: { type: 'queue_opened', runId: m.runId, queueName: m.queueName },
+  });
+  return {};
+}
+
+function onPing(tx: Tx, m: Extract<Message, { type: 'runner.ping' }>): Outcome {
+  const c = checkConnection(tx, m.runnerId, m.connectionId);
+  return c.ok ? {} : c.outcome;
+}
+
+function onDisconnected(tx: Tx, m: Extract<Message, { type: 'runner.disconnected' }>): Outcome {
+  const r = tx.runner(m.runnerId);
+  if (!r || r.connectionId !== m.connectionId) return {}; // an old socket closing
+  tx.mutRunner(m.runnerId).connectionId = null;
+  // An offer can't be accepted without a socket. Leases are left to their TTL.
+  withdrawOffersTo(tx, m.runnerId, 'disconnected');
+  return {};
+}
+
+function onTimer(tx: Tx, m: Extract<Message, { type: 'timer.fired' }>): Outcome {
+  // Run deadlines were already applied by settleAll: a run timer is only a
+  // wake-up. Late, duplicate and cancelled firings fall through as no-ops.
+  if (m.timer.kind !== 'offline') return {};
+  const runnerId = m.timer.runnerId;
+  const r = tx.runner(runnerId);
+  if (!r || r.revoked || r.offline || r.offlineCheckAt === null) return {};
+  const last = lastSignOfLife(r, has(tx.pings, runnerId) ? tx.pings[runnerId] : undefined);
+  const deadline = last === null ? r.offlineCheckAt : last + tx.config.offlineAfterMs;
+  const m2 = tx.mutRunner(runnerId);
+  if (tx.now >= deadline) {
+    m2.offline = true;
+    m2.offlineCheckAt = null;
+    tx.emit({ type: 'runner_status_changed', runnerId, status: 'offline' });
+    tx.emit({ type: 'alert', kind: 'runner_offline', runnerId });
+  } else {
+    // Recent pings (auto-responses) defer the deadline.
+    m2.offlineCheckAt = deadline;
+    tx.schedule({ kind: 'offline', runnerId }, deadline);
+  }
+  return {};
+}
+
+function handle(tx: Tx, m: Message): Outcome {
+  switch (m.type) {
+    case 'api.create_run':
+      return onCreateRun(tx, m);
+    case 'api.abort':
+      return onAbort(tx, m.runId);
+    case 'api.set_status':
+      return onSetStatus(tx, m);
+    case 'api.drain':
+      return onDrain(tx, m.runnerId);
+    case 'api.resume':
+      return onResume(tx, m.runnerId);
+    case 'api.release_queue':
+      if (tx.queueOwner(m.queueName) !== undefined) tx.setQueueOwner(m.queueName, null);
+      return {};
+    case 'host.runner_enrolled':
+      return onEnrolled(tx, m.runnerId);
+    case 'host.mark_unrecoverable':
+      return onMarkUnrecoverable(tx, m.runId, m.reason);
+    case 'runner.hello':
+      return onHello(tx, m);
+    case 'runner.ping':
+      return onPing(tx, m);
+    case 'runner.metrics':
+      return onMetrics(tx, m);
+    case 'runner.accept':
+      return onAccept(tx, m);
+    case 'runner.decline':
+      return onDecline(tx, m);
+    case 'runner.run_status':
+      return onRunStatus(tx, m);
+    case 'runner.drained':
+      return onDrained(tx, m);
+    case 'runner.queue_open':
+      return onQueueOpen(tx, m);
+    case 'runner.disconnected':
+      return onDisconnected(tx, m);
+    case 'timer.fired':
+      return onTimer(tx, m);
+  }
+}
+
+// ── dispatch ───────────────────────────────────────────────────────────────
+
+/**
+ * Offer queued runs (FIFO) to eligible runners. Runs only when a run is
+ * queued, so a metrics message with nothing to place costs one scan.
+ */
+function dispatch(tx: Tx): void {
+  const queued = tx
+    .allRuns()
+    .filter((r) => r.status === 'QUEUED')
+    .sort((a, b) => a.order - b.order);
+  if (queued.length === 0) return;
+
+  const usage = new Map<string, { slots: number; memoryMb: number }>();
+  for (const run of tx.allRuns()) {
+    if (run.runnerId !== null && SLOT_USING_STATUSES.includes(run.status)) {
+      const u = usage.get(run.runnerId) ?? { slots: 0, memoryMb: 0 };
+      u.slots += 1;
+      u.memoryMb += run.memoryMb;
+      usage.set(run.runnerId, u);
+    }
+  }
+  const runners = tx.allRunners().filter((r) => {
+    if (r.revoked || r.mode !== 'active' || r.connectionId === null || r.offline) return false;
+    const last = lastSignOfLife(r, has(tx.pings, r.id) ? tx.pings[r.id] : undefined);
+    return last !== null && tx.now - last < tx.config.unhealthyAfterMs;
+  });
+  if (runners.length === 0) return;
+
+  for (const q of queued) {
+    const fits = runners.filter((r) => {
+      const u = usage.get(r.id) ?? { slots: 0, memoryMb: 0 };
+      return (
+        u.slots < r.capacity.slots &&
+        u.memoryMb + q.memoryMb <= r.capacity.memoryMb &&
+        q.labels.every((l) => r.labels.includes(l))
+      );
+    });
+    if (fits.length === 0) continue;
+    const candidates = fits.filter((r) => !q.declinedBy.includes(r.id));
+    const run = tx.mutRun(q.id);
+    if (candidates.length === 0) {
+      // Every runner that fits has declined: start over, but not in this
+      // pass, so a lone runner that keeps declining isn't re-offered at
+      // round-trip speed. The next message (ping, metrics) offers again.
+      run.declinedBy = [];
+      continue;
+    }
+    const free = (r: RunnerRecord) => r.capacity.slots - (usage.get(r.id)?.slots ?? 0);
+    candidates.sort((a, b) => free(b) - free(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const chosen = candidates[0]!;
+    run.epoch += 1;
+    run.runnerId = chosen.id;
+    run.offerExpiresAt = tx.now + tx.config.offerTimeoutMs;
+    tx.setStatus(run, 'LEASED');
+    tx.schedule({ kind: 'offer', runId: run.id }, run.offerExpiresAt);
+    tx.sendToRunner(chosen.id, {
+      type: 'offer',
+      runId: run.id,
+      epoch: run.epoch,
+      leaseTtlMs: tx.config.leaseTtlMs,
+    });
+    const u = usage.get(chosen.id) ?? { slots: 0, memoryMb: 0 };
+    usage.set(chosen.id, { slots: u.slots + 1, memoryMb: u.memoryMb + run.memoryMb });
+  }
+}
+
+// ── entry point ────────────────────────────────────────────────────────────
+
+/**
+ * The reducer: `(state, message, now) → { state, effects }`.
+ *
+ * - Pure: no I/O, no clock, no randomness. `now` is the server time in ms.
+ * - Never throws. Malformed messages and illegal transitions come back as a
+ *   typed `rejection`; an internal bug comes back as `internal_error` with
+ *   the input state unchanged.
+ * - Never mutates `state`. If nothing changed, the same object is returned.
+ * - Deadlines that are due at `now` are applied before the message, so the
+ *   result doesn't depend on whether the host's timer fired first.
+ */
+export function step(
+  state: ProtocolState,
+  message: Message,
+  now: number,
+  observed: Observations = {}
+): StepResult {
+  try {
+    const invalid = validateMessage(message);
+    if (invalid !== null)
+      return { state, effects: [], rejection: { code: 'invalid_message', message: invalid } };
+    if (!Number.isFinite(now)) {
+      return {
+        state,
+        effects: [],
+        rejection: { code: 'invalid_message', message: 'now must be a finite number' },
+      };
+    }
+    const tx = new Tx(state, now, observed.lastPingAt ?? {});
+    settleAll(tx);
+    const outcome = handle(tx, message);
+    dispatch(tx);
+    return { state: tx.finish(), effects: tx.effects, ...outcome };
+  } catch (err) {
+    return {
+      state,
+      effects: [],
+      rejection: {
+        code: 'internal_error',
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
+  }
+}

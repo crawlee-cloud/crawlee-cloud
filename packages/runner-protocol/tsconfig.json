@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": "src",
+    // Runs on Node and on edge runtimes: no Node built-ins, no DOM, no timers.
+    "lib": ["ES2022"],
+    "types": []
+  },
+  "include": ["src"]
+}
