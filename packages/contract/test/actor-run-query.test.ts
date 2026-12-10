@@ -27,6 +27,8 @@ describe('ActorRunQuerySchema base64 JSON params', () => {
     ['envVars', 'Ł' + b64('{"A":"x"}')],
     ['webhooks', 'Ł' + b64(webhooks)],
     ['envVars', '中OA'],
+    ['envVars', 'e30=中'],
+    ['webhooks', b64(webhooks) + 'Ł'],
     ['envVars', b64('{"A":"x"}').slice(0, 4) + '😀' + b64('{"A":"x"}').slice(4)],
     ['envVars', '!!!'],
   ])('rejects %s=%j as not base64-encoded JSON', (key, value) => {

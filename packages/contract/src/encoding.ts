@@ -27,12 +27,20 @@ const BASE64_VALUES: Int8Array = (() => {
  * both alphabets are skipped, decoding stops at the first `=`, and a trailing
  * group of 2 or 3 characters yields 1 or 2 bytes.
  *
- * Throws a TypeError on a character at or above U+0100. `Buffer`'s handling
- * of those varies by Node release (20.20.2 reads the code unit's low byte, so
- * "Ł" decodes as "A"; 22.24, 24.24 and 26.15 skip it), and such input is
- * never base64.
+ * Throws a TypeError on a character at or above U+0100 anywhere in `value`,
+ * after an `=` too. `Buffer`'s handling of those varies by Node release
+ * (20.20.2 reads the code unit's low byte, so "Ł" decodes as "A"; 22.24,
+ * 24.24 and 26.15 skip it), and such input is never base64.
  */
 export function decodeBase64(value: string): Uint8Array {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code > 0xff) {
+      throw new TypeError(
+        `Invalid base64: U+${code.toString(16).toUpperCase().padStart(4, '0')} at index ${i}`
+      );
+    }
+  }
   const out = new Uint8Array(Math.floor((value.length * 3) / 4) + 3);
   let length = 0;
   let acc = 0;
@@ -40,11 +48,6 @@ export function decodeBase64(value: string): Uint8Array {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code === 61 /* = */) break;
-    if (code > 0xff) {
-      throw new TypeError(
-        `Invalid base64: U+${code.toString(16).toUpperCase().padStart(4, '0')} at index ${i}`
-      );
-    }
     const v = BASE64_VALUES[code] ?? -1;
     if (v < 0) continue;
     acc = (acc << 6) | v;

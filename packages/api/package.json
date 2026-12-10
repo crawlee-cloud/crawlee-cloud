@@ -6,8 +6,9 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
+    "prebuild": "npm run build --workspace=@crawlee-cloud/contract",
     "build": "tsc",
-    "dev": "tsx watch src/index.ts",
+    "dev": "tsx watch --tsconfig tsconfig.dev.json src/index.ts",
     "start": "node dist/index.js",
     "clean": "rm -rf dist coverage",
     "lint": "eslint src --ext .ts",

@@ -90,12 +90,20 @@ describe('decodeBase64', () => {
   // Buffer's handling of these varies by Node release (20.20.2 reads the low
   // byte, so U+0141 "Ł" is "A"; 22.24, 24.24 and 26.15 skip them). They are
   // never base64, so reject instead of picking one.
-  it.each(['\u0100', 'Ł', 'eyJh\u0141IjoxfQ', '€', '中OA', 'eyJh😀IjoxfQ', '\ud800', '\ufeffe30='])(
-    'rejects %j (a character at or above U+0100)',
-    (s) => {
-      expect(() => decodeBase64(s)).toThrow(TypeError);
-    }
-  );
+  it.each([
+    '\u0100',
+    'Ł',
+    'eyJh\u0141IjoxfQ',
+    '€',
+    '中OA',
+    'eyJh😀IjoxfQ',
+    '\ud800',
+    '\ufeffe30=',
+    'e30=中',
+    'e30==Ł',
+  ])('rejects %j (a character at or above U+0100)', (s) => {
+    expect(() => decodeBase64(s)).toThrow(TypeError);
+  });
 });
 
 describe('decodeBase64Utf8', () => {
