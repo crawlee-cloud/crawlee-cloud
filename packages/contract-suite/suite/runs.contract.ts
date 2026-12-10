@@ -51,7 +51,8 @@ defineContractSuite(
       async run(ctx) {
         const actor = await builtFixtureActor(ctx, 'sdk-basic');
         const started = await ctx.client.actor(actor.id).start({ echo: 'hello' }, { memory: 512 });
-        ctx.observe('started', { status: started.status, actId: started.actId });
+        // READY and RUNNING are both fine here, so the status stays out of the golden.
+        ctx.observe('started', { actId: started.actId });
         expect(['READY', 'RUNNING']).toContain(started.status);
 
         const run = await ctx.client.run(started.id).waitForFinish({ waitSecs: 300 });

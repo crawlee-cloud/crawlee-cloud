@@ -239,6 +239,8 @@ function createContext(
   return ctx;
 }
 
+const isNonEmptyString = (v: unknown): v is string => typeof v === 'string' && v !== '';
+
 export interface Identity {
   secrets: string[];
 }
@@ -255,18 +257,24 @@ export async function fetchIdentity(
   // Extra headers usually carry access-proxy credentials: scrub them like the token.
   const secrets = [config.token, ...Object.values(config.extraHeaders)];
   if (config.extraHeadersRaw) secrets.push(config.extraHeadersRaw);
+  let me: Record<string, unknown> | undefined;
   try {
-    const me = (await client.user('me').get()) as unknown as Record<string, unknown>;
-    for (const k of ['id', 'username', 'email']) {
-      const v = me?.[k];
-      if (typeof v === 'string' && v) secrets.push(v);
-    }
+    me = (await client.user('me').get()) as unknown as Record<string, unknown> | undefined;
   } catch (e) {
     if (config.record) {
       throw new Error(
         `Recording needs users/me to scrub account values from goldens, and it failed: ${JSON.stringify(toCapturedError(e))}`
       );
     }
+  }
+  // A 404 resolves to undefined rather than throwing: when recording, that
+  // (or an answer without the account's id and username) is just as fatal.
+  if (config.record && !(isNonEmptyString(me?.id) && isNonEmptyString(me?.username))) {
+    throw new Error('Recording needs users/me to answer with the account id and username.');
+  }
+  for (const k of ['id', 'username', 'email']) {
+    const v = me?.[k];
+    if (isNonEmptyString(v)) secrets.push(v);
   }
   return { secrets };
 }

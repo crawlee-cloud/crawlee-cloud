@@ -108,6 +108,11 @@ defineContractSuite('webhooks', [
       expect(dispatch.ok && dispatch.value === undefined, 'test dispatch answered 404').toBe(false);
       if (!dispatch.ok) {
         expect(dispatch.error.statusCode, 'test dispatch route').not.toBe(404);
+        // The dispatch reads below can't be checked: never a clean pass, so
+        // the recorder will not write a golden that holds only the refusal.
+        expect
+          .soft(dispatch.ok, `test dispatch refused (${String(dispatch.error.statusCode)})`)
+          .toBe(true);
         return;
       }
       if (!dispatch.value) return;

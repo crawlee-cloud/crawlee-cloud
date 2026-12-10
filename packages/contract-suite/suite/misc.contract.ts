@@ -112,7 +112,7 @@ defineContractSuite('errors', [
   },
   {
     id: 'invalid-input',
-    title: 'malformed bodies are refused with 400 and an error envelope',
+    title: 'malformed JSON is refused with a 4xx error envelope; a bad name and limit are observed',
     async run(ctx) {
       const badJson = await ctx.http('POST', '/datasets', {
         rawBody: '{nope',
@@ -121,6 +121,11 @@ defineContractSuite('errors', [
       });
       cleanupIfCreatedRaw(ctx, badJson, (id) => ctx.client.dataset(id).delete());
       ctx.observe('createDatasetBadJson', { status: badJson.status, body: badJson.body });
+      expect.soft(badJson.status, 'malformed JSON status').toBeGreaterThanOrEqual(400);
+      expect.soft(badJson.status, 'malformed JSON status').toBeLessThan(500);
+      expect
+        .soft(typeof (badJson.body as { error?: { type?: unknown } })?.error?.type, 'error.type')
+        .toBe('string');
 
       const badName = await ctx.http('POST', '/datasets', {
         // Tagged so a lenient target's leftover never collides with a later run.
@@ -129,6 +134,7 @@ defineContractSuite('errors', [
       cleanupIfCreatedRaw(ctx, badName, (id) => ctx.client.dataset(id).delete());
       ctx.observe('createDatasetBadName', { status: badName.status, body: badName.body });
 
+      // Observed only: whether Apify refuses these is left to the golden.
       const badLimit = await ctx.http('GET', '/datasets', { query: { limit: 'abc' } });
       ctx.observe('listDatasetsBadLimit', { status: badLimit.status, body: badLimit.body });
     },

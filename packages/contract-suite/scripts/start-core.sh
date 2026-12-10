@@ -52,7 +52,7 @@ trap stop_api_on_failure EXIT
 
 BASE="http://127.0.0.1:$PORT"
 for _ in $(seq 1 60); do
-  if curl -sf "$BASE/health" >/dev/null; then break; fi
+  if curl -sf --max-time 5 "$BASE/health" >/dev/null; then break; fi
   if ! kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     echo "The API exited during startup; last log lines:" >&2
     tail -n 30 "$LOG" >&2
@@ -60,12 +60,12 @@ for _ in $(seq 1 60); do
   fi
   sleep 1
 done
-curl -sf "$BASE/health" >/dev/null
+curl -sf --max-time 5 "$BASE/health" >/dev/null
 
-JWT="$(curl -sf -X POST "$BASE/v2/auth/login" -H 'Content-Type: application/json' \
+JWT="$(curl -sf --max-time 30 -X POST "$BASE/v2/auth/login" -H 'Content-Type: application/json' \
   -d "{\"email\":\"$ADMIN_EMAIL\",\"password\":\"$ADMIN_PASSWORD\"}" |
   node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>process.stdout.write(JSON.parse(s).data.token))")"
-KEY="$(curl -sf -X POST "$BASE/v2/auth/api-keys" -H 'Content-Type: application/json' \
+KEY="$(curl -sf --max-time 30 -X POST "$BASE/v2/auth/api-keys" -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $JWT" -d '{"name":"contract-suite"}' |
   node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>process.stdout.write(JSON.parse(s).data.key))")"
 

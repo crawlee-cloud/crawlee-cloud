@@ -140,16 +140,30 @@ defineContractSuite('request-queues', [
       expect(del.processedRequests).toHaveLength(2);
       expect(await c.getRequest(byId)).toBeUndefined();
 
-      const tooMany = await ctx.capture('batchAddOver25', () =>
-        c.batchAddRequests(
-          Array.from({ length: 26 }, (_, i) => ({
-            url: url(`x${String(i)}`),
-            uniqueKey: `x${String(i)}`,
-          }))
-        )
+      // apify-client splits large batches into chunks of 25, sends them
+      // concurrently, and merges the results in completion order: sort them.
+      const byKey = (a: { uniqueKey: string }, b: { uniqueKey: string }) =>
+        a.uniqueKey.localeCompare(b.uniqueKey);
+      const tooMany = await ctx.capture(
+        'batchAddOver25',
+        () =>
+          c.batchAddRequests(
+            Array.from({ length: 26 }, (_, i) => ({
+              url: url(`x${String(i)}`),
+              uniqueKey: `x${String(i)}`,
+            }))
+          ),
+        (r) => ({
+          processedRequests: [...r.processedRequests].sort(byKey),
+          unprocessedRequests: [...r.unprocessedRequests].sort(byKey),
+        })
       );
-      // apify-client splits large batches into chunks of 25 itself.
       expectOk(tooMany);
+      // A refused chunk lands in unprocessedRequests, not in a rejection.
+      if (tooMany.ok) {
+        expect(tooMany.value.processedRequests).toHaveLength(26);
+        expect(tooMany.value.unprocessedRequests).toHaveLength(0);
+      }
 
       const rawOver = await ctx.http('POST', `/request-queues/${q.id}/requests/batch`, {
         body: Array.from({ length: 26 }, (_, i) => ({

@@ -160,9 +160,12 @@ export async function datasetWithItems(
 ) {
   const ds = await createDataset(ctx, suffix);
   await ctx.client.dataset(ds.id).pushItems(items);
-  await ctx.eventually(
+  const final = await ctx.eventually(
     () => ctx.client.dataset(ds.id).get(),
     (d) => (d?.itemCount ?? 0) >= items.length
+  );
+  expect(final?.itemCount ?? 0, `itemCount of dataset ${suffix}`).toBeGreaterThanOrEqual(
+    items.length
   );
   return ds;
 }

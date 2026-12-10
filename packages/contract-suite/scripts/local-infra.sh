@@ -15,23 +15,29 @@ S3_PORT="${CONTRACT_S3_PORT:-59000}"
 
 case "${1:-}" in
   up)
-    docker run -d --rm --name "$PREFIX-postgres" -p "$PG_PORT:5432" \
+    docker run -d --rm --name "$PREFIX-postgres" -p "127.0.0.1:$PG_PORT:5432" \
       -e POSTGRES_USER=test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=crawlee_contract \
       postgres:16-alpine >/dev/null
-    docker run -d --rm --name "$PREFIX-redis" -p "$REDIS_PORT:6379" redis:7-alpine >/dev/null
-    docker run -d --rm --name "$PREFIX-minio" -p "$S3_PORT:9000" \
+    docker run -d --rm --name "$PREFIX-redis" -p "127.0.0.1:$REDIS_PORT:6379" redis:7-alpine >/dev/null
+    docker run -d --rm --name "$PREFIX-minio" -p "127.0.0.1:$S3_PORT:9000" \
       -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
       -e MINIO_DEFAULT_BUCKETS=crawlee-contract \
       bitnamilegacy/minio:2025.7.23-debian-12-r5 >/dev/null
+    ready=
     for _ in $(seq 1 60); do
       if docker exec "$PREFIX-postgres" pg_isready -U test >/dev/null 2>&1 &&
         curl -sf "http://127.0.0.1:$S3_PORT/minio/health/live" >/dev/null &&
         # The bucket is created after MinIO reports live: 403 means it exists.
         [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$S3_PORT/crawlee-contract")" = "403" ]; then
+        ready=1
         break
       fi
       sleep 1
     done
+    if [ -z "$ready" ]; then
+      echo "PostgreSQL, Redis or MinIO did not become ready within 60s." >&2
+      exit 1
+    fi
     cat <<ENV
 export DATABASE_URL=postgresql://test:test@127.0.0.1:$PG_PORT/crawlee_contract
 export REDIS_URL=redis://127.0.0.1:$REDIS_PORT
