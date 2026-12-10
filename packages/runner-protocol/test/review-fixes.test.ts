@@ -302,3 +302,25 @@ describe('observed pings', () => {
     expect(JSON.parse(JSON.stringify(s.state))).toEqual(s.state);
   });
 });
+
+describe('named queues', () => {
+  it('opening one needs an accepted lease, not an offer', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.send({ type: 'api.create_run', runId: 'x' });
+    const open = () =>
+      s.send({
+        type: 'runner.queue_open',
+        runnerId: 'r1',
+        connectionId: s.conn('r1'),
+        runId: 'x',
+        epoch: 1,
+        queueName: 'q',
+      });
+    expect(open().rejection?.code).toBe('illegal_transition');
+    expect(s.state.namedQueues).toEqual({});
+    s.accept('x', 'r1', 1);
+    expect(open().rejection).toBeUndefined();
+    expect(s.state.namedQueues).toEqual({ q: 'r1' });
+  });
+});

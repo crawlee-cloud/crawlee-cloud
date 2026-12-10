@@ -1034,6 +1034,15 @@ function onQueueOpen(tx: Tx, m: Extract<Message, { type: 'runner.queue_open' }>)
   if (!c.ok) return c.outcome;
   const claim = checkClaim(tx, m.runnerId, m.connectionId, m.runId, m.epoch);
   if (!claim.ok) return claim.outcome;
+  // An offer isn't a lease: if it expired, another runner would get the run
+  // but not its queue.
+  if (claim.run.status === 'LEASED') {
+    return reject('illegal_transition', `run ${m.runId} offer not accepted yet`, {
+      runId: m.runId,
+      runnerId: m.runnerId,
+      from: 'LEASED',
+    });
+  }
   const owner = tx.queueOwner(m.queueName);
   if (owner !== undefined && owner !== m.runnerId) {
     return reject(
