@@ -196,27 +196,29 @@ interface QueueCounters {
  * Read a request queue once its counters have settled. Apify updates
  * `totalRequestCount`, `handledRequestCount` and `pendingRequestCount`
  * asynchronously, so a read straight after a write can be stale and a golden
- * would pin the stale values. Polls until `ready` holds and two reads in a
- * row agree on the counters (other fields, such as accessedAt, may change).
+ * would pin the stale values. Polls until `ready` holds and `stableReads`
+ * reads in a row agree on the counters (other fields, such as accessedAt,
+ * may change). Make `ready` as strict as the scenario's known final state.
  */
 export async function settledQueue<T extends QueueCounters | undefined>(
   ctx: ScenarioContext,
   get: () => Promise<T>,
-  ready: (q: NonNullable<T>) => boolean
+  ready: (q: NonNullable<T>) => boolean,
+  stableReads = 3
 ): Promise<T> {
   const counters = (q: T) =>
     JSON.stringify([q?.totalRequestCount, q?.handledRequestCount, q?.pendingRequestCount]);
   let previous: string | undefined;
+  let streak = 0;
+  let settled = false;
   const q = await ctx.eventually(get, (v) => {
     const now = counters(v);
-    const done = v !== undefined && v !== null && ready(v) && now === previous;
+    streak = now === previous ? streak + 1 : 1;
     previous = now;
-    return done;
+    settled = v !== undefined && v !== null && ready(v) && streak >= stableReads;
+    return settled;
   });
-  expect(
-    q !== undefined && q !== null && ready(q as NonNullable<T>),
-    'request queue counters did not settle'
-  ).toBe(true);
+  expect(settled, 'request queue counters did not settle').toBe(true);
   return q;
 }
 

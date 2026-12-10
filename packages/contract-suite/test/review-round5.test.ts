@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { matchGolden } from '../src/match.js';
 import { normalize, PLACEHOLDER } from '../src/normalize.js';
 import { isEntryPoint } from '../src/record.js';
-import { keySet } from '../suite/helpers.js';
+import type { ScenarioContext } from '../src/harness.js';
+import { keySet, settledQueue } from '../suite/helpers.js';
 
 describe('ids the scenario created are replaced inside URLs', () => {
   const storeId = 'AbCdEf1234567890';
@@ -114,5 +115,54 @@ describe('recorder entry-point check', () => {
     writeFileSync(other, '');
     expect(isEntryPoint(pathToFileURL(script).href, other)).toBe(false);
     expect(isEntryPoint(pathToFileURL(script).href, undefined)).toBe(false);
+  });
+});
+
+describe('settledQueue', () => {
+  type Q = { totalRequestCount: number; handledRequestCount: number; pendingRequestCount: number };
+  const q = (total: number, handled: number, pending: number): Q => ({
+    totalRequestCount: total,
+    handledRequestCount: handled,
+    pendingRequestCount: pending,
+  });
+  /** A context whose eventually polls without waiting, at most `maxReads` times. */
+  function fakeCtx(maxReads = 20): ScenarioContext {
+    return {
+      eventually: async <T>(fn: () => Promise<T>, done: (v: T) => boolean) => {
+        let last = await fn();
+        for (let i = 1; i < maxReads && !done(last); i++) last = await fn();
+        return last;
+      },
+    } as unknown as ScenarioContext;
+  }
+  function reads(...answers: Q[]) {
+    let i = 0;
+    const get = () => Promise.resolve(answers[Math.min(i++, answers.length - 1)]);
+    return { get, count: () => i };
+  }
+  const drained = (v: Q) => v.handledRequestCount >= 1 && v.pendingRequestCount === 0;
+
+  it('waits past stale counters until they are ready and stable', async () => {
+    const r = reads(q(0, 0, 0), q(1, 0, 1), q(1, 1, 0));
+    expect(await settledQueue(fakeCtx(), r.get, drained)).toEqual(q(1, 1, 0));
+    // Three agreeing reads of the final state: the third answer repeated twice more.
+    expect(r.count()).toBe(5);
+  });
+
+  it('does not accept a ready value on the first read alone', async () => {
+    const r = reads(q(1, 1, 0));
+    await settledQueue(fakeCtx(), r.get, drained);
+    expect(r.count()).toBe(3);
+  });
+
+  it('fails when the counters never become ready', async () => {
+    const r = reads(q(0, 0, 0));
+    await expect(settledQueue(fakeCtx(), r.get, drained)).rejects.toThrow(/did not settle/);
+  });
+
+  it('fails when ready values keep changing', async () => {
+    let n = 1;
+    const get = () => Promise.resolve(q(n, n++, 0));
+    await expect(settledQueue(fakeCtx(), get, drained)).rejects.toThrow(/did not settle/);
   });
 });

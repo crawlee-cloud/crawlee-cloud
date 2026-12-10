@@ -79,11 +79,11 @@ defineContractSuite(
         ctx.observe('output', output);
         expect(output?.value).toEqual({ ok: true, echo: 'hello' });
 
-        // The run succeeded, so its queue is drained once the counters settle.
+        // The fixture handles exactly one request and the run succeeded.
         const queue = await settledQueue(
           ctx,
           () => ctx.client.run(run.id).requestQueue().get(),
-          (q) => q.pendingRequestCount === 0
+          (q) => (q.handledRequestCount ?? 0) >= 1 && q.pendingRequestCount === 0
         );
         ctx.observe('requestQueue', queue);
 
@@ -124,11 +124,11 @@ defineContractSuite(
         ctx.observe('datasetItems', items.items);
         expect(items.items).toHaveLength(1);
         expect(items.items[0]).toMatchObject({ url: 'https://example.com/' });
-        // The run succeeded, so its queue is drained once the counters settle.
+        // The fixture handles exactly one request and the run succeeded.
         const queue = await settledQueue(
           ctx,
           () => ctx.client.run(run.id).requestQueue().get(),
-          (q) => q.pendingRequestCount === 0
+          (q) => (q.handledRequestCount ?? 0) >= 1 && q.pendingRequestCount === 0
         );
         ctx.observe('requestQueue', queue);
       },
