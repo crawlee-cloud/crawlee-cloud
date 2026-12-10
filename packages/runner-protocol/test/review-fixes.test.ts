@@ -245,3 +245,60 @@ describe('hello', () => {
     expect(s.accept('x', 'r1', 2).rejection).toBeUndefined();
   });
 });
+
+describe('observed pings', () => {
+  const OFFLINE = 120_000;
+
+  it('a duplicate offline wake-up without the ping keeps the extended deadline', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    const t0 = s.now;
+    s.now = t0 + OFFLINE;
+    s.send(
+      { type: 'timer.fired', timer: { kind: 'offline', runnerId: 'r1' } },
+      {
+        lastPingAt: { r1: t0 + 90_000 },
+      }
+    );
+    expect(s.state.runners.r1.offlineCheckAt).toBe(t0 + 90_000 + OFFLINE);
+    const m = s.mark();
+    s.send({ type: 'timer.fired', timer: { kind: 'offline', runnerId: 'r1' } });
+    expect(s.state.runners.r1.offline).toBe(false);
+    expect(s.of('alert', m)).toHaveLength(0);
+  });
+
+  it('an observed ping brings an offline runner back and makes it eligible', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.advance(OFFLINE);
+    expect(s.state.runners.r1.offline).toBe(true);
+    s.send({ type: 'api.create_run', runId: 'x' });
+    expect(s.run('x').status).toBe('QUEUED');
+    const m = s.mark();
+    s.send({ type: 'api.create_run', runId: 'y' }, { lastPingAt: { r1: s.now - 1_000 } });
+    expect(s.state.runners.r1).toMatchObject({
+      offline: false,
+      offlineCheckAt: s.now - 1_000 + OFFLINE,
+    });
+    expect(s.of('runner_status_changed', m)).toEqual([
+      { type: 'runner_status_changed', runnerId: 'r1', status: 'online' },
+    ]);
+    expect(s.run('x').status).toBe('LEASED');
+  });
+
+  it('non-finite or future observations are ignored', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    const before = s.state.runners.r1.offlineCheckAt;
+    for (const at of [Infinity, NaN, s.now + 60_000]) {
+      s.send(
+        { type: 'timer.fired', timer: { kind: 'offline', runnerId: 'r1' } },
+        {
+          lastPingAt: { r1: at },
+        }
+      );
+      expect(s.state.runners.r1.offlineCheckAt).toBe(before);
+    }
+    expect(JSON.parse(JSON.stringify(s.state))).toEqual(s.state);
+  });
+});

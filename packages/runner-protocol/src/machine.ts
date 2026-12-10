@@ -1074,7 +1074,10 @@ function onTimer(tx: Tx, m: Extract<Message, { type: 'timer.fired' }>): Outcome 
   const r = tx.runner(runnerId);
   if (!r || r.revoked || r.offline || r.offlineCheckAt === null) return {};
   const last = lastSignOfLife(r, has(tx.pings, runnerId) ? tx.pings[runnerId] : undefined);
-  const deadline = last === null ? r.offlineCheckAt : last + tx.config.offlineAfterMs;
+  // The stored deadline is a lower bound: an earlier wake-up may already have
+  // extended it from a ping this one wasn't told about.
+  const deadline =
+    last === null ? r.offlineCheckAt : Math.max(r.offlineCheckAt, last + tx.config.offlineAfterMs);
   const m2 = tx.mutRunner(runnerId);
   if (tx.now >= deadline) {
     m2.offline = true;
@@ -1128,6 +1131,39 @@ function handle(tx: Tx, m: Message): Outcome {
       return onDisconnected(tx, m);
     case 'timer.fired':
       return onTimer(tx, m);
+  }
+}
+
+/**
+ * Keep only usable observations: finite, not in the future, for a runner
+ * ID that can be a record key.
+ */
+function sanePings(observed: Observations, now: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  const pings = observed.lastPingAt;
+  if (typeof pings !== 'object' || pings === null) return out;
+  for (const [runnerId, at] of Object.entries(pings)) {
+    if (runnerId === '__proto__') continue;
+    if (typeof at === 'number' && Number.isFinite(at) && at <= now) out[runnerId] = at;
+  }
+  return out;
+}
+
+/**
+ * An observed ping on the current socket, newer than the offline window,
+ * proves an OFFLINE runner is back: the same transition a routed message
+ * makes (flag, `online`, deadline re-armed from that ping).
+ */
+function reviveFromPings(tx: Tx): void {
+  for (const [runnerId, at] of Object.entries(tx.pings)) {
+    const r = tx.runner(runnerId);
+    if (!r || r.revoked || !r.offline || r.connectionId === null) continue;
+    if (tx.now - at >= tx.config.offlineAfterMs) continue;
+    const m = tx.mutRunner(runnerId);
+    m.offline = false;
+    tx.emit({ type: 'runner_status_changed', runnerId, status: 'online' });
+    m.offlineCheckAt = at + tx.config.offlineAfterMs;
+    tx.schedule({ kind: 'offline', runnerId }, m.offlineCheckAt);
   }
 }
 
@@ -1228,8 +1264,9 @@ export function step(
         rejection: { code: 'invalid_message', message: 'now must be a finite number' },
       };
     }
-    const tx = new Tx(state, now, observed.lastPingAt ?? {});
+    const tx = new Tx(state, now, sanePings(observed, now));
     settleAll(tx);
+    reviveFromPings(tx);
     const outcome = handle(tx, message);
     dispatch(tx);
     return { state: tx.finish(), effects: tx.effects, ...outcome };
