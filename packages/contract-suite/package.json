@@ -1,0 +1,26 @@
+{
+  "name": "@crawlee-cloud/contract-suite",
+  "version": "1.7.0",
+  "private": true,
+  "description": "HTTP contract suite for Apify API v2 compatible servers, with golden answers recorded from Apify",
+  "type": "module",
+  "scripts": {
+    "lint": "eslint src suite test --ext .ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run",
+    "contract": "vitest run --config vitest.contract.config.ts",
+    "record": "tsx src/record.ts"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "apify-client": "^2.26.1",
+    "tsx": "^4.7.0",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.12"
+  }
+}

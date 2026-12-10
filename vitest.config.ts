@@ -11,6 +11,7 @@ export default defineConfig({
       'packages/dashboard',
       'packages/contract',
       'packages/runner-protocol',
+      'packages/contract-suite',
     ],
   },
 });

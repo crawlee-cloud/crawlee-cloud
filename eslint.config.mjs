@@ -20,6 +20,8 @@ export default tseslint.config(
             // Per-package integration runner configs — they live next to
             // vitest.config.ts and aren't part of the package tsconfigs.
             "packages/*/vitest.integration.config.ts",
+            // The contract suite's own runner config (packages/contract-suite).
+            "packages/*/vitest.contract.config.ts",
           ],
           maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 20,
         },

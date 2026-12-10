@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint-typecheck:
     runs-on: ubuntu-latest
@@ -103,3 +106,76 @@ jobs:
           CORS_ORIGINS: http://localhost:3000
           NODE_ENV: test
         run: npm run test:integration --workspace=@crawlee-cloud/api
+
+  # The HTTP Apify contract suite (packages/contract-suite) against this
+  # repo's API, booted from the build with the same services as
+  # integration-tests. It is expected to be red until the API reaches parity
+  # with the answers recorded from Apify, so it may fail without failing the
+  # workflow. Needs no secrets: the API gets a throwaway admin and API key.
+  # Scenarios that build and run Actors are skipped here (no runner).
+  contract-suite:
+    name: Contract suite vs API (allowed to fail)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: crawlee_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      minio:
+        image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+        ports:
+          - 9000:9000
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+          MINIO_DEFAULT_BUCKETS: crawlee-test
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://test:test@localhost:5432/crawlee_test
+      REDIS_URL: redis://localhost:6379
+      S3_ENDPOINT: http://localhost:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_BUCKET: crawlee-test
+      S3_REGION: us-east-1
+      S3_FORCE_PATH_STYLE: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Start the API as the contract target
+        run: packages/contract-suite/scripts/start-core.sh "$GITHUB_ENV"
+      - name: Run the contract suite
+        env:
+          CONTRACT_MAX_RETRIES: '0'
+        run: npm run contract --workspace=@crawlee-cloud/contract-suite
+      - name: API log
+        if: always()
+        run: tail -n 200 packages/contract-suite/.core-api.log || true

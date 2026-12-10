@@ -1,0 +1,13 @@
+{
+  "name": "contract-fixture-crawlee-basic",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node main.js"
+  },
+  "dependencies": {
+    "apify": "^3.2.0",
+    "crawlee": "^3.11.0"
+  }
+}
