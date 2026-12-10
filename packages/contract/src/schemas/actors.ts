@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { decodeBase64Utf8, utf8ByteLength } from '../encoding.js';
 import { zBoolQuery } from './common.js';
 import { SUPPORTED_WEBHOOK_EVENTS } from './webhooks.js';
 
@@ -64,7 +65,7 @@ export const ActorDefinitionSchema = z
   .superRefine((def, ctx) => {
     if (
       def.input !== undefined &&
-      Buffer.byteLength(JSON.stringify(def.input)) > MAX_ACTOR_INPUT_SCHEMA_BYTES
+      utf8ByteLength(JSON.stringify(def.input)) > MAX_ACTOR_INPUT_SCHEMA_BYTES
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -72,7 +73,7 @@ export const ActorDefinitionSchema = z
         message: `actorDefinition.input must be at most ${MAX_ACTOR_INPUT_SCHEMA_BYTES} bytes serialized`,
       });
     }
-    if (def.readme !== undefined && Buffer.byteLength(def.readme) > MAX_ACTOR_README_BYTES) {
+    if (def.readme !== undefined && utf8ByteLength(def.readme) > MAX_ACTOR_README_BYTES) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['readme'],
@@ -88,7 +89,7 @@ export const ActorDefinitionSchema = z
           'actorDefinition must not contain NUL (\\u0000) characters or unpaired UTF-16 surrogates',
       });
     }
-    if (Buffer.byteLength(JSON.stringify(def)) > MAX_ACTOR_DEFINITION_BYTES) {
+    if (utf8ByteLength(JSON.stringify(def)) > MAX_ACTOR_DEFINITION_BYTES) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: [],
@@ -188,7 +189,7 @@ function zBase64Json<T extends z.ZodTypeAny>(schema: T) {
     .string()
     .transform((value, ctx) => {
       try {
-        return JSON.parse(Buffer.from(value, 'base64').toString('utf8')) as unknown;
+        return JSON.parse(decodeBase64Utf8(value)) as unknown;
       } catch {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Must be base64-encoded JSON' });
         return z.NEVER;

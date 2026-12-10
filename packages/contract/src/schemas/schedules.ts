@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { USERNAME_MAX_LENGTH } from '../auth/username.js';
+import { USERNAME_MAX_LENGTH } from '../limits.js';
 
 const cronRegex = /^(\S+\s+){4}\S+$/;
 

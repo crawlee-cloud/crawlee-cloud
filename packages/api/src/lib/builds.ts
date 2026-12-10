@@ -10,7 +10,7 @@
  * pass an actor ID must have authorized access to that actor already.
  */
 
-import type { ActorDefinition } from '../schemas/actors.js';
+import type { ActorDefinition } from '@crawlee-cloud/contract';
 import { query } from '../db/index.js';
 import type { Queryable } from './resolve-actor.js';
 

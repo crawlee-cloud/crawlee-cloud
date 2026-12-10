@@ -114,7 +114,7 @@ jobs:
 
           PKG=$(node -p "require('./packages/cli/package.json').version")
           if [ "$EXPECTED" != "$PKG" ]; then
-            echo "::error::Expected version v$EXPECTED but packages/cli/package.json says $PKG. Bump all 5 workspace package.jsons before tagging."
+            echo "::error::Expected version v$EXPECTED but packages/cli/package.json says $PKG. Bump all 6 workspace package.jsons before tagging."
             exit 1
           fi
           echo "Publishing @crawlee-cloud/cli@$PKG"

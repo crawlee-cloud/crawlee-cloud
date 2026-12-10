@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 ### API
 
+- **New package `@crawlee-cloud/contract`** — the API's Zod request schemas move from `packages/api/src/schemas/` into `packages/contract`, together with the pure list-items helpers (`parseKeyList`, `buildItemProjection`, `isTrueQuery`) and `USERNAME_MAX_LENGTH`. The API imports them from the package; behaviour is unchanged. The package uses no Node built-ins (the two `Buffer` calls in the actor schemas are replaced by `utf8ByteLength` and `decodeBase64Utf8`, tested against `Buffer` on fuzzed input), so other servers implementing the same API, including ones on edge runtimes, can validate requests with the same schemas. The API Docker image builds it first.
 - **`APIFY_CU_PRICE` defaults to `0.20` (behaviour change)** — the "same run on Apify" estimate used `$0.40` per compute unit, which was Apify's Starter rate when the cost card shipped. Apify now lists `$0.20` on Free and Starter, `$0.16` on Scale and `$0.13` on Business, so the default overstated the Apify side by 2x. If you never set `APIFY_CU_PRICE`, the Apify estimate and the savings percentage on finished and future runs drop accordingly (the figure is computed on read, not stored). Set the variable to keep another rate.
 
 ### Dashboard

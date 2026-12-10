@@ -4,8 +4,12 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { zBoolQuery } from '../src/schemas/common.js';
-import { ListRunsQuerySchema, RUN_STATUSES, UpdateRunSchema } from '../src/schemas/runs.js';
+import {
+  zBoolQuery,
+  ListRunsQuerySchema,
+  RUN_STATUSES,
+  UpdateRunSchema,
+} from '@crawlee-cloud/contract';
 
 describe('zBoolQuery', () => {
   it.each([

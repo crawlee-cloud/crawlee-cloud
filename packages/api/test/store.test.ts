@@ -20,7 +20,7 @@ vi.mock('../src/db/index.js', () => ({
 }));
 
 import { storeRoutes, formatStoreItem, storeInputSchema } from '../src/routes/store.js';
-import { StoreListQuerySchema } from '../src/schemas/store.js';
+import { StoreListQuerySchema } from '@crawlee-cloud/contract';
 
 const row = (overrides: Record<string, unknown> = {}) => ({
   id: 'actor-1',

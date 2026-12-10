@@ -21,7 +21,7 @@ vi.mock('../src/lib/image-ownership.js', () => ({
 }));
 
 import { actorsRoutes } from '../src/routes/actors.js';
-import { CreateActorSchema, UpdateActorSchema } from '../src/schemas/actors.js';
+import { CreateActorSchema, UpdateActorSchema } from '@crawlee-cloud/contract';
 
 const mockQuery = vi.fn();
 /** BEGIN/COMMIT/ROLLBACK and release() calls on pooled clients, in order. */

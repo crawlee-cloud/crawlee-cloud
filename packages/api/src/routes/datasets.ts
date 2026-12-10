@@ -12,7 +12,7 @@ import { putDatasetBatch, deleteDatasetS3Prefix } from '../storage/s3.js';
 import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.js';
 import { authenticate } from '../auth/middleware.js';
 import { config } from '../config.js';
-import { CreateDatasetSchema } from '../schemas/datasets.js';
+import { CreateDatasetSchema } from '@crawlee-cloud/contract';
 
 interface DatasetRow {
   id: string;

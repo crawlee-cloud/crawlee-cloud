@@ -11,14 +11,17 @@ WORKDIR /app
 # Install dependencies first (cache layer)
 COPY package*.json ./
 COPY packages/api/package*.json ./packages/api/
+COPY packages/contract/package*.json ./packages/contract/
 
-RUN npm ci --workspace=@crawlee-cloud/api --ignore-scripts
+RUN npm ci --workspace=@crawlee-cloud/api --workspace=@crawlee-cloud/contract --ignore-scripts
 
 # Copy source and build
 COPY tsconfig.base.json ./
+COPY packages/contract ./packages/contract
 COPY packages/api ./packages/api
 
-RUN npm run build --workspace=@crawlee-cloud/api
+RUN npm run build --workspace=@crawlee-cloud/contract && \
+  npm run build --workspace=@crawlee-cloud/api
 
 # Stage 2: Production
 FROM node:20-alpine AS production
@@ -33,9 +36,11 @@ RUN addgroup -g 1001 -S nodejs && \
 COPY --from=builder /app/package*.json ./
 COPY --from=builder /app/packages/api/package*.json ./packages/api/
 COPY --from=builder /app/packages/api/dist ./packages/api/dist
+COPY --from=builder /app/packages/contract/package*.json ./packages/contract/
+COPY --from=builder /app/packages/contract/dist ./packages/contract/dist
 
 # Install production dependencies only
-RUN npm ci --omit=dev --workspace=@crawlee-cloud/api --ignore-scripts
+RUN npm ci --omit=dev --workspace=@crawlee-cloud/api --workspace=@crawlee-cloud/contract --ignore-scripts
 
 USER nodejs
 

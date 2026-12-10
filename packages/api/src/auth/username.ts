@@ -14,7 +14,9 @@
  * test/integration/username.int.test.ts).
  */
 
-export const USERNAME_MAX_LENGTH = 30;
+import { USERNAME_MAX_LENGTH } from '@crawlee-cloud/contract';
+
+export { USERNAME_MAX_LENGTH };
 
 /** Base length that leaves room for a `-NNN` suffix within the max. */
 const USERNAME_BASE_MAX_LENGTH = 26;

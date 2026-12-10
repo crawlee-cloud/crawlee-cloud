@@ -5,8 +5,12 @@
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import { nanoid } from 'nanoid';
 import type { z } from 'zod';
-import { CreateWebhookSchema, UpdateWebhookSchema } from '../schemas/webhooks.js';
-import { TERMINAL_RUN_STATUSES, type RunStatus } from '../schemas/runs.js';
+import {
+  CreateWebhookSchema,
+  UpdateWebhookSchema,
+  TERMINAL_RUN_STATUSES,
+  type RunStatus,
+} from '@crawlee-cloud/contract';
 import { resolveActor, ACTOR_NOT_FOUND } from '../lib/resolve-actor.js';
 import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';

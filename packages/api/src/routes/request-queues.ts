@@ -21,14 +21,14 @@ import {
   isLocked as _isLocked,
 } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
-import { zBoolQuery } from '../schemas/common.js';
+import { zBoolQuery } from '@crawlee-cloud/contract';
 import {
   CreateQueueSchema,
   AddRequestSchema,
   BatchAddRequestSchema,
   UpdateRequestSchema,
   LockSecsSchema,
-} from '../schemas/request-queues.js';
+} from '@crawlee-cloud/contract';
 
 interface QueueRow {
   id: string;
