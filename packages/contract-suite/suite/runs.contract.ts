@@ -17,6 +17,12 @@ import {
 
 const TERMINAL = ['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED-OUT'];
 
+// An abort may answer ABORTING or ABORTED (apify-client allows both), so the
+// golden records only whether the abort was accepted, not which of the two.
+function abortOutcome(run: { status?: string } | undefined): { abortAccepted: boolean } {
+  return { abortAccepted: run?.status === 'ABORTING' || run?.status === 'ABORTED' };
+}
+
 async function waitForStatus(
   ctx: ScenarioContext,
   runId: string,
@@ -234,9 +240,12 @@ defineContractSuite(
         const aborted = await ctx.capture(
           'abortRunning',
           () => ctx.client.run(slow.id).abort(),
-          (r) => ({ status: r.status })
+          abortOutcome
         );
         expectOk(aborted);
+        expect(aborted.ok && abortOutcome(aborted.value).abortAccepted, 'abort answer status').toBe(
+          true
+        );
         const final = await waitForStatus(ctx, slow.id, TERMINAL);
         ctx.observe('finalAfterAbort', { status: final?.status });
         expect(final?.status).toBe('ABORTED');
@@ -244,12 +253,19 @@ defineContractSuite(
         const gracefully = await ctx.client.actor(actor.id).start({ sleepSecs: 120 });
         ctx.cleanup(() => ctx.client.run(gracefully.id).abort());
         await waitForStatus(ctx, gracefully.id, ['RUNNING'], 180_000);
-        await ctx.capture(
+        const abortedGracefully = await ctx.capture(
           'abortGracefully',
           () => ctx.client.run(gracefully.id).abort({ gracefully: true }),
-          (r) => ({ status: r.status })
+          abortOutcome
         );
-        await waitForStatus(ctx, gracefully.id, TERMINAL);
+        expectOk(abortedGracefully);
+        expect(
+          abortedGracefully.ok && abortOutcome(abortedGracefully.value).abortAccepted,
+          'abort answer status'
+        ).toBe(true);
+        const finalGraceful = await waitForStatus(ctx, gracefully.id, TERMINAL);
+        ctx.observe('finalAfterGracefulAbort', { status: finalGraceful?.status });
+        expect(finalGraceful?.status).toBe('ABORTED');
       },
     },
     {
