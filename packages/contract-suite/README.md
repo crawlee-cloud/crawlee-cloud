@@ -110,7 +110,7 @@ Re-run the recorder (all of it, or a file filter) and review the diff like code:
 Limits of account-value scrubbing:
 
 - Values of 8 characters or more, and anything with an `@`, are matched as case-insensitive substrings. Shorter ones (a 3 to 7 character username) are matched in exact case and only as a whole word or path segment, so a username `run` does not eat `RUNNING` or `/actor-runs`. So with the username `alice`, `ALICE` is left as is, and the pre-write check does not catch it either. Values under 3 characters are not scrubbed.
-- Object keys are scrubbed too. A short username that is also a field name (say `status`) would turn that key into `<redacted>` and make the goldens depend on the account. Record from an account whose username is not a field name in the API.
+- Object keys are scrubbed of long values and emails only. A short username that is also a field name (say `status`) leaves that key alone, so comparing against a target with such a username still works; recording from such an account is refused by the pre-write check.
 
 Binary bodies (xlsx) are recorded as their first four bytes (`504b0304`, a zip archive).
 

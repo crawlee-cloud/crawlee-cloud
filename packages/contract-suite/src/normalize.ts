@@ -227,7 +227,13 @@ function collectIds(value: unknown, out: Set<string>, key?: string): void {
 }
 
 interface Replacer {
-  (s: string): string;
+  /**
+   * `isKey`: the string is an object key. Short account values (see
+   * isLooseSecret) are then left alone, so a username like `status` cannot
+   * rename a schema field; a recording still fails closed, because
+   * assertNoSecrets finds such a value in the key.
+   */
+  (s: string, isKey?: boolean): string;
 }
 
 function buildStringReplacer(opts: NormalizeOptions, ids: Set<string>): Replacer {
@@ -238,7 +244,7 @@ function buildStringReplacer(opts: NormalizeOptions, ids: Set<string>): Replacer
   const idList = [...ids].sort((a, b) => b.length - a.length);
   const secretRes = pairs
     .sort((a, b) => b[1].length - a[1].length)
-    .map(([s, v]) => secretPattern(s, v, 'g'));
+    .map(([s, v]) => ({ re: secretPattern(s, v, 'g'), loose: isLooseSecret(s) }));
   // Tolerant of a trailing slash on either side.
   const webhookRe = opts.webhookUrl
     ? new RegExp(`${escapeRegExp(opts.webhookUrl.replace(/\/+$/, ''))}/?`, 'g')
@@ -248,14 +254,16 @@ function buildStringReplacer(opts: NormalizeOptions, ids: Set<string>): Replacer
   const origin = originOf(opts.baseUrl);
   const originRe = origin ? new RegExp(escapeRegExp(origin), 'g') : undefined;
 
-  return (input: string): string => {
+  return (input: string, isKey = false): string => {
     let s = input;
     for (const re of TOKEN_SHAPES) s = s.replace(re, PLACEHOLDER.redacted);
     s = s.replace(TOKEN_PARAM, `$1${PLACEHOLDER.redacted}`);
     // Apify's own `signature` first; the generic pass skips values already replaced.
     s = s.replace(SIGNATURE_PARAM, `$1${PLACEHOLDER.signature}`);
     s = s.replace(PRESIGNED_PARAMS, `$1${PLACEHOLDER.redacted}`);
-    for (const re of secretRes) s = s.replace(re, PLACEHOLDER.redacted);
+    for (const { re, loose } of secretRes) {
+      if (loose || !isKey) s = s.replace(re, PLACEHOLDER.redacted);
+    }
     s = s.replace(SIGNATURE_PARAM, `$1${PLACEHOLDER.signature}`);
     if (webhookRe) s = s.replace(webhookRe, PLACEHOLDER.webhookUrl);
     s = s.replace(CONSOLE_ORIGIN, PLACEHOLDER.console);
@@ -324,7 +332,7 @@ function walk(
 
   const out: Record<string, unknown> = {};
   for (const k of Object.keys(value).sort()) {
-    out[replace(k)] = walk((value as Record<string, unknown>)[k], replace, k, key);
+    out[replace(k, true)] = walk((value as Record<string, unknown>)[k], replace, k, key);
   }
   return out;
 }

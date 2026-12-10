@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_GOLDENS_DIR, loadConfig } from '../src/config.js';
 import type { ContractConfig } from '../src/config.js';
 import { fetchIdentity, makeClient } from '../src/harness.js';
+import { assertNoSecrets, normalize, PLACEHOLDER, SecretLeakError } from '../src/normalize.js';
 
 describe('record mode guard: canonical goldens directory', () => {
   it('refuses a symlink that points at the committed goldens directory', () => {
@@ -61,5 +62,25 @@ describe('fetchIdentity fails closed when recording', () => {
     await expect(withMeAnswer(200, { data: { email: 'a@b.c' } }, true)).rejects.toThrow(
       /users\/me/
     );
+  });
+});
+
+describe('short account values and object keys', () => {
+  it('leaves a field name alone when a short username equals it', () => {
+    expect(normalize({ status: 404, note: 'by status' }, { secrets: ['status'] })).toEqual({
+      status: 404,
+      note: `by ${PLACEHOLDER.redacted}`,
+    });
+  });
+
+  it('still scrubs long account values from keys', () => {
+    expect(normalize({ 'alice-long-username': 1 }, { secrets: ['alice-long-username'] })).toEqual({
+      [PLACEHOLDER.redacted]: 1,
+    });
+  });
+
+  it('a recording still fails closed on a short username left in a key', () => {
+    const golden = JSON.stringify(normalize({ status: 404 }, { secrets: ['status'] }));
+    expect(() => assertNoSecrets(golden, ['status'])).toThrow(SecretLeakError);
   });
 });
