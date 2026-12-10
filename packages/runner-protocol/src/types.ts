@@ -433,7 +433,11 @@ export interface Rejection {
 export interface StepResult {
   state: ProtocolState;
   effects: Effect[];
-  /** Set when the message was refused. Effects may still be present (e.g. kill a stale container). */
+  /**
+   * Set when the message was refused. Effects may still be present (e.g. kill
+   * a stale container), and so may state changes (due deadlines; the abort of
+   * an unrecoverable LOST run): always commit `state` and apply `effects`.
+   */
   rejection?: Rejection;
   /** Set when the message was an already-applied state change (replay); acked, nothing else. */
   duplicate?: true;

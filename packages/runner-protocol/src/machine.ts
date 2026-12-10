@@ -941,7 +941,7 @@ function onRunStatus(tx: Tx, m: Extract<Message, { type: 'runner.run_status' }>)
       to: m.status,
     });
   }
-  // Validate before touching anything, so a rejected report changes nothing.
+  // Validate before touching anything, so an illegal report changes nothing.
   const from = claim.run.status === 'LOST' ? claim.run.lost!.from : claim.run.status;
   const plan = planReport(from, m.status);
   if (plan === null) {
@@ -956,6 +956,8 @@ function onRunStatus(tx: Tx, m: Extract<Message, { type: 'runner.run_status' }>)
     );
   }
   const run = tx.mutRun(m.runId);
+  // The one rejection that commits a transition: the run was aborted just now
+  // (state and effects must be kept, README decision 15).
   if (run.status === 'LOST' && !recover(tx, run, m.connectionId)) {
     return reject('run_terminal', `run ${m.runId} could not be recovered and was aborted`, {
       runId: m.runId,
@@ -1276,10 +1278,14 @@ function dispatch(tx: Tx): void {
  * - Pure: no I/O, no clock, no randomness. `now` is the server time in ms.
  * - Never throws. Malformed messages and illegal transitions come back as a
  *   typed `rejection`; an internal bug comes back as `internal_error` with
- *   the input state unchanged.
+ *   the input state unchanged. Commit the returned state and apply the
+ *   effects even when there is a rejection: due deadlines (and, for a report
+ *   on an unrecoverable LOST run, its abort) still happened.
  * - Never mutates `state`. If nothing changed, the same object is returned.
  * - Deadlines that are due at `now` are applied before the message, so the
- *   result doesn't depend on whether the host's timer fired first.
+ *   result doesn't depend on whether the host's timer fired first. A
+ *   message that fails validation returns the state unchanged, deadlines
+ *   included; the next valid step applies them.
  */
 export function step(
   state: ProtocolState,
