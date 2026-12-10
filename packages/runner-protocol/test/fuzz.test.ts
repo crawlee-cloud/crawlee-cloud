@@ -1,0 +1,532 @@
+/**
+ * Property test: random message sequences (including garbage, stale epochs,
+ * stale connections and spurious timer firings) never produce an illegal
+ * state, terminal states are absorbing, and the machine never throws or
+ * mutates its input. Seeded, so a failure prints a reproducible seed.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  createState,
+  step,
+  timerKey,
+  type Effect,
+  type Message,
+  type ProtocolState,
+  type RunRecord,
+  type TimerRef,
+  getRun,
+  listRuns,
+  runShardKey,
+  requirementClass,
+} from '../src/index.js';
+
+// Written out here on purpose, not imported from src: the test checks the
+// machine against the protocol's lifecycle, not against itself.
+const EDGES: Record<string, string[]> = {
+  QUEUED: ['LEASED', 'ABORTED'],
+  LEASED: ['QUEUED', 'STARTING', 'ABORTED'],
+  STARTING: ['RUNNING', 'FAILED', 'ABORTING', 'TIMING_OUT', 'LOST'],
+  RUNNING: ['SUCCEEDED', 'FAILED', 'ABORTING', 'TIMING_OUT', 'TIMED_OUT', 'LOST'],
+  ABORTING: ['ABORTED'],
+  TIMING_OUT: ['TIMED_OUT'],
+  LOST: ['RUNNING', 'STARTING', 'FAILED', 'ABORTED'],
+  SUCCEEDED: [],
+  FAILED: [],
+  ABORTED: [],
+  TIMED_OUT: [],
+};
+const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT']);
+const SLOT_USING = new Set(['LEASED', 'STARTING', 'RUNNING', 'ABORTING', 'TIMING_OUT', 'LOST']);
+const HOLDING = new Set(['STARTING', 'RUNNING', 'ABORTING', 'TIMING_OUT']);
+const SERVER_TYPES = new Set([
+  'offer',
+  'lease_revoked',
+  'abort',
+  'ack',
+  'queue_opened',
+  'drain',
+  'resume',
+]);
+
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const v of Object.values(value)) deepFreeze(v);
+  }
+  return value;
+}
+
+const RUNS = ['a', 'b', 'c', 'd', 'e'];
+const RUNNERS = ['r1', 'r2', 'r3'];
+const CONNS = ['c1', 'c2', 'c3'];
+const INSTANCES = ['i1', 'i2'];
+const REPORTED = ['RUNNING', 'SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT'] as const;
+
+/** Cheap assertion: the message is only built on failure (the fuzz loop is hot). */
+function check(cond: boolean, msg: () => string): void {
+  if (!cond) throw new Error(msg());
+}
+
+function checkRun(run: RunRecord, where: () => string): void {
+  const s = run.status;
+  const fail = (what: string) => () =>
+    `${where()}: run ${run.id} (${s}) ${what}: ${JSON.stringify(run)}`;
+  if (s === 'QUEUED') {
+    check(
+      run.runnerId === null && run.offerExpiresAt === null && run.lease === null,
+      fail('queued with a holder')
+    );
+  }
+  if (s === 'LEASED') {
+    check(run.runnerId !== null && run.offerExpiresAt !== null, fail('leased without an offer'));
+    check(run.lease === null && run.epoch > 0, fail('leased with a lease or epoch 0'));
+  }
+  if (HOLDING.has(s)) {
+    check(run.runnerId !== null && run.lease !== null, fail('holding without a lease'));
+    check(run.lost === null && run.offerExpiresAt === null, fail('holding with lost/offer'));
+  }
+  if (s === 'LOST') {
+    check(run.lost !== null && run.lease !== null, fail('lost without lost/lease'));
+    check(run.lost.graceEndsAt > run.lost.at, fail('grace ends before it starts'));
+  }
+  if (TERMINAL.has(s)) {
+    check(
+      run.lease === null && run.lost === null && run.offerExpiresAt === null,
+      fail('terminal with a lease')
+    );
+    check(run.finishedAt !== null, fail('terminal without finishedAt'));
+  } else {
+    check(run.finishedAt === null, fail('finishedAt before terminal'));
+  }
+}
+
+function runSequence(seed: number, steps: number, edges: Set<string>): void {
+  const rnd = mulberry32(seed);
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)];
+  const chance = (p: number) => rnd() < p;
+
+  let state: ProtocolState = createState(chance(0.5) ? {} : { lostGraceMs: 60_000 });
+  let now = 1_000_000;
+  const timers = new Map<string, { timer: TimerRef; at: number }>();
+  const terminalEvents = new Map<string, number>();
+  const leaseStarted = new Map<string, number>();
+  const leaseEnded = new Map<string, number>();
+
+  const epochFor = (runId: string): number => {
+    const e = getRun(state, runId)?.epoch ?? 0;
+    return chance(0.75) ? e : Math.max(0, e + pick([-2, -1, 1]));
+  };
+  const runnerFields = () => {
+    const runnerId = pick(RUNNERS);
+    const current = state.runners[runnerId]?.connectionId;
+    return {
+      runnerId,
+      connectionId: current && chance(0.85) ? current : `${runnerId}-${pick(CONNS)}`,
+    };
+  };
+  /** A message as a well-behaved holder of `runId` would send it. */
+  const holder = (runId: string) => {
+    const run = getRun(state, runId);
+    const runnerId = run?.runnerId;
+    const connectionId = runnerId ? state.runners[runnerId]?.connectionId : null;
+    if (!run || !runnerId || !connectionId) return null;
+    return { runnerId, connectionId, runId, epoch: run.epoch, seq: run.lastSeq + 1 };
+  };
+  const claims = () =>
+    RUNS.filter(() => chance(0.3)).map((runId) => ({ runId, epoch: epochFor(runId) }));
+
+  const randomMessage = (): unknown => {
+    const r = rnd();
+    if (r < 0.03) return pick([null, 42, 'x', [], { type: 'nope' }, { type: 'api.abort' }]);
+    const runId = pick(RUNS);
+    const h = chance(0.45) ? holder(runId) : null;
+    if (h) {
+      switch (pick(['accept', 'status', 'status', 'metrics', 'queue'] as const)) {
+        case 'accept':
+          return {
+            type: 'runner.accept',
+            runnerId: h.runnerId,
+            connectionId: h.connectionId,
+            runId,
+            epoch: h.epoch,
+          };
+        case 'status':
+          return {
+            type: 'runner.run_status',
+            ...h,
+            status: pick([...REPORTED, 'RUNNING', 'RUNNING', 'RUNNING']),
+          };
+        case 'metrics':
+          return {
+            type: 'runner.metrics',
+            runnerId: h.runnerId,
+            connectionId: h.connectionId,
+            leases: [{ runId, epoch: h.epoch }],
+          };
+        case 'queue':
+          return {
+            type: 'runner.queue_open',
+            runnerId: h.runnerId,
+            connectionId: h.connectionId,
+            runId,
+            epoch: h.epoch,
+            queueName: pick(['q1', 'q2']),
+          };
+      }
+    }
+    switch (
+      pick([
+        'create',
+        'create',
+        'abort',
+        'set_status',
+        'drain',
+        'resume',
+        'enroll',
+        'unrecoverable',
+        'prune',
+        'hello',
+        'hello',
+        'ping',
+        'metrics',
+        'metrics',
+        'accept',
+        'accept',
+        'decline',
+        'status',
+        'status',
+        'status',
+        'drained',
+        'queue',
+        'release',
+        'disconnect',
+        'timer',
+      ] as const)
+    ) {
+      case 'create':
+        return {
+          type: 'api.create_run',
+          runId,
+          memoryMb: pick([0, 512, 2048]),
+          labels: chance(0.2) ? ['browser'] : [],
+          timeoutMs: chance(0.3) ? pick([10_000, 120_000]) : null,
+          maxRetriesOnLost: pick([0, 0, 1]),
+        };
+      case 'abort':
+        return { type: 'api.abort', runId };
+      case 'set_status':
+        return {
+          type: 'api.set_status',
+          runId,
+          status: pick(['ABORTED', 'SUCCEEDED', 'RUNNING', 'TIMED-OUT']),
+        };
+      case 'drain':
+        return { type: 'api.drain', runnerId: pick(RUNNERS) };
+      case 'resume':
+        return { type: 'api.resume', runnerId: pick(RUNNERS) };
+      case 'enroll':
+        return { type: 'host.runner_enrolled', runnerId: pick(RUNNERS) };
+      case 'unrecoverable':
+        return { type: 'host.mark_unrecoverable', runId, reason: 'cap' };
+      case 'prune':
+        // Everything finished so far (the fuzz clock only moves forward).
+        return { type: 'host.prune_runs', finishedBefore: Number.MAX_SAFE_INTEGER };
+      case 'hello': {
+        const runnerId = pick(RUNNERS);
+        return {
+          type: 'runner.hello',
+          runnerId,
+          connectionId: `${runnerId}-${pick(CONNS)}`,
+          instanceId: pick(INSTANCES),
+          capacity: { slots: pick([0, 1, 2, 3]), memoryMb: pick([1024, 4096]) },
+          labels: chance(0.3) ? ['browser'] : [],
+          leases: claims(),
+        };
+      }
+      case 'ping':
+        return { type: 'runner.ping', ...runnerFields() };
+      case 'metrics':
+        return { type: 'runner.metrics', ...runnerFields(), leases: claims() };
+      case 'accept':
+        return { type: 'runner.accept', ...runnerFields(), runId, epoch: epochFor(runId) };
+      case 'decline':
+        return { type: 'runner.decline', ...runnerFields(), runId, epoch: epochFor(runId) };
+      case 'status':
+        return {
+          type: 'runner.run_status',
+          ...runnerFields(),
+          runId,
+          epoch: epochFor(runId),
+          seq: Math.floor(rnd() * 6),
+          status: pick(REPORTED),
+          reportedAt: Math.floor(rnd() * 1e12),
+        };
+      case 'drained':
+        return { type: 'runner.drained', ...runnerFields() };
+      case 'queue':
+        return {
+          type: 'runner.queue_open',
+          ...runnerFields(),
+          runId,
+          epoch: epochFor(runId),
+          queueName: pick(['q1', 'q2']),
+        };
+      case 'release':
+        return { type: 'api.release_queue', queueName: pick(['q1', 'q2']) };
+      case 'disconnect':
+        return { type: 'runner.disconnected', ...runnerFields() };
+      case 'timer':
+        // Spurious / duplicate firing.
+        return chance(0.5)
+          ? {
+              type: 'timer.fired',
+              timer: { kind: pick(['offer', 'lease', 'grace', 'run_timeout']), runId },
+            }
+          : { type: 'timer.fired', timer: { kind: 'offline', runnerId: pick(RUNNERS) } };
+    }
+  };
+
+  const apply = (message: unknown) => {
+    const prev = deepFreeze(state);
+    const observed = chance(0.3)
+      ? {
+          lastPingAt: Object.fromEntries(
+            RUNNERS.filter(() => chance(0.5)).map((r) => [r, now - Math.floor(rnd() * 200_000)])
+          ),
+        }
+      : undefined;
+    let result;
+    try {
+      result = step(prev, message as Message, now, observed);
+    } catch (err) {
+      throw new Error(`seed ${seed}: step threw on ${JSON.stringify(message)}: ${String(err)}`);
+    }
+    const where = () => `seed ${seed} at ${now} after ${JSON.stringify(message)}`;
+    check(
+      result.rejection?.code !== 'internal_error',
+      () => `${where()}: ${result.rejection?.message}`
+    );
+    const next = result.state;
+    // Plain JSON in, plain JSON out (checked on a sample: it's the slow part).
+    if (chance(0.1)) expect(JSON.parse(JSON.stringify(next)), where()).toEqual(next);
+
+    // Every run sits in its own shard, and no shard is empty.
+    for (const [key, shard] of Object.entries(next.runShards)) {
+      check(Object.keys(shard).length > 0, () => `${where()}: empty shard ${key}`);
+      for (const id of Object.keys(shard)) {
+        check(
+          runShardKey(id, next.runShardCount) === key,
+          () => `${where()}: run ${id} in shard ${key}`
+        );
+      }
+    }
+    // The indexes are exactly what the statuses say, in order, no duplicates.
+    const derive = (pick: (st: string) => boolean) =>
+      listRuns(next)
+        .filter((r) => pick(r.status))
+        .sort((a, b) => a.order - b.order)
+        .map((r) => r.id);
+    const queuedByClass: Record<string, string[]> = {};
+    for (const id of derive((st) => st === 'QUEUED')) {
+      const cls = requirementClass(getRun(next, id));
+      (queuedByClass[cls] ??= []).push(id);
+    }
+    const sortedEntries = (o: Record<string, string[]>) =>
+      JSON.stringify(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1)));
+    check(
+      sortedEntries(next.queued) === sortedEntries(queuedByClass),
+      () => `${where()}: queued index ${JSON.stringify(next.queued)}`
+    );
+    check(
+      JSON.stringify(next.active) ===
+        JSON.stringify(derive((st) => st !== 'QUEUED' && !TERMINAL.has(st))),
+      () => `${where()}: active index ${JSON.stringify(next.active)}`
+    );
+
+    const pruned: string[] = [];
+    const endedNow = new Set(
+      (result.effects as Effect[])
+        .filter((e) => e.type === 'run_status_changed' && TERMINAL.has(e.to))
+        .map((e) => (e as Extract<Effect, { type: 'run_status_changed' }>).runId)
+    );
+    for (const [id, before] of listRuns(prev).map((r) => [r.id, r] as const)) {
+      const after = getRun(next, id);
+      if (after === undefined && message.type === 'host.prune_runs') {
+        // Only finished runs (before or in this step) not waiting for a retry.
+        check(
+          (TERMINAL.has(before.status) || endedNow.has(id)) && !before.retryPending,
+          () => `${where()}: pruned ${id} (${before.status}, retryPending ${before.retryPending})`
+        );
+        pruned.push(id);
+        continue;
+      }
+      check(after !== undefined, () => `${where()}: run ${id} vanished`);
+      check(after.epoch >= before.epoch, () => `${where()}: epoch of ${id} decreased`);
+      if (TERMINAL.has(before.status)) {
+        check(
+          after.status === before.status,
+          () => `${where()}: terminal ${id} left ${before.status}`
+        );
+        check(
+          after.finishedAt === before.finishedAt,
+          () => `${where()}: finishedAt of ${id} changed`
+        );
+      }
+    }
+    for (const run of listRuns(next)) checkRun(run, where);
+    for (const r of Object.values(next.runners)) {
+      // A live runner always has an armed offline deadline.
+      if (r.connectionId !== null && !r.offline && !r.revoked) {
+        check(
+          r.offlineCheckAt !== null,
+          () => `${where()}: runner ${r.id} has no offline deadline`
+        );
+      }
+    }
+    for (const e of result.effects as Effect[]) {
+      if (e.type === 'run_status_changed') {
+        check(EDGES[e.from].includes(e.to), () => `${where()}: illegal ${e.from} → ${e.to}`);
+        edges.add(`${e.from}→${e.to}`);
+      }
+      if (e.type === 'emit_webhook' && e.eventType !== 'ACTOR.RUN.CREATED') {
+        terminalEvents.set(e.runId, (terminalEvents.get(e.runId) ?? 0) + 1);
+        check(
+          terminalEvents.get(e.runId) === 1,
+          () => `${where()}: second terminal event for ${e.runId}`
+        );
+        check(
+          e.eventId === `${e.runId}:terminal`,
+          () => `${where()}: unstable event id ${e.eventId}`
+        );
+      }
+      if (e.type === 'lease_started') {
+        leaseStarted.set(e.runId, (leaseStarted.get(e.runId) ?? 0) + 1);
+        check(
+          leaseStarted.get(e.runId) === 1,
+          () => `${where()}: second lease start for ${e.runId}`
+        );
+        check(e.at === now, () => `${where()}: lease start is not server time`);
+      }
+      if (e.type === 'lease_ended') {
+        leaseEnded.set(e.runId, (leaseEnded.get(e.runId) ?? 0) + 1);
+        check(leaseEnded.get(e.runId) === 1, () => `${where()}: second lease end for ${e.runId}`);
+        check(
+          e.at >= e.startedAt && e.at <= now,
+          () => `${where()}: lease end outside server bounds`
+        );
+      }
+      if (e.type === 'send') {
+        // The server vocabulary is closed (nothing can touch the allowlist).
+        check(
+          SERVER_TYPES.has(e.message.type),
+          () => `${where()}: unknown server message ${e.message.type}`
+        );
+      }
+      if (e.type === 'schedule_timer') timers.set(timerKey(e.timer), { timer: e.timer, at: e.at });
+      if (e.type === 'cancel_timer') timers.delete(timerKey(e.timer));
+    }
+    // A pruned run ended with exactly one terminal webhook; then forget its
+    // counters (the fuzz reuses run IDs; a real host never does).
+    for (const id of pruned) {
+      check(
+        terminalEvents.get(id) === 1,
+        () => `${where()}: pruned ${id} with ${terminalEvents.get(id) ?? 0} terminal events`
+      );
+      terminalEvents.delete(id);
+      leaseStarted.delete(id);
+      leaseEnded.delete(id);
+    }
+    // Capacity: a runner that got an offer in this step is not overbooked.
+    const offeredTo = new Set(
+      (result.effects as Effect[]).flatMap((e) =>
+        e.type === 'send' && e.message.type === 'offer' ? [e.runnerId] : []
+      )
+    );
+    for (const runnerId of offeredTo) {
+      const r = next.runners[runnerId]!;
+      const used = listRuns(next).filter(
+        (run) => run.runnerId === runnerId && SLOT_USING.has(run.status)
+      );
+      let memory = 0;
+      for (const run of used) memory += Number(run.memoryMb);
+      check(
+        used.length <= r.capacity.slots && memory <= r.capacity.memoryMb,
+        () =>
+          `${where()}: runner ${runnerId} overbooked (${used.length}/${r.capacity.slots} slots, ${memory}/${r.capacity.memoryMb} MB)`
+      );
+    }
+    // A stopping run has a stop deadline and its lease never runs past it;
+    // no other run has one.
+    for (const run of listRuns(next)) {
+      const stopping = run.status === 'ABORTING' || run.status === 'TIMING_OUT';
+      check(
+        stopping
+          ? run.stopDeadlineAt !== null &&
+              (run.lease === null || run.lease.expiresAt <= run.stopDeadlineAt)
+          : run.stopDeadlineAt === null,
+        () =>
+          `${where()}: ${run.id} is ${run.status} with stopDeadlineAt ${run.stopDeadlineAt}, lease ${run.lease?.expiresAt}`
+      );
+    }
+    // No run timer is left pending once a run is terminal.
+    for (const run of listRuns(next)) {
+      if (!TERMINAL.has(run.status)) continue;
+      for (const kind of ['offer', 'lease', 'grace', 'run_timeout'] as const) {
+        check(
+          !timers.has(timerKey({ kind, runId: run.id })),
+          () => `${where()}: ${kind} timer still pending for terminal run ${run.id}`
+        );
+      }
+    }
+    state = next;
+  };
+
+  for (let i = 0; i < steps; i++) {
+    // Advance the clock, firing due timers the way a host would.
+    if (chance(0.4)) {
+      const target = now + Math.floor(rnd() * pick([5_000, 30_000, 60_000, 400_000]));
+      for (;;) {
+        const due = [...timers.values()]
+          .filter((t) => t.at <= target)
+          .sort((x, y) => x.at - y.at)[0];
+        if (!due) break;
+        timers.delete(timerKey(due.timer));
+        now = Math.max(now, due.at);
+        apply({ type: 'timer.fired', timer: due.timer });
+      }
+      now = target;
+    }
+    apply(randomMessage());
+  }
+
+  // Terminal webhook iff terminal status, for every run.
+  for (const run of listRuns(state)) {
+    expect(terminalEvents.get(run.id) ?? 0, `seed ${seed}: run ${run.id}`).toBe(
+      TERMINAL.has(run.status) ? 1 : 0
+    );
+  }
+}
+
+describe('fuzz: random message sequences', () => {
+  it('never reach an illegal state; terminal states are absorbing; every lifecycle edge is exercised', () => {
+    const edges = new Set<string>();
+    for (let seed = 1; seed <= 1000; seed++) runSequence(seed, 250, edges);
+    // The generator is not vacuous: across the seeds it walks every edge of
+    // the lifecycle, so the invariants above were checked on all of them.
+    const all = Object.entries(EDGES).flatMap(([from, tos]) => tos.map((to) => `${from}→${to}`));
+    expect([...all].filter((e) => !edges.has(e))).toEqual([]);
+    // About 2 s alone, but CI runs every package's coverage suite in
+    // parallel; the default 5 s timeout is too tight under that load.
+  }, 60_000);
+});

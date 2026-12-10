@@ -1,0 +1,51 @@
+{
+  "name": "@crawlee-cloud/runner-protocol",
+  "version": "1.7.0",
+  "description": "Runner protocol v2: the pure server-side state machine for runs, leases, timers and runners, shared by Crawlee Cloud control planes",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist coverage",
+    "lint": "eslint src test",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "prepack": "npm run clean && npm run build"
+  },
+  "keywords": [
+    "crawlee",
+    "apify",
+    "runner",
+    "state-machine"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/crawlee-cloud/crawlee-cloud.git",
+    "directory": "packages/runner-protocol"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.12"
+  }
+}

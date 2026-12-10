@@ -1,18 +1,21 @@
 name: Publish npm packages
 
-# Publishes @crawlee-cloud/cli and @crawlee-cloud/contract. The file keeps
+# Publishes @crawlee-cloud/cli, @crawlee-cloud/contract and
+# @crawlee-cloud/runner-protocol. The file keeps
 # its old name on purpose: each package's trusted-publisher setting on
 # npmjs.com names this workflow file, so renaming it breaks publishing.
 
 # Tag-driven publish. We use a synchronized-version flow across the
-# monorepo (root + api + cli + contract + dashboard + runner all bump in lockstep
+# monorepo (root + api + cli + contract + dashboard + runner + runner-protocol
+# all bump in lockstep
 # via a chore(release) PR), so the right trigger is the v* tag we push
 # AFTER that PR merges — not push-to-main, which the previous version
 # of this workflow used and which silently skipped every release commit
 # because the path filter excluded package.json edits.
 #
 # Trusted publishing: this workflow assumes the npm packages
-# `@crawlee-cloud/cli` and `@crawlee-cloud/contract` are configured for
+# `@crawlee-cloud/cli`, `@crawlee-cloud/contract` and
+# `@crawlee-cloud/runner-protocol` are configured for
 # OIDC trusted publishing from the `crawlee-cloud/crawlee-cloud` repo
 # and this workflow file. No NPM_TOKEN secret needed —
 # `id-token: write` + `--provenance` is what npm verifies. If trusted
@@ -117,35 +120,33 @@ jobs:
             EXPECTED="${TAG_REF#refs/tags/v}"
           fi
 
-          for DIR in cli contract; do
+          for DIR in cli contract runner-protocol; do
             PKG=$(node -p "require('./packages/$DIR/package.json').version")
             if [ "$EXPECTED" != "$PKG" ]; then
-              echo "::error::Expected version v$EXPECTED but packages/$DIR/package.json says $PKG. Bump all 6 workspace package.jsons before tagging."
+              echo "::error::Expected version v$EXPECTED but packages/$DIR/package.json says $PKG. Bump all 7 workspace package.jsons before tagging."
               exit 1
             fi
           done
-          echo "Publishing @crawlee-cloud/cli@$EXPECTED and @crawlee-cloud/contract@$EXPECTED"
+          echo "Publishing @crawlee-cloud/cli@$EXPECTED, @crawlee-cloud/contract@$EXPECTED and @crawlee-cloud/runner-protocol@$EXPECTED"
 
+      # Every publish step skips a version that is already on npm, so a re-run
+      # of a partly published tag reaches the packages still missing. Only a
+      # confirmed 404 counts as "not on npm"; any other lookup failure fails
+      # the release (scripts/npm-publish-once.sh).
       - name: Publish to npm with provenance
-        run: npm publish --provenance --access public
         working-directory: packages/cli
+        run: bash ../../scripts/npm-publish-once.sh
 
       # After the CLI, so a contract problem never blocks a CLI release.
-      # `prepack` cleans and builds dist/. Skips a version that is already
-      # on npm (re-runs), and skips with a warning while the package has
-      # never been published: npm's trusted-publisher setting only exists
-      # once the package does, so the first version is published by hand
-      # (see packages/contract/README.md).
+      # `prepack` cleans and builds dist/. Skips with a warning while the
+      # package has never been published: npm's trusted-publisher setting
+      # only exists once the package does, so the first version is published
+      # by hand (see packages/contract/README.md).
       - name: Publish @crawlee-cloud/contract to npm with provenance
         working-directory: packages/contract
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "@crawlee-cloud/contract@$VERSION" version >/dev/null 2>&1; then
-            echo "@crawlee-cloud/contract@$VERSION is already on npm; skipping."
-            exit 0
-          fi
-          if ! npm view @crawlee-cloud/contract name >/dev/null 2>&1; then
-            echo "::warning::@crawlee-cloud/contract is not on npm yet. Publish the first version by hand and configure trusted publishing (packages/contract/README.md); skipping."
-            exit 0
-          fi
-          npm publish --provenance --access public
+        run: bash ../../scripts/npm-publish-once.sh --skip-if-unpublished
+
+      # Same rules as the contract step (packages/runner-protocol/README.md).
+      - name: Publish @crawlee-cloud/runner-protocol to npm with provenance
+        working-directory: packages/runner-protocol
+        run: bash ../../scripts/npm-publish-once.sh --skip-if-unpublished
