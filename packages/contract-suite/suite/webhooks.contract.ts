@@ -1,6 +1,12 @@
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
-import { cleanupIfCreated, createFixtureActor, expectOk, expectRefused } from './helpers.js';
+import {
+  cleanupIfCreated,
+  createFixtureActor,
+  expectOk,
+  expectRefused,
+  keySet,
+} from './helpers.js';
 
 const PAYLOAD_TEMPLATE = '{"eventType":{{eventType}},"resource":{{resource}},"marker":"contract"}';
 const HEADERS_TEMPLATE = '{"X-Contract-Header":"yes"}';
@@ -133,7 +139,7 @@ defineContractSuite('webhooks', [
       const all = await ctx.capture(
         'dispatchesForUser',
         () => ctx.client.webhookDispatches().list({ desc: true, limit: 10 }),
-        (l) => ({ keys: Object.keys(l).sort() })
+        (l) => ({ keys: keySet(l) })
       );
       expectOk(all);
     },

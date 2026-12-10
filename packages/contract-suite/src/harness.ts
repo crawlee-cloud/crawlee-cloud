@@ -64,6 +64,12 @@ export interface ScenarioContext {
   name(suffix: string): string;
   /** Record a value in the observation (normalised and compared to the golden). */
   observe(label: string, value: unknown): void;
+  /**
+   * Register a server-chosen id the scenario created (a storage, an Actor),
+   * so it becomes `<id>` wherever it shows up in the observation, URLs
+   * included, even where no `id`/`*Id` key carries it.
+   */
+  knownId(id: string): void;
   /** Run a call, record its result or its error (status and type) under `label`. */
   capture<T>(
     label: string,
@@ -187,6 +193,7 @@ async function rawHttp(
 
 interface ScenarioState {
   observation?: Record<string, unknown>;
+  knownIds: string[];
   completed: boolean;
   /** Completed without any (soft) assertion failure. */
   clean: boolean;
@@ -196,7 +203,8 @@ function createContext(
   config: ContractConfig,
   client: ApifyClient,
   observation: Record<string, unknown>,
-  cleanups: (() => Promise<unknown>)[]
+  cleanups: (() => Promise<unknown>)[],
+  knownIds: string[]
 ): ScenarioContext {
   const ctx: ScenarioContext = {
     config,
@@ -207,6 +215,9 @@ function createContext(
     observe: (label, value) => {
       if (label in observation) throw new Error(`Duplicate observation label "${label}"`);
       observation[label] = value === undefined ? null : value;
+    },
+    knownId: (id) => {
+      if (id) knownIds.push(id);
     },
     capture: async (label, fn, project) => {
       try {
@@ -332,14 +343,16 @@ export function defineContractSuite(
       const capabilityNote = missing.length
         ? `target lacks capability: ${missing.join(', ')} (add it to CONTRACT_CAPABILITIES)`
         : undefined;
-      const state: ScenarioState = { completed: false, clean: false };
+      const state: ScenarioState = { completed: false, clean: false, knownIds: [] };
 
       describe(`${s.id}: ${s.title}`, () => {
         it('runs and holds its semantics', async (tctx) => {
           if (capabilityNote) tctx.skip(capabilityNote);
           const observation: Record<string, unknown> = {};
           const cleanups: (() => Promise<unknown>)[] = [];
-          const ctx = createContext(config, client, observation, cleanups);
+          const knownIds: string[] = [];
+          state.knownIds = knownIds;
+          const ctx = createContext(config, client, observation, cleanups, knownIds);
           try {
             await s.run(ctx);
             state.observation = observation;
@@ -366,6 +379,7 @@ export function defineContractSuite(
                 tag: RUN_TAG,
                 baseUrl: config.baseUrl,
                 webhookUrl: config.webhookUrl,
+                knownIds: state.knownIds,
               })
             : undefined;
 

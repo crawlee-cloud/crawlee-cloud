@@ -49,6 +49,13 @@ export interface NormalizeOptions {
   baseUrl?: string;
   /** The webhook request URL the suite used; becomes `<webhook-url>`. */
   webhookUrl?: string;
+  /**
+   * Server-chosen ids the scenario learned outside the observation (the
+   * storages and Actors it created). They are replaced by `<id>` inside
+   * strings even when the observation never shows them under an id key,
+   * e.g. a store id inside a record URL.
+   */
+  knownIds?: string[];
 }
 
 /** Keys whose string value is a server-chosen identifier. */
@@ -84,8 +91,12 @@ const VOLATILE_KEYS = new Set([
   'buildNumber',
   'queueModifiedAt',
 ]);
-/** Keys whose string value depends on the client or the run's host, not on the contract. */
-const ANY_STRING_KEYS = new Set(['userAgent']);
+/**
+ * Keys whose string value depends on the client, the run's host or the
+ * platform's numbering, not on the contract. `buildNumber` is a string such
+ * as "0.0.1" on Apify (a number, if any server sends one, is volatile above).
+ */
+const ANY_STRING_KEYS = new Set(['userAgent', 'buildNumber']);
 const CONTAINER_URL_KEYS = new Set(['containerUrl']);
 
 /**
@@ -254,9 +265,11 @@ function buildStringReplacer(opts: NormalizeOptions, ids: Set<string>): Replacer
   const secretRes = pairs
     .sort((a, b) => b[1].length - a[1].length)
     .map(([s, v]) => ({ re: secretPattern(s, v, 'g'), credential: credentials.has(s) }));
-  // Tolerant of a trailing slash on either side.
+  // Tolerant of a trailing slash on either side, but only as a whole URL: it
+  // must end where the string, a query, a fragment or a quote begins, so a
+  // short receiver URL (an origin) does not eat every URL that starts with it.
   const webhookRe = opts.webhookUrl
-    ? new RegExp(`${escapeRegExp(opts.webhookUrl.replace(/\/+$/, ''))}/?`, 'g')
+    ? new RegExp(`${escapeRegExp(opts.webhookUrl.replace(/\/+$/, ''))}/?(?=$|[?#"'\\s<>])`, 'g')
     : undefined;
   const idRes = idList.map((s) => new RegExp(escapeRegExp(s), 'g'));
   const tagRe = opts.tag ? new RegExp(escapeRegExp(opts.tag), 'g') : undefined;
@@ -315,13 +328,13 @@ function walk(
   }
 
   if (key !== undefined) {
+    if (typeof value === 'string' && ANY_STRING_KEYS.has(key)) return PLACEHOLDER.string;
     if (VOLATILE_KEYS.has(key)) {
       const v = normalizeVolatile(value);
       return typeof v === 'string' ? replace(v) : walk(v, replace, undefined);
     }
     if (typeof value === 'string') {
       if (ID_KEY.test(key) && !NOT_ID_KEYS.has(key)) return value === '' ? value : PLACEHOLDER.id;
-      if (ANY_STRING_KEYS.has(key)) return PLACEHOLDER.string;
       if (CONTAINER_URL_KEYS.has(key)) return value === '' ? value : PLACEHOLDER.containerUrl;
       if (USERNAME_KEYS.has(key)) return PLACEHOLDER.username;
       if (EMAIL_KEYS.has(key)) return PLACEHOLDER.email;
@@ -353,6 +366,7 @@ function walk(
 export function normalize(value: unknown, opts: NormalizeOptions = {}): unknown {
   const ids = new Set<string>();
   collectIds(value, ids);
+  for (const id of opts.knownIds ?? []) if (id.length >= 6) ids.add(id);
   // Never treat a secret as a mere id: it must come out as <redacted>.
   for (const s of [...(opts.secrets ?? []), ...(opts.credentials ?? [])]) ids.delete(s);
   return walk(value, buildStringReplacer(opts, ids), undefined);

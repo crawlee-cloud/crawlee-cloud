@@ -1,6 +1,6 @@
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
-import { createQueue, expectOk, expectRefused } from './helpers.js';
+import { createQueue, expectOk, expectRefused, settledQueue } from './helpers.js';
 
 const url = (n: number | string) => `https://example.com/contract/${String(n)}`;
 
@@ -98,7 +98,15 @@ defineContractSuite('request-queues', [
       ctx.observe('getDeleted', deleted ?? null);
       expect(deleted).toBeUndefined();
 
-      ctx.observe('queue', await c.get());
+      // At least the handled update must have reached the counters.
+      ctx.observe(
+        'queue',
+        await settledQueue(
+          ctx,
+          () => c.get(),
+          (s) => (s.handledRequestCount ?? 0) >= 1
+        )
+      );
     },
   },
   {
@@ -185,17 +193,24 @@ defineContractSuite('request-queues', [
         ids.push((await c.addRequest({ url: url(n), uniqueKey: `l${String(n)}` })).requestId);
       }
 
+      // The list order is the server's (Apify orders by request id, which
+      // it derives from uniqueKey), not insertion order, and no contract
+      // fixes it: observe the items sorted by uniqueKey, and for the pages
+      // only their sizes. The echoed exclusiveStartId is a server id that
+      // the normaliser keeps as-is, so it is not observed either.
+      const byUniqueKey = (a: { uniqueKey: string }, b: { uniqueKey: string }) =>
+        a.uniqueKey.localeCompare(b.uniqueKey);
       const all = await c.listRequests({ limit: 100 });
-      ctx.observe('all', all);
+      ctx.observe('all', { ...all, items: [...all.items].sort(byUniqueKey) });
       expect(all.items).toHaveLength(5);
       expect([...all.items.map((i) => i.id)].sort()).toEqual([...ids].sort());
 
       const page1 = await c.listRequests({ limit: 2 });
-      ctx.observe('page1', page1);
+      ctx.observe('page1', { count: page1.items.length, limit: page1.limit });
       expect(page1.items).toHaveLength(2);
 
       const page2 = await c.listRequests({ limit: 2, exclusiveStartId: page1.items[1]!.id });
-      ctx.observe('page2', page2);
+      ctx.observe('page2', { count: page2.items.length, limit: page2.limit });
       expect(page2.items).toHaveLength(2);
       expect(page2.items.map((i) => i.id)).not.toContain(page1.items[0]!.id);
       expect(page2.items.map((i) => i.id)).not.toContain(page1.items[1]!.id);

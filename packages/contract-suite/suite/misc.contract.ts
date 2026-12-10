@@ -3,7 +3,7 @@
  */
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
-import { cleanupIfCreatedRaw } from './helpers.js';
+import { cleanupIfCreatedRaw, keySet } from './helpers.js';
 
 defineContractSuite('users', [
   {
@@ -14,7 +14,7 @@ defineContractSuite('users', [
       // Shape only: the account object holds personal data (profile, proxy
       // password, plan) that must never reach a golden.
       ctx.observe('meShape', {
-        keys: Object.keys(me).sort(),
+        keys: keySet(me),
         idType: typeof me.id,
         usernameType: typeof me.username,
       });
@@ -23,12 +23,12 @@ defineContractSuite('users', [
       await ctx.capture(
         'limits',
         () => ctx.client.user('me').limits(),
-        (l) => ({ keys: Object.keys(l ?? {}).sort() })
+        (l) => ({ keys: keySet(l) })
       );
       await ctx.capture(
         'monthlyUsage',
         () => ctx.client.user('me').monthlyUsage(),
-        (u) => ({ keys: Object.keys(u ?? {}).sort() })
+        (u) => ({ keys: keySet(u) })
       );
     },
   },
@@ -88,7 +88,7 @@ defineContractSuite('errors', [
         'meWithInvalidCredentials',
         () => bad.user('me').get(),
         (u) => ({
-          keys: Object.keys(u ?? {}).sort(),
+          keys: keySet(u),
         })
       );
 

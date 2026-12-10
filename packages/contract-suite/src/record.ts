@@ -11,6 +11,7 @@
  * refuses to run in CI unless CONTRACT_RECORD_IN_CI=1.
  */
 import { spawnSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { APIFY_ORIGIN, DEFAULT_GOLDENS_DIR } from './config.js';
 
@@ -94,6 +95,23 @@ function main(): void {
   process.exit(res.status ?? 1);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+/**
+ * True when this module is the entry point. Node resolves symlinks in the
+ * main module's URL but leaves argv[1] as typed, so compare real paths: a
+ * script reached through a symlinked directory must still run.
+ */
+export function isEntryPoint(moduleUrl: string, argv1: string | undefined): boolean {
+  if (!argv1) return false;
+  const real = (p: string) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  return real(fileURLToPath(moduleUrl)) === real(argv1);
+}
+
+if (isEntryPoint(import.meta.url, process.argv[1])) {
   main();
 }

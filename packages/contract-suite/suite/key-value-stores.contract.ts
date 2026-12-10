@@ -1,6 +1,6 @@
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
-import { createKvStore } from './helpers.js';
+import { createKvStore, keySet } from './helpers.js';
 
 defineContractSuite('key-value-stores', [
   {
@@ -29,7 +29,7 @@ defineContractSuite('key-value-stores', [
       const list = await ctx.client.keyValueStores().list({ desc: true, limit: 50 });
       expect(list.items.some((s) => s.id === created.id)).toBe(true);
       ctx.observe('listShape', {
-        keys: Object.keys(list).sort(),
+        keys: keySet(list),
         desc: list.desc,
         limit: list.limit,
       });

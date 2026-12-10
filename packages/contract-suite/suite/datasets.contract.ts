@@ -1,7 +1,7 @@
 import { expect } from 'vitest';
 import type { DownloadItemsFormat } from 'apify-client';
 import { defineContractSuite } from '../src/harness.js';
-import { createDataset, datasetWithItems } from './helpers.js';
+import { createDataset, datasetWithItems, keySet } from './helpers.js';
 
 const ten = Array.from({ length: 10 }, (_, i) => ({ n: i + 1, label: `item-${String(i + 1)}` }));
 
@@ -75,7 +75,7 @@ defineContractSuite('datasets', [
       const list = await ctx.client.datasets().list({ desc: true, limit: 50 });
       expect(list.items.some((d) => d.id === created.id)).toBe(true);
       ctx.observe('listShape', {
-        keys: Object.keys(list).sort(),
+        keys: keySet(list),
         desc: list.desc,
         limit: list.limit,
         offset: list.offset,

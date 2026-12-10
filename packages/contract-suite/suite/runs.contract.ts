@@ -5,7 +5,15 @@
  */
 import { expect } from 'vitest';
 import { defineContractSuite, type ScenarioContext } from '../src/harness.js';
-import { builtFixtureActor, deleteSharedActors, RUN_FIELDS, sleep, expectOk } from './helpers.js';
+import {
+  builtFixtureActor,
+  deleteSharedActors,
+  RUN_FIELDS,
+  sleep,
+  expectOk,
+  keySet,
+  settledQueue,
+} from './helpers.js';
 
 const TERMINAL = ['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED-OUT'];
 
@@ -31,7 +39,7 @@ defineContractSuite(
       async run(ctx) {
         const list = await ctx.client.runs().list({ limit: 5, desc: true });
         ctx.observe('listShape', {
-          keys: Object.keys(list).sort(),
+          keys: keySet(list),
           limit: list.limit,
           desc: list.desc,
         });
@@ -71,7 +79,12 @@ defineContractSuite(
         ctx.observe('output', output);
         expect(output?.value).toEqual({ ok: true, echo: 'hello' });
 
-        const queue = await ctx.client.run(run.id).requestQueue().get();
+        // The run succeeded, so its queue is drained once the counters settle.
+        const queue = await settledQueue(
+          ctx,
+          () => ctx.client.run(run.id).requestQueue().get(),
+          (q) => q.pendingRequestCount === 0
+        );
         ctx.observe('requestQueue', queue);
 
         const log = await ctx.client.run(run.id).log().get();
@@ -111,7 +124,12 @@ defineContractSuite(
         ctx.observe('datasetItems', items.items);
         expect(items.items).toHaveLength(1);
         expect(items.items[0]).toMatchObject({ url: 'https://example.com/' });
-        const queue = await ctx.client.run(run.id).requestQueue().get();
+        // The run succeeded, so its queue is drained once the counters settle.
+        const queue = await settledQueue(
+          ctx,
+          () => ctx.client.run(run.id).requestQueue().get(),
+          (q) => q.pendingRequestCount === 0
+        );
         ctx.observe('requestQueue', queue);
       },
     },

@@ -6,6 +6,7 @@ import {
   fixtureVersion,
   expectOk,
   expectRefused,
+  keySet,
 } from './helpers.js';
 
 defineContractSuite('actors', [
@@ -111,7 +112,7 @@ defineContractSuite('actors', [
       const userBuilds = await ctx.capture(
         'userBuildsShape',
         () => ctx.client.builds().list({ limit: 1 }),
-        (l) => ({ keys: Object.keys(l).sort() })
+        (l) => ({ keys: keySet(l) })
       );
       expectOk(userBuilds);
       const missing = await ctx.client.build('nonexistent-build-id').get();

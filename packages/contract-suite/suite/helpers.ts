@@ -59,6 +59,7 @@ export async function createFixtureActor(
     versions: [fixtureVersion(fixture)],
     defaultRunOptions: { build: 'latest', memoryMbytes: 256, timeoutSecs: 300 },
   } as never);
+  ctx.knownId(actor.id);
   ctx.cleanup(() => ctx.client.actor(actor.id).delete());
   return actor;
 }
@@ -94,7 +95,11 @@ export function builtFixtureActor(ctx: ScenarioContext, fixture: FixtureActor) {
     })();
     shared.set(fixture, p);
   }
-  return p;
+  // Shared between scenarios: register the id with each one that uses it.
+  return p.then((actor) => {
+    ctx.knownId(actor.id);
+    return actor;
+  });
 }
 
 export async function deleteSharedActors(client: ApifyClient): Promise<void> {
@@ -136,18 +141,21 @@ export function pickRun(run: ActorRun): Record<string, unknown> {
 
 export async function createDataset(ctx: ScenarioContext, suffix: string) {
   const ds = await ctx.client.datasets().getOrCreate(ctx.name(suffix));
+  ctx.knownId(ds.id);
   ctx.cleanup(() => ctx.client.dataset(ds.id).delete());
   return ds;
 }
 
 export async function createKvStore(ctx: ScenarioContext, suffix: string) {
   const kv = await ctx.client.keyValueStores().getOrCreate(ctx.name(suffix));
+  ctx.knownId(kv.id);
   ctx.cleanup(() => ctx.client.keyValueStore(kv.id).delete());
   return kv;
 }
 
 export async function createQueue(ctx: ScenarioContext, suffix: string) {
   const q = await ctx.client.requestQueues().getOrCreate(ctx.name(suffix));
+  ctx.knownId(q.id);
   ctx.cleanup(() => ctx.client.requestQueue(q.id).delete());
   return q;
 }
@@ -168,6 +176,48 @@ export async function datasetWithItems(
     items.length
   );
   return ds;
+}
+
+/**
+ * A field list observed as an object (`{ name: true }`), not an array, so the
+ * matcher's rules apply: every golden key must be there, extra keys are fine.
+ */
+export function keySet(value: object | null | undefined): Record<string, true> {
+  return Object.fromEntries(Object.keys(value ?? {}).map((k) => [k, true] as const));
+}
+
+interface QueueCounters {
+  totalRequestCount?: number;
+  handledRequestCount?: number;
+  pendingRequestCount?: number;
+}
+
+/**
+ * Read a request queue once its counters have settled. Apify updates
+ * `totalRequestCount`, `handledRequestCount` and `pendingRequestCount`
+ * asynchronously, so a read straight after a write can be stale and a golden
+ * would pin the stale values. Polls until `ready` holds and two reads in a
+ * row agree on the counters (other fields, such as accessedAt, may change).
+ */
+export async function settledQueue<T extends QueueCounters | undefined>(
+  ctx: ScenarioContext,
+  get: () => Promise<T>,
+  ready: (q: NonNullable<T>) => boolean
+): Promise<T> {
+  const counters = (q: T) =>
+    JSON.stringify([q?.totalRequestCount, q?.handledRequestCount, q?.pendingRequestCount]);
+  let previous: string | undefined;
+  const q = await ctx.eventually(get, (v) => {
+    const now = counters(v);
+    const done = v !== undefined && v !== null && ready(v) && now === previous;
+    previous = now;
+    return done;
+  });
+  expect(
+    q !== undefined && q !== null && ready(q as NonNullable<T>),
+    'request queue counters did not settle'
+  ).toBe(true);
+  return q;
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
