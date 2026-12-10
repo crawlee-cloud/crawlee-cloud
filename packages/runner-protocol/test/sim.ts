@@ -115,8 +115,13 @@ export class Sim {
       throw new Error(`run ${runId} offered to ${run.runnerId}, status ${run.status}`);
     }
     const epoch = run.epoch;
-    this.accept(runId, runnerId, epoch);
-    this.report(runId, runnerId, epoch, 1, 'RUNNING');
+    const accepted = this.accept(runId, runnerId, epoch);
+    if (accepted.rejection) throw new Error(`accept of ${runId}: ${accepted.rejection.code}`);
+    const reported = this.report(runId, runnerId, epoch, 1, 'RUNNING');
+    if (reported.rejection) throw new Error(`RUNNING of ${runId}: ${reported.rejection.code}`);
+    // e.g. timeoutMs: 0 ends up TIMING_OUT: use the single-step helpers for that.
+    const status = this.run(runId).status;
+    if (status !== 'RUNNING') throw new Error(`run ${runId} is ${status}, not RUNNING`);
     return epoch;
   }
 
