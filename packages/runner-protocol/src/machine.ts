@@ -510,14 +510,38 @@ function checkClaim(
   return { ok: true, run };
 }
 
-function processClaims(tx: Tx, runnerId: string, connectionId: string, claims: LeaseClaim[]): void {
+/**
+ * Renew (or recover) every valid claim. On a new connection (`hello`), a run
+ * that is stopping gets its `abort` again: one sent while the runner had no
+ * socket was dropped, and nothing else would repeat it. On a live socket the
+ * transport either delivered it or the socket died, so metrics don't repeat it.
+ */
+function processClaims(
+  tx: Tx,
+  runnerId: string,
+  connectionId: string,
+  claims: LeaseClaim[],
+  newConnection: boolean
+): void {
   for (const claim of claims) {
     const c = checkClaim(tx, runnerId, connectionId, claim.runId, claim.epoch);
     if (!c.ok) continue;
     if (c.run.status === 'LEASED') continue; // offer pending; accept starts the lease
     const run = tx.mutRun(c.run.id);
-    if (run.status === 'LOST') recover(tx, run, connectionId);
-    else renew(tx, run);
+    if (run.status === 'LOST') {
+      // Recovery into TIMING_OUT sends its own abort.
+      recover(tx, run, connectionId);
+      continue;
+    }
+    renew(tx, run);
+    if (newConnection && (run.status === 'ABORTING' || run.status === 'TIMING_OUT')) {
+      tx.sendToRunner(runnerId, {
+        type: 'abort',
+        runId: run.id,
+        epoch: run.epoch,
+        reason: run.status === 'ABORTING' ? 'user' : 'timeout',
+      });
+    }
   }
 }
 
@@ -777,7 +801,7 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   if (wasAway) tx.emit({ type: 'runner_status_changed', runnerId: r.id, status: 'online' });
   rescheduleOffline(tx, r);
   if (r.mode === 'draining') tx.sendToRunner(r.id, { type: 'drain' });
-  processClaims(tx, r.id, m.connectionId, m.leases);
+  processClaims(tx, r.id, m.connectionId, m.leases, true);
   return {};
 }
 
@@ -786,7 +810,7 @@ function onMetrics(tx: Tx, m: Extract<Message, { type: 'runner.metrics' }>): Out
   if (!c.ok) return c.outcome;
   if (m.capacity) c.runner.capacity = { ...m.capacity };
   rescheduleOffline(tx, c.runner);
-  processClaims(tx, m.runnerId, m.connectionId, m.leases);
+  processClaims(tx, m.runnerId, m.connectionId, m.leases, false);
   return {};
 }
 
