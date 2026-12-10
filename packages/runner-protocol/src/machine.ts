@@ -250,11 +250,15 @@ class Tx {
     run.lease = null;
   }
 
-  /** Move a run to a terminal status, closing its lease and timers. */
+  /**
+   * Move a run to a terminal status, closing its lease and timers. `at` dates
+   * the outcome: a deadline's own time when a deadline caused it, so a late
+   * step records the same result as a timely one.
+   */
   finalize(
     run: RunRecord,
     to: TerminalRunStatus,
-    opts: { leaseEnd: number; reason: string; statusMessage?: string | null }
+    opts: { leaseEnd: number; reason: string; statusMessage?: string | null; at?: number }
   ): void {
     if (run.offerExpiresAt !== null) this.cancel({ kind: 'offer', runId: run.id });
     if (run.lease) this.cancel({ kind: 'lease', runId: run.id });
@@ -265,7 +269,7 @@ class Tx {
     run.lost = null;
     run.timeoutAt = null;
     if (opts.statusMessage !== undefined) run.statusMessage = opts.statusMessage;
-    this.setStatus(run, to);
+    this.setStatus(run, to, opts.at ?? this.now);
   }
 
   revokeLease(
@@ -286,7 +290,13 @@ class Tx {
 
 // ── run helpers ────────────────────────────────────────────────────────────
 
-function withdrawOffer(tx: Tx, run: RunRecord, reason: string, decline: boolean): void {
+function withdrawOffer(
+  tx: Tx,
+  run: RunRecord,
+  reason: string,
+  decline: boolean,
+  at: number = tx.now
+): void {
   if (run.runnerId !== null) {
     tx.sendToRunner(run.runnerId, {
       type: 'lease_revoked',
@@ -301,7 +311,7 @@ function withdrawOffer(tx: Tx, run: RunRecord, reason: string, decline: boolean)
   tx.cancel({ kind: 'offer', runId: run.id });
   run.offerExpiresAt = null;
   run.runnerId = null;
-  tx.setStatus(run, 'QUEUED');
+  tx.setStatus(run, 'QUEUED', at);
 }
 
 function markLost(tx: Tx, run: RunRecord): void {
@@ -312,8 +322,8 @@ function markLost(tx: Tx, run: RunRecord): void {
   tx.schedule({ kind: 'grace', runId: run.id }, run.lost.graceEndsAt);
 }
 
-function startTimeout(tx: Tx, run: RunRecord): void {
-  tx.setStatus(run, 'TIMING_OUT');
+function startTimeout(tx: Tx, run: RunRecord, at: number = tx.now): void {
+  tx.setStatus(run, 'TIMING_OUT', at);
   tx.sendToRunner(run.runnerId, {
     type: 'abort',
     runId: run.id,
@@ -334,6 +344,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
       leaseEnd: lost.at,
       reason: 'unrecoverable',
       statusMessage: `Run aborted: ${run.unrecoverable}`,
+      at: lost.graceEndsAt,
     });
     return;
   }
@@ -341,6 +352,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
     leaseEnd: lost.at,
     reason: 'lost',
     statusMessage: lostMessage(run),
+    at: lost.graceEndsAt,
   });
   if (run.attempt < run.maxRetriesOnLost) {
     run.retryPending = true;
@@ -354,7 +366,7 @@ function settleRun(tx: Tx, id: string): void {
     const run = tx.run(id)!;
     const now = tx.now;
     if (run.status === 'LEASED' && run.offerExpiresAt !== null && run.offerExpiresAt <= now) {
-      withdrawOffer(tx, tx.mutRun(id), 'offer_expired', true);
+      withdrawOffer(tx, tx.mutRun(id), 'offer_expired', true, run.offerExpiresAt);
       continue;
     }
     if (run.status === 'STARTING' || run.status === 'RUNNING') {
@@ -362,9 +374,10 @@ function settleRun(tx: Tx, id: string): void {
       const timeoutDue = run.timeoutAt !== null && run.timeoutAt <= now;
       if (timeoutDue && (!leaseDue || run.timeoutAt! < run.lease!.expiresAt)) {
         const m = tx.mutRun(id);
+        const due = m.timeoutAt!;
         tx.cancel({ kind: 'run_timeout', runId: id });
         m.timeoutAt = null;
-        startTimeout(tx, m);
+        startTimeout(tx, m, due);
         continue;
       }
       if (leaseDue) {
@@ -377,6 +390,7 @@ function settleRun(tx: Tx, id: string): void {
         tx.finalize(tx.mutRun(id), run.status === 'ABORTING' ? 'ABORTED' : 'TIMED_OUT', {
           leaseEnd: run.lease.expiresAt,
           reason: 'lease_expired',
+          at: run.lease.expiresAt,
         });
         continue;
       }

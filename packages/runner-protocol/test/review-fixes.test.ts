@@ -109,3 +109,60 @@ describe('retries', () => {
     expect(s.run('x1').statusMessage).toMatch(/^Run lost: runner r1 .*Retried as run x2\.$/);
   });
 });
+
+describe('deadline outcomes are dated when they fell due', () => {
+  it('grace expiry processed 3 h late', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.startRun('g', 'r1');
+    const leaseEnd = s.run('g').lease.expiresAt;
+    const graceEnd = leaseEnd + s.state.config.lostGraceMs;
+    s.timers.clear(); // host hibernated: no timers fire
+    s.now = graceEnd + 3 * 3600_000;
+    const m = s.mark();
+    s.send({ type: 'api.create_run', runId: 'other' });
+    const changes = s.of('run_status_changed', m).filter((c) => c.runId === 'g');
+    expect(changes.map((c) => [c.to, c.at])).toEqual([
+      ['LOST', leaseEnd],
+      ['FAILED', graceEnd],
+    ]);
+    expect(s.run('g').finishedAt).toBe(graceEnd);
+    expect(s.of('lease_ended', m)[0].at).toBe(leaseEnd);
+  });
+
+  it('ABORTING lease lapse processed late', () => {
+    const s = new Sim();
+    s.enroll('r1');
+    s.startRun('a', 'r1');
+    s.send({ type: 'api.abort', runId: 'a' });
+    const leaseEnd = s.run('a').lease.expiresAt;
+    s.timers.clear();
+    s.now = leaseEnd + 3600_000;
+    s.send({ type: 'api.create_run', runId: 'other' });
+    expect(s.run('a')).toMatchObject({ status: 'ABORTED', finishedAt: leaseEnd });
+  });
+
+  it('run timeout and offer expiry processed late', () => {
+    const s = new Sim();
+    s.enroll('r1', { slots: 1 });
+    s.startRun('t', 'r1', { timeoutMs: 60_000 });
+    const due = s.run('t').timeoutAt;
+    s.timers.clear();
+    s.now = due + 30_000; // before the lease lapses
+    const m = s.mark();
+    s.send({ type: 'api.create_run', runId: 'other' });
+    const c = s.of('run_status_changed', m).find((x) => x.runId === 't');
+    expect([c.to, c.at]).toEqual(['TIMING_OUT', due]);
+
+    const s2 = new Sim();
+    s2.enroll('r1');
+    s2.send({ type: 'api.create_run', runId: 'x' });
+    const expires = s2.run('x').offerExpiresAt;
+    s2.timers.clear();
+    s2.now = expires + 5_000;
+    const m2 = s2.mark();
+    s2.send({ type: 'api.create_run', runId: 'other' });
+    const q = s2.of('run_status_changed', m2).find((x) => x.runId === 'x' && x.to === 'QUEUED');
+    expect(q.at).toBe(expires);
+  });
+});
