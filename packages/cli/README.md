@@ -122,7 +122,7 @@ The release flow is:
 1. Open a `chore(release): vX.Y.Z` PR that bumps **all 7** workspace `package.json` files (root + api + cli + contract + dashboard + runner + runner-protocol) and the lockfile in lockstep.
 2. Merge it.
 3. Tag the merge commit `vX.Y.Z` and push the tag.
-4. The publish workflow validates that the tag matches `packages/cli/package.json`, `packages/contract/package.json` and `packages/runner-protocol/package.json`, builds, and publishes all three with provenance via npm trusted publishing (no `NPM_TOKEN` secret required).
+4. The publish workflow validates that the tag matches `packages/cli/package.json`, `packages/contract/package.json` and `packages/runner-protocol/package.json`, builds, and publishes all three with provenance via npm trusted publishing (no `NPM_TOKEN` secret required). A version already on npm is skipped, so re-running a partly published tag finishes the release. A package that has never been published (the first release of `runner-protocol`) is skipped with a warning: publish its first version by hand and configure its trusted publisher, as described in [`packages/runner-protocol/README.md`](../runner-protocol/README.md#versioning-and-publishing).
 
 Manual publish (escape hatch — only use if the workflow is broken):
 

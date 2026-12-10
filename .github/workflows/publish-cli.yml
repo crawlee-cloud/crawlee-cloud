@@ -129,43 +129,24 @@ jobs:
           done
           echo "Publishing @crawlee-cloud/cli@$EXPECTED, @crawlee-cloud/contract@$EXPECTED and @crawlee-cloud/runner-protocol@$EXPECTED"
 
+      # Every publish step skips a version that is already on npm, so a re-run
+      # of a partly published tag reaches the packages still missing. Only a
+      # confirmed 404 counts as "not on npm"; any other lookup failure fails
+      # the release (scripts/npm-publish-once.sh).
       - name: Publish to npm with provenance
-        run: npm publish --provenance --access public
         working-directory: packages/cli
+        run: bash ../../scripts/npm-publish-once.sh
 
       # After the CLI, so a contract problem never blocks a CLI release.
-      # `prepack` cleans and builds dist/. Skips a version that is already
-      # on npm (re-runs), and skips with a warning while the package has
-      # never been published: npm's trusted-publisher setting only exists
-      # once the package does, so the first version is published by hand
-      # (see packages/contract/README.md).
+      # `prepack` cleans and builds dist/. Skips with a warning while the
+      # package has never been published: npm's trusted-publisher setting
+      # only exists once the package does, so the first version is published
+      # by hand (see packages/contract/README.md).
       - name: Publish @crawlee-cloud/contract to npm with provenance
         working-directory: packages/contract
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "@crawlee-cloud/contract@$VERSION" version >/dev/null 2>&1; then
-            echo "@crawlee-cloud/contract@$VERSION is already on npm; skipping."
-            exit 0
-          fi
-          if ! npm view @crawlee-cloud/contract name >/dev/null 2>&1; then
-            echo "::warning::@crawlee-cloud/contract is not on npm yet. Publish the first version by hand and configure trusted publishing (packages/contract/README.md); skipping."
-            exit 0
-          fi
-          npm publish --provenance --access public
+        run: bash ../../scripts/npm-publish-once.sh --skip-if-unpublished
 
-      # Same rules as the contract step: after the CLI, skip a version
-      # already on npm, and skip with a warning until the first version is
-      # published by hand (packages/runner-protocol/README.md).
+      # Same rules as the contract step (packages/runner-protocol/README.md).
       - name: Publish @crawlee-cloud/runner-protocol to npm with provenance
         working-directory: packages/runner-protocol
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "@crawlee-cloud/runner-protocol@$VERSION" version >/dev/null 2>&1; then
-            echo "@crawlee-cloud/runner-protocol@$VERSION is already on npm; skipping."
-            exit 0
-          fi
-          if ! npm view @crawlee-cloud/runner-protocol name >/dev/null 2>&1; then
-            echo "::warning::@crawlee-cloud/runner-protocol is not on npm yet. Publish the first version by hand and configure trusted publishing (packages/runner-protocol/README.md); skipping."
-            exit 0
-          fi
-          npm publish --provenance --access public
+        run: bash ../../scripts/npm-publish-once.sh --skip-if-unpublished
