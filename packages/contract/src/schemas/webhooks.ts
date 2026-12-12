@@ -15,6 +15,9 @@ export const SUPPORTED_WEBHOOK_EVENTS = [
 // a single run. `actorId` accepts every form the actor routes accept (id,
 // name, `username~name`). Tasks don't exist here yet, so `actorTaskId` is
 // rejected in the route rather than stored as a webhook that never fires.
+// An empty `{}` is what GET returns for a global webhook (a Crawlee Cloud
+// extension; the spec requires an object), so it parses as `null` (global)
+// and a GET -> PUT round trip of the same object validates.
 export const WebhookConditionSchema = z
   .object({
     actorId: z.string().min(1).max(256).optional(),
@@ -22,8 +25,11 @@ export const WebhookConditionSchema = z
     actorRunId: z.string().min(1).max(256).optional(),
   })
   .refine(
-    (c) => [c.actorId, c.actorTaskId, c.actorRunId].filter((v) => v !== undefined).length === 1,
-    { message: 'condition must have exactly one of actorId, actorTaskId, actorRunId' }
+    (c) => [c.actorId, c.actorTaskId, c.actorRunId].filter((v) => v !== undefined).length <= 1,
+    { message: 'condition must have at most one of actorId, actorTaskId, actorRunId' }
+  )
+  .transform((c) =>
+    c.actorId === undefined && c.actorTaskId === undefined && c.actorRunId === undefined ? null : c
   );
 
 export const CreateWebhookSchema = z.object({
@@ -34,8 +40,8 @@ export const CreateWebhookSchema = z.object({
   // a top-level actor (id, name or username~name). Apify clients send
   // `condition` instead. `null` on update makes the webhook global.
   actorId: z.string().min(1).max(256).nullish(),
-  // `null` = global (what GET returns for a global webhook), so a GET -> PUT
-  // round trip of the same object validates.
+  // `null` or `{}` = global (GET returns `{}` for a global webhook), so a
+  // GET -> PUT round trip of the same object validates.
   condition: WebhookConditionSchema.nullish(),
   headers: z.record(z.string()).nullish(),
   // Apify shape: headers as a JSON-string object. Used when `headers` is

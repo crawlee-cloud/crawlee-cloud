@@ -26,6 +26,7 @@ import {
 } from '../lib/wait-for-terminal.js';
 import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
+import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
 
 export interface RunRow {
   id: string;
@@ -50,6 +51,12 @@ export interface RunRow {
   run_after: Date | null;
   created_at: Date;
   modified_at: Date;
+  /**
+   * Apify's `meta.origin` (API, SCHEDULER, ACTOR, ...), stamped at insert.
+   * NULL for runs created before the column existed and for the runner's
+   * automatic retries; formatRun reports those as API.
+   */
+  origin?: string | null;
   /**
    * Joined from `datasets.item_count` via LEFT JOIN on `default_dataset_id`.
    * Null when the run has no default dataset; otherwise the live count
@@ -113,7 +120,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.get('/actor-runs', async (request) => {
     const q = ListRunsQuerySchema.parse(request.query);
-    return { data: await listRuns(request.user!.id, q) };
+    return { data: await listRuns(request.user!.id, q, publicUrls(request)) };
   });
 
   /**
@@ -274,7 +281,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       return { error: { type: 'record-not-found', message: 'Run not found' } };
     }
 
-    return { data: formatRun(row) };
+    return { data: formatRun(row, publicUrls(request)) };
   });
 
   /**
@@ -588,14 +595,14 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         `${RUN_SELECT_WITH_DATASET_COUNT} WHERE r.id = $1 AND r.user_id = $2`,
         [runId, request.user!.id]
       );
-      if (current.rows[0]) return { data: formatRun(current.rows[0]) };
+      if (current.rows[0]) return { data: formatRun(current.rows[0], publicUrls(request)) };
     }
     if (!result.rows[0]) {
       reply.status(404);
       return { error: { type: 'record-not-found', message: 'Run not found' } };
     }
 
-    return { data: formatRun(result.rows[0]) };
+    return { data: formatRun(result.rows[0], publicUrls(request)) };
   });
 
   /**
@@ -654,7 +661,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
       } finally {
         client.release();
       }
-      if (abortedReady) return { data: formatRun(abortedReady) };
+      if (abortedReady) return { data: formatRun(abortedReady, publicUrls(request)) };
 
       const running = await query<RunRow>(abortWhere('RUNNING'), [runId, userId]);
       if (running.rows[0]) {
@@ -668,7 +675,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         } catch (err) {
           fastify.log.warn(`Failed to publish run:abort for ${runId}: ${(err as Error).message}`);
         }
-        return { data: formatRun(running.rows[0]) };
+        return { data: formatRun(running.rows[0], publicUrls(request)) };
       }
 
       // Neither update matched: either the run is already finished
@@ -681,7 +688,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         reply.status(404);
         return { error: { type: 'record-not-found', message: 'Run not found' } };
       }
-      return { data: formatRun(existing.rows[0]) };
+      return { data: formatRun(existing.rows[0], publicUrls(request)) };
     }
   );
 
@@ -740,7 +747,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         fastify.log.warn(`Failed to publish run:new for ${runId}: ${(err as Error).message}`);
       }
 
-      return { data: formatRun(result.rows[0]) };
+      return { data: formatRun(result.rows[0], publicUrls(request)) };
     }
   );
 
@@ -917,8 +924,8 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         const result = await client.query<RunRow>(
           `
           WITH inserted AS (
-            INSERT INTO runs (id, actor_id, user_id, status, default_dataset_id, default_key_value_store_id, default_request_queue_id, timeout_secs, memory_mbytes, build_id, build_number, origin_run_id)
-            VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8, $9, $10, $11)
+            INSERT INTO runs (id, actor_id, user_id, status, default_dataset_id, default_key_value_store_id, default_request_queue_id, timeout_secs, memory_mbytes, build_id, build_number, origin_run_id, origin)
+            VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8, $9, $10, $11, 'API')
             RETURNING *
           )
           SELECT r.*, d.item_count AS default_dataset_item_count
@@ -1020,7 +1027,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         }
 
         reply.status(201);
-        return { data: formatRun(result.rows[0]!) };
+        return { data: formatRun(result.rows[0]!, publicUrls(request)) };
       } catch (err) {
         try {
           await client.query('ROLLBACK');
@@ -1198,7 +1205,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
  * Returns the Apify-shaped page `{ total, count, offset, limit, desc, items }`
  * where total is the *real* count of matching rows (not the page size).
  */
-export async function listRuns(userId: string, q: ListRunsQuery) {
+export async function listRuns(userId: string, q: ListRunsQuery, urls: PublicUrls) {
   const limit = q.limit ?? 50;
   const offset = q.offset ?? 0;
   const desc = q.desc;
@@ -1278,7 +1285,7 @@ export async function listRuns(userId: string, q: ListRunsQuery) {
     offset,
     limit,
     desc,
-    items: pageResult.rows.map(formatRun),
+    items: pageResult.rows.map((row) => formatRun(row, urls)),
   };
 }
 
@@ -1319,15 +1326,34 @@ async function queueAbortedWebhooks(client: pg.PoolClient, run: RunRow): Promise
   }
 }
 
-export function formatRun(row: RunRow) {
+/** Apify's build number format (from its OpenAPI spec). */
+const APIFY_BUILD_NUMBER = /^([0-9]|[1-9][0-9])\.([0-9]|[1-9][0-9])(\.[1-9][0-9]{0,4})$/;
+
+/**
+ * The run object, in Apify's shape (apify-client 3 validates it against the
+ * OpenAPI spec) plus the fields the dashboard reads. Where the spec requires
+ * a value Crawlee Cloud has no exact equivalent for, the closest truthful one
+ * is used; each is commented below.
+ */
+export function formatRun(row: RunRow, urls: PublicUrls) {
   return {
     id: row.id,
     actId: row.actor_id,
     userId: row.user_id,
     status: row.status,
     statusMessage: row.status_message,
-    startedAt: row.started_at,
+    // Required by the spec. Apify stamps startedAt when the run is created;
+    // here started_at is set when a runner claims the run, so a READY run
+    // (and one aborted before any runner claimed it) reports its creation
+    // time, as it would on Apify.
+    startedAt: row.started_at ?? row.created_at,
     finishedAt: row.finished_at,
+    meta: {
+      // Runs created before the `origin` column existed, and the runner's
+      // automatic retries, have none: they were all started through the API
+      // (directly or by an earlier run), so they report API.
+      origin: row.origin ?? 'API',
+    },
     defaultDatasetId: row.default_dataset_id,
     /**
      * Live item count from the joined `datasets` row. Two normal cases:
@@ -1348,13 +1374,32 @@ export function formatRun(row: RunRow) {
     defaultKeyValueStoreId: row.default_key_value_store_id,
     defaultRequestQueueId: row.default_request_queue_id,
     options: {
+      // The runner always runs the actor's current image (the `latest`
+      // version tag); there is no per-run build choice.
+      build: 'latest',
       timeoutSecs: row.timeout_secs,
       memoryMbytes: row.memory_mbytes,
+      // Required by the spec. Run containers get no disk quota, so there is
+      // no limit to report: 0 means "none set" here.
+      diskMbytes: 0,
     },
-    containerUrl: row.container_url,
-    buildId: row.build_id,
-    buildNumber: row.build_number,
+    // Only when known: the spec types it as a URL, and the runner records
+    // none (the container is reachable only on the runner's Docker network).
+    ...(row.container_url ? { containerUrl: row.container_url } : {}),
+    // Required string. Runs of an actor that was never pushed have no build
+    // at all; they report an empty ID rather than a made-up one.
+    buildId: row.build_id ?? '',
+    // Omitted rather than null: the run list's spec types it as a string in
+    // Apify's `<major>.<minor>.<n>` form. Runs stamped before version-less
+    // builds were numbered `0.0.<n>` hold the build ID here; omitted too.
+    ...(row.build_number != null && APIFY_BUILD_NUMBER.test(row.build_number)
+      ? { buildNumber: row.build_number }
+      : {}),
     exitCode: row.exit_code,
+    // Apify's platform charge for the run. Crawlee Cloud charges nothing;
+    // the infrastructure cost estimate is GET /v2/actor-runs/:id/cost.
+    usageTotalUsd: 0,
+    consoleUrl: consoleUrl(urls, 'runs', row.id),
     // Apify v2 compat: `stats` carries `datasetItemCount` as a nested
     // field; the top-level `defaultDatasetItemCount` above is convenient
     // for our dashboard but not what apify-client reads. We spread the

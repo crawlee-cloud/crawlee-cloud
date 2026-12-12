@@ -123,6 +123,8 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
         count: pageResult.rows.length,
         offset,
         limit,
+        // Newest first, always (see ORDER BY above).
+        desc: true,
         items: pageResult.rows.map(formatSchedule),
       },
     };
@@ -291,6 +293,11 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
   );
 };
 
+/**
+ * The schedule object: the dashboard's fields (one actor and its input per
+ * schedule) plus Apify's, which apify-client 3 requires: `isExclusive` and
+ * `actions`.
+ */
 function formatSchedule(row: ScheduleRow) {
   return {
     id: row.id,
@@ -300,6 +307,22 @@ function formatSchedule(row: ScheduleRow) {
     cronExpression: row.cron_expression,
     timezone: row.timezone,
     isEnabled: row.is_enabled,
+    // The scheduler starts a run on every tick, whether or not the previous
+    // one is still running.
+    isExclusive: false,
+    // A schedule here is exactly one RUN_ACTOR action. It has no ID of its
+    // own, so it carries the schedule's.
+    actions: [
+      {
+        id: row.id,
+        type: 'RUN_ACTOR',
+        actorId: row.actor_id,
+        runInput:
+          row.input == null
+            ? null
+            : { body: JSON.stringify(row.input), contentType: 'application/json; charset=utf-8' },
+      },
+    ],
     input: row.input,
     lastRunAt: row.last_run_at,
     nextRunAt: row.next_run_at,

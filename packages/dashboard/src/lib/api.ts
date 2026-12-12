@@ -130,7 +130,8 @@ export interface ActorVersion {
   sourceType?: string;
   sourceUrl?: string;
   buildTag?: string;
-  envVars?: Record<string, string>;
+  /** Apify's shape: one entry per variable. */
+  envVars?: { name: string; value?: string }[] | null;
   isDeprecated: boolean;
   createdAt: string;
 }

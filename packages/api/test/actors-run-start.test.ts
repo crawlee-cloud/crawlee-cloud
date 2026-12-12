@@ -381,7 +381,12 @@ describe('POST /v2/acts/:actorId/runs body contract', () => {
     expect(response.statusCode).toBe(201);
     const data = response.json().data;
     expect(data.status).toBe('SUCCEEDED');
-    expect(data.options).toEqual({ timeoutSecs: 3600, memoryMbytes: 1024 });
+    expect(data.options).toEqual({
+      build: 'latest',
+      timeoutSecs: 3600,
+      memoryMbytes: 1024,
+      diskMbytes: 0,
+    });
     const loadCall = mockQuery.mock.calls[mockQuery.mock.calls.length - 1];
     expect(loadCall[0]).toContain('WHERE r.id = $1 AND r.user_id = $2');
     // Answered without waiting: stays in the latency histogram.

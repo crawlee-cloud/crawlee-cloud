@@ -67,6 +67,21 @@ export interface Config {
    * image `<IMAGE_REGISTRY>/actor-<name>` for actors without an image.
    */
   imageRegistry: string;
+
+  /**
+   * PUBLIC_API_URL: the API's public base URL (without `/v2`), used to build
+   * the URLs the Apify API puts in responses (`recordPublicUrl`, and
+   * `consoleUrl` when DASHBOARD_URL is unset). Unset: taken from each
+   * request (its Host header and protocol), which is wrong behind a
+   * TLS-terminating proxy, so set it in production.
+   */
+  publicApiUrl: string | undefined;
+  /**
+   * DASHBOARD_URL: the dashboard's public base URL, used for `consoleUrl`
+   * (`<DASHBOARD_URL>/datasets/<id>` and so on). Unset: `consoleUrl` is the
+   * resource's API URL instead.
+   */
+  dashboardUrl: string | undefined;
 }
 
 const isDevelopment = process.env.NODE_ENV !== 'production';
@@ -126,6 +141,29 @@ function envBool(key: string, defaultValue: boolean): boolean {
   const value = process.env[key];
   if (value === undefined) return defaultValue;
   return value === 'true' || value === '1';
+}
+
+/**
+ * An optional absolute http(s) URL, normalised without a trailing slash (and,
+ * for PUBLIC_API_URL, without a trailing `/v2`, which users often include).
+ * A malformed value stops startup rather than producing broken URLs in every
+ * response.
+ */
+function envBaseUrl(key: string, opts: { stripV2?: boolean } = {}): string | undefined {
+  const raw = process.env[key]?.trim();
+  if (!raw) return undefined;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Invalid ${key}=${raw} — must be an absolute http(s) URL`);
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.search || url.hash) {
+    throw new Error(`Invalid ${key}=${raw} — must be an http(s) URL without a query or fragment`);
+  }
+  let base = url.toString().replace(/\/+$/, '');
+  if (opts.stripV2) base = base.replace(/\/v2$/, '');
+  return base;
 }
 
 function envCron(key: string, defaultValue: string): string {
@@ -188,4 +226,7 @@ export const config: Config = {
   imageOwnerPrefix: envOptional('IMAGE_OWNER_PREFIX') ?? '',
   webhookAllowPrivateCidrs: envOptional('WEBHOOK_ALLOW_PRIVATE_CIDRS') ?? '',
   imageRegistry: envOptional('IMAGE_REGISTRY') ?? '',
+
+  publicApiUrl: envBaseUrl('PUBLIC_API_URL', { stripV2: true }),
+  dashboardUrl: envBaseUrl('DASHBOARD_URL'),
 };

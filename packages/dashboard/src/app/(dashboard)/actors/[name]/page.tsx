@@ -1390,7 +1390,9 @@ function RunsPanel({ runs }: { runs: Run[] }) {
                 <StatusChip status={r.status} />
               </td>
               <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum">
-                {fmtRunDuration(r.startedAt, r.finishedAt)}
+                {/* A READY run's startedAt is its creation time (the API fills
+                    it in for Apify clients); it hasn't started. */}
+                {fmtRunDuration(r.status === 'READY' ? undefined : r.startedAt, r.finishedAt)}
               </td>
               <td className="px-5 py-3 font-mono text-[11px] tnum text-right">
                 {/* Mirrors the runs grid cell (runs/page.tsx) — count

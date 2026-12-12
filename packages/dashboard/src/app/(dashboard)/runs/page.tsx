@@ -608,7 +608,11 @@ export default function RunsPage() {
                       <StatusChip status={run.status} />
                     </td>
                     <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum">
-                      {fmtDuration(run.startedAt, run.finishedAt)}
+                      {/* A READY run's startedAt is its creation time; it hasn't started. */}
+                      {fmtDuration(
+                        run.status === 'READY' ? undefined : run.startedAt,
+                        run.finishedAt
+                      )}
                     </td>
                     <td className="px-5 py-3 font-mono text-[11px] tnum text-right">
                       {/* Item count is the cell content; click navigates

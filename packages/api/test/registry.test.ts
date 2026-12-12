@@ -14,6 +14,7 @@ vi.mock('../src/auth/middleware.js', () => ({
 }));
 
 import { registryRoutes } from '../src/routes/registry.js';
+import { CreateVersionSchema } from '@crawlee-cloud/contract';
 
 const mockQuery = vi.fn();
 // resolveActor's lookup (actors joined with users) is answered by
@@ -119,7 +120,8 @@ describe('Registry Routes', () => {
         versionNumber: '0.1',
         sourceType: 'GIT_REPO',
         buildTag: 'latest',
-        envVars: { FOO: 'bar' },
+        // Apify's shape (apify-client 3 validates it): an array of { name, value }.
+        envVars: [{ name: 'FOO', value: 'bar' }],
         isDeprecated: false,
       });
       const [sql, params] = mockQuery.mock.calls[0] as [string, unknown[]];
@@ -148,6 +150,39 @@ describe('Registry Routes', () => {
       expect(params[2]).toBe('0.1');
       expect(params[3]).toBe('GIT_REPO'); // sourceType default
       expect(params[7]).toBe(JSON.stringify({ FOO: 'bar' }));
+    });
+
+    it("accepts Apify's array envVars (what apify-client 3 sends) and stores the map", async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [createVersionRow()] });
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/acts/actor-1/versions',
+        payload: {
+          versionNumber: '0.1',
+          envVars: [
+            { name: 'FOO', value: 'bar' },
+            { name: 'BAZ', value: 'qux', isSecret: false },
+          ],
+        },
+      });
+
+      expect(response.statusCode).toBe(201);
+      const [, params] = mockQuery.mock.calls[0] as [string, unknown[]];
+      expect(params[7]).toBe(JSON.stringify({ FOO: 'bar', BAZ: 'qux' }));
+    });
+
+    it.each([
+      [
+        [
+          { name: 'FOO', value: 'a' },
+          { name: 'FOO', value: 'b' },
+        ],
+      ],
+      [[{ name: 'TOKEN', value: 's3cret', isSecret: true }]],
+    ])('rejects envVars %j (duplicate names, secrets)', (envVars) => {
+      // The route parses with this schema; the app's ZodError handler makes it a 400.
+      expect(CreateVersionSchema.safeParse({ versionNumber: '0.1', envVars }).success).toBe(false);
     });
 
     it('returns 404 when the actor does not exist', async () => {
@@ -245,7 +280,7 @@ describe('Registry Routes', () => {
 
   describe('GET /v2/acts/:actorId/builds', () => {
     it('lists builds with joined version info', async () => {
-      mockQuery.mockResolvedValueOnce({
+      mockQuery.mockResolvedValueOnce({ rows: [{ total: '1' }] }).mockResolvedValueOnce({
         rows: [createBuildRow({ version_number: '0.1', build_tag: 'latest' })],
       });
 
@@ -253,7 +288,7 @@ describe('Registry Routes', () => {
 
       expect(response.statusCode).toBe(200);
       const body = response.json();
-      expect(body.data.total).toBe(1);
+      expect(body.data).toMatchObject({ total: 1, count: 1, offset: 0, limit: 1000, desc: true });
       expect(body.data.items[0]).toMatchObject({
         id: 'build-1',
         actorId: 'actor-1',
@@ -262,8 +297,11 @@ describe('Registry Routes', () => {
         status: 'RUNNING',
         imageName: 'crawlee-cloud/test-actor:build-1',
       });
-      const [sql] = mockQuery.mock.calls[0] as [string];
+      expect(mockQuery.mock.calls[0]?.[0]).toContain('COUNT(*)');
+      const [sql, params] = mockQuery.mock.calls[1] as [string, unknown[]];
       expect(sql).toContain('LEFT JOIN actor_versions');
+      expect(sql).toMatch(/ORDER BY b\.created_at DESC/i);
+      expect(params).toEqual(['actor-1', 1000, 0]);
       // actor_definition can be up to ~3.5 MB per row (#112) — lists must select
       // explicit columns and never pull it.
       expect(sql).not.toMatch(/\bb\.\*|SELECT \*/);
@@ -271,7 +309,9 @@ describe('Registry Routes', () => {
     });
 
     it('nulls the joined fields for builds whose version was deleted', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [createBuildRow({ version_id: null })] });
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ total: '1' }] })
+        .mockResolvedValueOnce({ rows: [createBuildRow({ version_id: null })] });
 
       const response = await app.inject({ method: 'GET', url: '/v2/acts/actor-1/builds' });
 

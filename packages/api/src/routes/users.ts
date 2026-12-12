@@ -23,6 +23,14 @@ import { optionalAuth, authenticate } from '../auth/middleware.js';
 import { decryptProxyPassword, encryptProxyPassword } from '../lib/proxy-crypto.js';
 import { UpdateUserSchema } from '@crawlee-cloud/contract';
 
+/**
+ * `plan` in Apify's shape (an object; apify-client 3 rejects the bare
+ * 'FREE' string this used to be). There are no paid plans or Apify proxy
+ * groups on a self-hosted instance: the plan keeps its 'FREE' id and lists
+ * no proxy groups.
+ */
+const USER_PLAN = { id: 'FREE', availableProxyGroups: {} };
+
 export const usersRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', async (request, reply) => {
     // PUT requires auth; GET is optional.
@@ -44,7 +52,7 @@ export const usersRoutes: FastifyPluginAsync = async (fastify) => {
           username: 'anonymous',
           profile: {},
           isPaidUser: false,
-          plan: 'FREE',
+          plan: USER_PLAN,
         },
       };
     }
@@ -75,7 +83,7 @@ export const usersRoutes: FastifyPluginAsync = async (fastify) => {
       ...(request.user.runId ? {} : { email: u.email }),
       profile: {},
       isPaidUser: false,
-      plan: 'FREE',
+      plan: USER_PLAN,
     };
 
     // Apify SDK's UserProxy.password is non-nullable. When no password

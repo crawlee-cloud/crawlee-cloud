@@ -407,7 +407,10 @@ function RunDetail() {
         <aside className="panel p-5 md:col-span-1 space-y-4 h-fit">
           <p className="eyebrow">RUNTIME</p>
           <DefRow icon={Clock} label="Started">
-            {run.startedAt ? new Date(run.startedAt).toLocaleString() : '—'}
+            {/* A READY run's startedAt is its creation time; it hasn't started. */}
+            {run.startedAt && run.status !== 'READY'
+              ? new Date(run.startedAt).toLocaleString()
+              : '—'}
           </DefRow>
           <DefRow icon={Clock} label="Finished">
             {run.finishedAt ? new Date(run.finishedAt).toLocaleString() : '—'}
@@ -551,7 +554,7 @@ function RunDetail() {
                   <div className="h-full grid place-items-center">
                     <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
                   </div>
-                ) : input && Object.keys(input as object).length > 0 ? (
+                ) : input && Object.keys(input).length > 0 ? (
                   // Wrap the pre in a relative container so the copy button
                   // can sit in the top-right corner regardless of content
                   // length. Pretty-printed JSON is stored once and reused
@@ -700,7 +703,7 @@ function DatasetTable({ items }: { items: unknown[] }) {
                   ? JSON.stringify(v)
                   : v === null || v === undefined
                     ? ''
-                    : String(v as string | number | boolean | bigint);
+                    : String(v);
               return (
                 <td
                   key={k}

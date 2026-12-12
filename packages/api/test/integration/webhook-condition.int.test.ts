@@ -156,7 +156,6 @@ describe('webhook condition (integration, #149)', () => {
       eventTypes: ['ACTOR.RUN.SUCCEEDED' as const],
       requestUrl: 'https://consumer.example.com/hook',
     };
-    type CreateBody = Parameters<ReturnType<ApifyClient['webhooks']>['create']>[0];
     type UpdateBody = Parameters<ReturnType<ApifyClient['webhook']>['update']>[0];
 
     async function db() {
@@ -187,21 +186,23 @@ describe('webhook condition (integration, #149)', () => {
       for (const condition of [undefined, { actorId }]) {
         const hook = await client
           .webhooks()
-          .create({ ...base, ...(condition ? { condition } : {}) } as CreateBody);
+          .create({ ...base, ...(condition ? { condition } : {}) });
         const fetched = await client.webhook(hook.id).get();
         const updated = await client
           .webhook(hook.id)
           .update({ ...fetched, isEnabled: false } as UpdateBody);
         expect(updated.isEnabled).toBe(false);
-        expect(updated.condition).toEqual(condition ?? null);
+        // A global webhook reads back as `condition: {}` (the spec requires an
+        // object); sending that `{}` back keeps it global.
+        expect(updated.condition).toEqual(condition ?? {});
       }
     });
 
-    it('condition: null and actorId: null on update make the webhook global', async () => {
-      for (const clear of [{ condition: null }, { actorId: null }]) {
+    it('condition: null, condition: {} and actorId: null on update make the webhook global', async () => {
+      for (const clear of [{ condition: null }, { condition: {} }, { actorId: null }]) {
         const hook = await client.webhooks().create({ ...base, condition: { actorId } });
-        const updated = await client.webhook(hook.id).update(clear as unknown as UpdateBody);
-        expect(updated.condition).toBeNull();
+        const updated = await client.webhook(hook.id).update(clear as unknown);
+        expect(updated.condition).toEqual({});
         expect(await matching({ id: otherRunId, actId: otherActorId })).toContain(hook.id);
       }
     });
@@ -210,8 +211,8 @@ describe('webhook condition (integration, #149)', () => {
       const hook = await client.webhooks().create({
         ...base,
         headersTemplate: JSON.stringify({ 'X-A': '1' }),
-      } as CreateBody);
-      await client.webhook(hook.id).update({ headers: null } as unknown as UpdateBody);
+      });
+      await client.webhook(hook.id).update({ headers: null } as unknown);
       const query = await db();
       const row = await query<{ is_null: boolean }>(
         'SELECT headers IS NULL AS is_null FROM webhooks WHERE id = $1',
@@ -221,9 +222,7 @@ describe('webhook condition (integration, #149)', () => {
     });
 
     it('legacy actorId resolves names and rejects other users’ actors', async () => {
-      const byName = await client
-        .webhooks()
-        .create({ ...base, actorId: actorName } as unknown as CreateBody);
+      const byName = await client.webhooks().create({ ...base, actorId: actorName } as unknown);
       expect(byName.condition).toEqual({ actorId });
 
       const other = await createTestUser('webhook-condition-2@test.local', 'pw-webhook-cond-2');
@@ -233,9 +232,10 @@ describe('webhook condition (integration, #149)', () => {
         maxRetries: 0,
       });
       for (const body of [{ actorId }, { condition: { actorId } }]) {
-        await expect(
-          otherClient.webhooks().create({ ...base, ...body } as unknown as CreateBody)
-        ).rejects.toMatchObject({ statusCode: 404, type: 'record-not-found' });
+        await expect(otherClient.webhooks().create({ ...base, ...body })).rejects.toMatchObject({
+          statusCode: 404,
+          type: 'record-not-found',
+        });
       }
     });
 
@@ -245,7 +245,7 @@ describe('webhook condition (integration, #149)', () => {
           ...base,
           actorId: otherActorId,
           condition: { actorId },
-        } as unknown as CreateBody)
+        } as unknown)
       ).rejects.toMatchObject({ statusCode: 400, type: 'invalid-request' });
     });
 
@@ -273,8 +273,8 @@ describe('webhook condition (integration, #149)', () => {
     const hook = await client.webhooks().create({
       eventTypes: ['ACTOR.RUN.SUCCEEDED'],
       requestUrl: 'https://consumer.example.com/hook',
-    } as Parameters<ReturnType<ApifyClient['webhooks']>['create']>[0]);
-    expect(hook.condition).toBeNull();
+    });
+    expect(hook.condition).toEqual({});
     expect(await matching({ id: otherRunId, actId: otherActorId })).toContain(hook.id);
   });
 });

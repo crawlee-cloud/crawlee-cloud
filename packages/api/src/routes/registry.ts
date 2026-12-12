@@ -30,7 +30,7 @@ import { query, getClient } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
 import { redis } from '../storage/redis.js';
 import { resolveActor, ACTOR_NOT_FOUND, type ResolvedActor } from '../lib/resolve-actor.js';
-import { CreateBuildSchema, CreateVersionSchema } from '@crawlee-cloud/contract';
+import { CreateBuildSchema, CreateVersionSchema, isTrueQuery } from '@crawlee-cloud/contract';
 import {
   BUILD_COLUMNS,
   BUILD_COLUMNS_B,
@@ -51,7 +51,7 @@ import {
   type WaitAbortHandle,
 } from '../lib/wait-for-terminal.js';
 
-interface VersionRow {
+export interface VersionRow {
   id: string;
   actor_id: string;
   version_number: string;
@@ -267,37 +267,56 @@ export const registryRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
   /**
    * GET /v2/acts/:actorId/builds - List all builds
    */
-  fastify.get<{ Params: { actorId: string } }>(
-    `/${segment}/:actorId/builds`,
-    async (request, reply) => {
-      const actor = await ownedActor(request, reply);
-      if (!actor) return ACTOR_NOT_FOUND;
+  fastify.get<{
+    Params: { actorId: string };
+    Querystring: { offset?: string; limit?: string; desc?: string };
+  }>(`/${segment}/:actorId/builds`, async (request, reply) => {
+    // Apify's pagination. Newest first unless `desc=0`/`false` (the
+    // dashboard relies on newest first, which predates the parameter).
+    const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
+    const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '1000', 10) || 1000));
+    const desc = request.query.desc === undefined ? true : isTrueQuery(request.query.desc);
 
-      // LEFT JOIN actor_versions so the dashboard can show "0.1 (latest)"
-      // alongside the image, without an N+1 lookup per row. LEFT JOIN (not
-      // inner) to keep historical builds whose version_id may have been
-      // SET NULL when a version was deleted.
-      // buildNumber's window covers all of a version's builds, since every
-      // build of a version belongs to that version's actor.
-      const result = await query<BuildRow>(
-        `SELECT ${BUILD_COLUMNS_B}, v.version_number, v.build_tag, a.user_id,
-                ${BUILD_NUMBER_WINDOW_SQL} AS build_number
-           FROM actor_builds b
-           JOIN actors a ON a.id = b.actor_id
-           LEFT JOIN actor_versions v ON v.id = b.version_id
-          WHERE b.actor_id = $1
-          ORDER BY b.created_at DESC`,
+    const actor = await ownedActor(request, reply);
+    if (!actor) return ACTOR_NOT_FOUND;
+
+    // LEFT JOIN actor_versions so the dashboard can show "0.1 (latest)"
+    // alongside the image, without an N+1 lookup per row. LEFT JOIN (not
+    // inner) to keep historical builds whose version_id may have been
+    // SET NULL when a version was deleted.
+    // buildNumber's window covers all of a version's builds, since every
+    // build of a version belongs to that version's actor.
+    // The window function numbers every build of the actor before
+    // LIMIT/OFFSET cut the page, so numbers don't depend on the page.
+    const [countResult, result] = await Promise.all([
+      query<{ total: string }>(
+        `SELECT COUNT(*)::text AS total FROM actor_builds WHERE actor_id = $1`,
         [actor.id]
-      );
+      ),
+      query<BuildRow>(
+        `SELECT ${BUILD_COLUMNS_B}, v.version_number, v.build_tag, a.user_id,
+                  ${BUILD_NUMBER_WINDOW_SQL} AS build_number
+             FROM actor_builds b
+             JOIN actors a ON a.id = b.actor_id
+             LEFT JOIN actor_versions v ON v.id = b.version_id
+            WHERE b.actor_id = $1
+            ORDER BY b.created_at ${desc ? 'DESC' : 'ASC'}, b.id ${desc ? 'DESC' : 'ASC'}
+            LIMIT $2 OFFSET $3`,
+        [actor.id, limit, offset]
+      ),
+    ]);
 
-      return {
-        data: {
-          total: result.rows.length,
-          items: result.rows.map(formatBuild),
-        },
-      };
-    }
-  );
+    return {
+      data: {
+        total: parseInt(countResult.rows[0]?.total ?? '0', 10),
+        count: result.rows.length,
+        offset,
+        limit,
+        desc,
+        items: result.rows.map(formatBuild),
+      },
+    };
+  });
 
   /**
    * POST /v2/acts/:actorId/builds - Start a new build
@@ -516,7 +535,7 @@ export const actorBuildsRoutes: FastifyPluginAsync = async (fastify) => {
   });
 };
 
-function formatVersion(row: VersionRow) {
+export function formatVersion(row: VersionRow) {
   return {
     id: row.id,
     actorId: row.actor_id,
@@ -525,7 +544,11 @@ function formatVersion(row: VersionRow) {
     sourceUrl: row.source_url,
     dockerfile: row.dockerfile,
     buildTag: row.build_tag,
-    envVars: row.env_vars,
+    // Apify's shape: a list of { name, value }. Stored as a name → value
+    // object (the shape POST /versions accepts).
+    envVars: row.env_vars
+      ? Object.entries(row.env_vars).map(([name, value]) => ({ name, value: String(value) }))
+      : null,
     isDeprecated: row.is_deprecated,
     createdAt: row.created_at,
   };

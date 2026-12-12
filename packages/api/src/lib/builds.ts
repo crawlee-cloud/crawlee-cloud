@@ -53,13 +53,24 @@ export const BUILD_COLUMNS_B = `b.id, b.actor_id, b.version_id, b.status, b.star
  * Apify-style `buildNumber` for build `b` (joined with its version `v`):
  * `<version_number>.<n>`, where n is the build's 1-based position among its
  * version's builds by `created_at` (id breaks ties) — a correlated
- * ROW_NUMBER(). Falls back to the build ID when the build has no version.
+ * ROW_NUMBER().
+ *
+ * A build without a version (POST /builds without one, an image set without
+ * a version, or a version deleted since) has no real build number. Apify's
+ * spec requires one matching `<major>.<minor>.<n>`, so such builds are
+ * numbered `0.0.<n>` — Apify's default version — counting the actor's
+ * version-less builds. They can share numbers with the builds of a real
+ * `0.0` version; their IDs stay distinct.
  *
  * Counts only *earlier* builds, so it also works when `b` is a row being
  * inserted in the same statement (a CTE source the subquery can't see yet).
  * List queries use the cheaper window form, BUILD_NUMBER_WINDOW_SQL.
  */
-const BUILD_NUMBER_SQL = `CASE WHEN v.version_number IS NULL THEN b.id
+const BUILD_NUMBER_SQL = `CASE WHEN v.version_number IS NULL THEN '0.0.' || (
+    SELECT COUNT(b2.id) + 1 FROM actor_builds b2
+      LEFT JOIN actor_versions v2 ON v2.id = b2.version_id
+     WHERE b2.actor_id = b.actor_id AND v2.id IS NULL
+       AND (b2.created_at, b2.id) < (b.created_at, b.id))
   ELSE v.version_number || '.' || (
     SELECT COUNT(b2.id) + 1 FROM actor_builds b2
      WHERE b2.version_id = b.version_id
@@ -71,9 +82,10 @@ const BUILD_NUMBER_SQL = `CASE WHEN v.version_number IS NULL THEN b.id
  * builds: every build of a version belongs to that version's actor, so the
  * partition is complete.
  */
-export const BUILD_NUMBER_WINDOW_SQL = `CASE WHEN v.version_number IS NULL THEN b.id
+export const BUILD_NUMBER_WINDOW_SQL = `CASE WHEN v.version_number IS NULL THEN '0.0.' ||
+    ROW_NUMBER() OVER (PARTITION BY v.id ORDER BY b.created_at, b.id)
   ELSE v.version_number || '.' ||
-    ROW_NUMBER() OVER (PARTITION BY b.version_id ORDER BY b.created_at, b.id)
+    ROW_NUMBER() OVER (PARTITION BY v.id ORDER BY b.created_at, b.id)
   END`;
 
 /**
@@ -248,7 +260,9 @@ export function formatBuild(row: BuildRow) {
     versionNumber: row.version_number ?? null,
     buildTag: row.build_tag ?? null,
     status: row.status,
-    startedAt: row.started_at,
+    // Required by the spec; every insert sets started_at, so the fallback
+    // only covers rows written without it.
+    startedAt: row.started_at ?? row.created_at,
     finishedAt: row.finished_at,
     imageName: row.image_name,
     imageDigest: row.image_digest,
@@ -259,8 +273,13 @@ export function formatBuild(row: BuildRow) {
     createdAt: row.created_at,
     actId: row.actor_id,
     userId: row.user_id ?? null,
+    // Required string; BUILD_NUMBER_SQL numbers every build (version-less
+    // ones under 0.0) and every query feeding this function selects it.
     buildNumber: row.build_number ?? null,
-    meta: {},
+    // Every build is created through an API request (`crc push` and the
+    // dashboard are API clients too), and which client sent it is not
+    // recorded, so the origin is API.
+    meta: { origin: 'API' },
     stats: {},
     options: {},
     ...(row.actor_definition !== undefined ? { actorDefinition: row.actor_definition } : {}),

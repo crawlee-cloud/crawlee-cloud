@@ -17,7 +17,20 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ApifyClient } from 'apify-client';
 import type { FastifyInstance } from 'fastify';
+import { createRequire } from 'node:module';
 import { createTestApp, runMigrations, createTestUser, ensureS3Bucket } from './setup.js';
+
+// apify-client 3 renamed the start option `timeout` to `runTimeoutSecs` (both
+// still go out as `?timeout=`), and rejects the old name.
+const clientMajor = Number(
+  (
+    createRequire(import.meta.url)('apify-client/package.json') as { version: string }
+  ).version.split('.')[0]
+);
+const runTimeout = (secs: number) =>
+  (clientMajor >= 3 ? { runTimeoutSecs: secs } : { timeout: secs }) as unknown as {
+    timeout: number;
+  };
 
 describe('apify-client round-trip (integration)', () => {
   let app: FastifyInstance;
@@ -295,7 +308,9 @@ describe('apify-client round-trip (integration)', () => {
     });
 
     it('client.actor(id).start(input) stores the input as INPUT', async () => {
-      const run = await client.actor(actorId).start({ query: 'x' }, { memory: 512, timeout: 60 });
+      const run = await client
+        .actor(actorId)
+        .start({ query: 'x' }, { memory: 512, ...runTimeout(60) });
       expect(await getInput(run.defaultKeyValueStoreId)).toEqual({ query: 'x' });
 
       const fetched = await client.run(run.id).get();
