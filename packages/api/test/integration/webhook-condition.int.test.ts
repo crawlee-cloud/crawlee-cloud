@@ -207,6 +207,20 @@ describe('webhook condition (integration, #149)', () => {
       }
     });
 
+    it('an unknown condition key is a 400 and leaves the scope alone (not global)', async () => {
+      const hook = await client.webhooks().create({ ...base, condition: { actorId } });
+      for (const condition of [{ actorID: otherActorId }, { actorId, extra: 1 }]) {
+        await expect(
+          client.webhook(hook.id).update({ condition } as unknown)
+        ).rejects.toMatchObject({ statusCode: 400 });
+        await expect(
+          client.webhooks().create({ ...base, condition } as unknown)
+        ).rejects.toMatchObject({ statusCode: 400 });
+      }
+      expect((await client.webhook(hook.id).get())?.condition).toEqual({ actorId });
+      expect(await matching({ id: otherRunId, actId: otherActorId })).not.toContain(hook.id);
+    });
+
     it('headers: null clears stored headers to SQL NULL', async () => {
       const hook = await client.webhooks().create({
         ...base,

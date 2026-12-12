@@ -18,12 +18,15 @@ export const SUPPORTED_WEBHOOK_EVENTS = [
 // An empty `{}` is what GET returns for a global webhook (a Crawlee Cloud
 // extension; the spec requires an object), so it parses as `null` (global)
 // and a GET -> PUT round trip of the same object validates.
+// Unknown keys are rejected, not stripped: a misspelt key (`actorID`) would
+// otherwise leave `{}` and silently make the webhook global.
 export const WebhookConditionSchema = z
   .object({
     actorId: z.string().min(1).max(256).optional(),
     actorTaskId: z.string().min(1).max(256).optional(),
     actorRunId: z.string().min(1).max(256).optional(),
   })
+  .strict()
   .refine(
     (c) => [c.actorId, c.actorTaskId, c.actorRunId].filter((v) => v !== undefined).length <= 1,
     { message: 'condition must have at most one of actorId, actorTaskId, actorRunId' }
