@@ -45,7 +45,13 @@ export interface Run {
   actId: string;
   status: 'READY' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'TIMED-OUT' | 'ABORTING' | 'ABORTED';
   statusMessage?: string;
+  /** Apify's startedAt: the creation time until a runner starts the run. */
   startedAt?: string;
+  /**
+   * When a runner started the run; null if none has (READY, or aborted
+   * before it was claimed). Use this, not startedAt, for start and duration.
+   */
+  executionStartedAt?: string | null;
   finishedAt?: string;
   defaultDatasetId?: string;
   /**

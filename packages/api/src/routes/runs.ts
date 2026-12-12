@@ -1347,6 +1347,10 @@ export function formatRun(row: RunRow, urls: PublicUrls) {
     // (and one aborted before any runner claimed it) reports its creation
     // time, as it would on Apify.
     startedAt: row.started_at ?? row.created_at,
+    // When a runner actually started the run: null while READY and for a
+    // run aborted before any runner claimed it. Not part of Apify's run
+    // object; the dashboard shows start time and duration from it.
+    executionStartedAt: row.started_at,
     finishedAt: row.finished_at,
     meta: {
       // Runs created before the `origin` column existed, and the runner's

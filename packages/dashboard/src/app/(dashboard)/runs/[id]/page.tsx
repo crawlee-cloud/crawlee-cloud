@@ -407,10 +407,9 @@ function RunDetail() {
         <aside className="panel p-5 md:col-span-1 space-y-4 h-fit">
           <p className="eyebrow">RUNTIME</p>
           <DefRow icon={Clock} label="Started">
-            {/* A READY run's startedAt is its creation time; it hasn't started. */}
-            {run.startedAt && run.status !== 'READY'
-              ? new Date(run.startedAt).toLocaleString()
-              : '—'}
+            {/* Not startedAt, which is the creation time for a run no
+                runner has started (READY, or aborted before it was claimed). */}
+            {run.executionStartedAt ? new Date(run.executionStartedAt).toLocaleString() : '—'}
           </DefRow>
           <DefRow icon={Clock} label="Finished">
             {run.finishedAt ? new Date(run.finishedAt).toLocaleString() : '—'}
