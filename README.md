@@ -18,6 +18,18 @@
 
 </div>
 
+## Try it in one minute
+
+```bash
+git clone https://github.com/crawlee-cloud/crawlee-cloud.git
+cd crawlee-cloud
+docker compose up -d --build
+```
+
+Open the dashboard at `http://localhost:3001` (development login `admin@crawlee.cloud` / `crawlee.cloud`), then point any Apify Actor at `http://localhost:3000/v2` with `APIFY_API_BASE_URL`. The [quickstart tutorial](docs/quickstart-tutorial.md) walks through pushing and running your first Actor.
+
+Check [when not to use Crawlee Cloud](#when-not-to-use-crawlee-cloud) before you migrate anything. To hear about new versions, star the repo or choose **Watch → Custom → Releases**.
+
 ---
 
 ## Dashboard
