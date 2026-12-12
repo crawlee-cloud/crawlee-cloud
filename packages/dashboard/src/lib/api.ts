@@ -1111,9 +1111,29 @@ export async function updateActor(
 // Builds
 // ---------------------------------------------------------------------------
 
+/** The API's largest builds page. */
+const BUILDS_PAGE_LIMIT = 1000;
+
+/**
+ * Every build of the actor, newest first. The list is paginated (at most
+ * 1000 a page), so this pages through it until `total` builds are read.
+ */
 export async function getBuilds(actorId: string): Promise<ActorBuild[]> {
-  const res = await fetchApi<{ data: { items: ActorBuild[] } }>(`/v2/acts/${actorId}/builds`);
-  return res.data.items;
+  const builds: ActorBuild[] = [];
+  let offset = 0;
+  for (;;) {
+    const res = await fetchApi<{ data: { items: ActorBuild[]; total?: number } }>(
+      `/v2/acts/${actorId}/builds${pageQuery({ offset, limit: BUILDS_PAGE_LIMIT })}`
+    );
+    const { items, total } = res.data;
+    offset += items.length;
+    // A build started while paging shifts the newest-first list by one,
+    // repeating the previous page's last build on this one.
+    const seen = new Set(builds.map((b) => b.id));
+    builds.push(...items.filter((b) => !seen.has(b.id)));
+    // No `total`: an API without pagination, which returned every build.
+    if (items.length === 0 || typeof total !== 'number' || offset >= total) return builds;
+  }
 }
 
 export async function getBuild(actorId: string, buildId: string): Promise<ActorBuild> {
