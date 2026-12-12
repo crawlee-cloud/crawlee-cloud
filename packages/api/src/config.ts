@@ -161,6 +161,11 @@ function envBaseUrl(key: string, opts: { stripV2?: boolean } = {}): string | und
   if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.search || url.hash) {
     throw new Error(`Invalid ${key}=${raw} — must be an http(s) URL without a query or fragment`);
   }
+  // An empty `?` or `#` leaves search and hash empty but still serializes
+  // (`https://host/?`), which would put the delimiter in front of every
+  // path appended to the base. Clearing them drops the delimiter.
+  url.search = '';
+  url.hash = '';
   let base = url.toString().replace(/\/+$/, '');
   if (opts.stripV2) base = base.replace(/\/v2$/, '');
   return base;
