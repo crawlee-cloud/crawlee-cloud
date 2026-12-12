@@ -28,7 +28,7 @@ npm install
 npm run dev --workspace=@crawlee-cloud/dashboard
 ```
 
-`npm run dev` starts plain `next dev`, so the dashboard runs at [http://localhost:3000](http://localhost:3000) locally (port 3001 applies only in the Docker Compose stack, via `PORT=3001`). It talks to the API server at `NEXT_PUBLIC_API_URL` (defaults to `http://localhost:3000`).
+`npm run dev` serves the dashboard at [http://localhost:3001](http://localhost:3001), alongside the API on port 3000. It talks to the API server at `NEXT_PUBLIC_API_URL` (defaults to `http://localhost:3000`).
 
 ## Configuration
 
