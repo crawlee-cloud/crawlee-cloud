@@ -31,7 +31,7 @@ import { redis } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
 import { resolveActor, ACTOR_NOT_FOUND, type ActorRow } from '../lib/resolve-actor.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
-import { publicUrls } from '../lib/public-urls.js';
+import { publicUrls, withPublicUrls } from '../lib/public-urls.js';
 import { formatVersion, type VersionRow } from './registry.js';
 import { authorizeImageInTransaction } from '../lib/image-ownership.js';
 import { parseImageRef } from '../lib/image-policy.js';
@@ -1177,12 +1177,19 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       headers['content-type'] = 'application/json';
     }
 
-    const res = await fastify.inject({
-      method: 'POST',
-      url: `/v2/acts/${encodeURIComponent(request.params.actorId)}/runs${search}`,
-      headers,
-      ...(payload !== undefined ? { payload } : {}),
-    });
+    // The injected request would otherwise build its URLs (consoleUrl)
+    // from light-my-request's localhost authority, not this request's.
+    // (Awaited inside the callback: inject dispatches lazily, on then().)
+    const res = await withPublicUrls(
+      publicUrls(request),
+      async () =>
+        await fastify.inject({
+          method: 'POST',
+          url: `/v2/acts/${encodeURIComponent(request.params.actorId)}/runs${search}`,
+          headers,
+          ...(payload !== undefined ? { payload } : {}),
+        })
+    );
     reply.status(res.statusCode);
     const contentType = res.headers['content-type'];
     if (contentType) reply.header('content-type', contentType);

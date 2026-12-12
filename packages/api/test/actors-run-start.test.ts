@@ -463,6 +463,21 @@ describe('POST /v2/acts/:actorId/runs body contract', () => {
       expect(authHeaders).toEqual(['Bearer tok-1', 'Bearer tok-1']);
     });
 
+    it("builds the run's URLs from the outer request's origin", async () => {
+      mockRunStart();
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/acts/actor-1/run-sync',
+        headers: { host: 'api.example.com' },
+        payload: { query: 'x' },
+      });
+
+      expect(response.statusCode).toBe(201);
+      // Not light-my-request's localhost authority of the inner request.
+      expect(response.json().data.consoleUrl).toBe('http://api.example.com/v2/actor-runs/run-1');
+    });
+
     it('URL-encodes the actor param', async () => {
       mockQuery.mockResolvedValueOnce({ rows: [] }); // actor lookup → 404
 

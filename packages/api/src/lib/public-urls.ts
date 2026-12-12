@@ -15,6 +15,7 @@
  *     closest real page for the resource that the API can vouch for.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FastifyRequest } from 'fastify';
 import { config } from '../config.js';
 
@@ -36,11 +37,28 @@ const API_PATHS: Record<ConsoleResource, string> = {
 };
 
 /**
+ * The URL bases of an outer request that a route serves by injecting an
+ * inner one (run-sync delegates to the run start). An injected request has
+ * no Host or protocol of its own (light-my-request makes it localhost over
+ * http), so the inner route takes the outer request's bases instead. Only
+ * code that runs inside `withPublicUrls` sees a value; a client header
+ * cannot set it.
+ */
+const delegatedUrls = new AsyncLocalStorage<PublicUrls>();
+
+/** Runs `fn` so that every `publicUrls()` call inside it returns `urls`. */
+export function withPublicUrls<T>(urls: PublicUrls, fn: () => Promise<T>): Promise<T> {
+  return delegatedUrls.run(urls, fn);
+}
+
+/**
  * The URL bases for responses to `request`. Without PUBLIC_API_URL the
  * Host header is echoed back to the client that sent it; behind a proxy
  * that terminates TLS the protocol reads as `http`, hence the setting.
  */
 export function publicUrls(request: Pick<FastifyRequest, 'protocol' | 'host'>): PublicUrls {
+  const delegated = delegatedUrls.getStore();
+  if (delegated) return delegated;
   let api = config.publicApiUrl;
   if (!api) {
     const host = request.host || `localhost:${config.port}`;
