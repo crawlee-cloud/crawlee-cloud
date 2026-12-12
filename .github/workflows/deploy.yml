@@ -39,8 +39,11 @@ jobs:
   deploy-app:
     needs: ci
     runs-on: ubuntu-latest
+    # Pushes to main deploy only when the repository variable
+    # DEPLOY_DIGITALOCEAN is 'true', so forks and repos without the
+    # DigitalOcean secrets don't fail on every push.
     if: >-
-      github.event_name == 'push' ||
+      (github.event_name == 'push' && vars.DEPLOY_DIGITALOCEAN == 'true') ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy_api == 'true')
     steps:
       - uses: actions/checkout@v4
@@ -85,8 +88,11 @@ jobs:
   deploy-runner:
     needs: ci
     runs-on: ubuntu-latest
+    # Pushes to main deploy only when the repository variable
+    # DEPLOY_DIGITALOCEAN is 'true', so forks and repos without the
+    # DigitalOcean secrets don't fail on every push.
     if: >-
-      github.event_name == 'push' ||
+      (github.event_name == 'push' && vars.DEPLOY_DIGITALOCEAN == 'true') ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy_runner == 'true')
     steps:
       - name: Update runner code and restart
