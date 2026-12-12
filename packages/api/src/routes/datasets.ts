@@ -12,6 +12,7 @@ import { putDatasetBatch, deleteDatasetS3Prefix } from '../storage/s3.js';
 import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.js';
 import { authenticate } from '../auth/middleware.js';
 import { config } from '../config.js';
+import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
 import { CreateDatasetSchema } from '@crawlee-cloud/contract';
 
 interface DatasetRow {
@@ -63,7 +64,9 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
         count: pageResult.rows.length,
         offset,
         limit,
-        items: pageResult.rows.map(formatDataset),
+        // Newest first, always (see ORDER BY above).
+        desc: true,
+        items: pageResult.rows.map((row) => formatDataset(row, publicUrls(request))),
       },
     };
   });
@@ -84,7 +87,7 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
           [name, request.user!.id]
         );
         if (existing.rows[0]) {
-          return { data: formatDataset(existing.rows[0]) };
+          return { data: formatDataset(existing.rows[0], publicUrls(request)) };
         }
       }
 
@@ -96,7 +99,7 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
       );
 
       reply.status(201);
-      return { data: formatDataset(result.rows[0]!) };
+      return { data: formatDataset(result.rows[0]!, publicUrls(request)) };
     }
   );
 
@@ -119,7 +122,7 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
     // Update accessed_at
     await query('UPDATE datasets SET accessed_at = NOW() WHERE id = $1', [result.rows[0].id]);
 
-    return { data: formatDataset(result.rows[0]) };
+    return { data: formatDataset(result.rows[0], publicUrls(request)) };
   });
 
   /**
@@ -298,7 +301,7 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
   });
 };
 
-function formatDataset(row: DatasetRow) {
+function formatDataset(row: DatasetRow, urls: PublicUrls) {
   return {
     id: row.id,
     name: row.name,
@@ -308,6 +311,7 @@ function formatDataset(row: DatasetRow) {
     accessedAt: row.accessed_at,
     itemCount: row.item_count,
     cleanItemCount: row.item_count,
+    consoleUrl: consoleUrl(urls, 'datasets', row.id),
     stats: {
       readCount: 0,
       writeCount: row.item_count,

@@ -29,6 +29,8 @@ services:
       - API_SECRET=docker-compose-dev-secret-32chars-change-me
       # CORS origins whitelist
       - CORS_ORIGINS=http://localhost:3000,http://localhost:3001,http://dashboard:3001
+      # Where `consoleUrl` in API responses points (the dashboard below).
+      - DASHBOARD_URL=http://localhost:3001
       - RATE_LIMIT_MAX=1000
       - LOG_LEVEL=info
       - ADMIN_EMAIL=admin@crawlee.cloud

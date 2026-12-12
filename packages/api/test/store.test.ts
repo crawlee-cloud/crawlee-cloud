@@ -117,12 +117,17 @@ describe('storeInputSchema', () => {
     expect(storeInputSchema(inputSchema)).toBe(inputSchema);
   });
 
-  it.each([undefined, null, 'INPUT_SCHEMA.json', [], { type: 'object' }, { properties: [] }])(
-    'maps %j to null',
-    (input) => {
-      expect(storeInputSchema(input)).toBeNull();
-    }
-  );
+  it.each([
+    undefined,
+    null,
+    'INPUT_SCHEMA.json',
+    [],
+    { type: 'object' },
+    { type: 'object', properties: [] },
+    { properties: {} },
+  ])('maps %j to null', (input) => {
+    expect(storeInputSchema(input)).toBeNull();
+  });
 });
 
 describe('formatStoreItem', () => {
@@ -136,7 +141,13 @@ describe('formatStoreItem', () => {
       pictureUrl: null,
       userPictureUrl: null,
       categories: [],
-      stats: { totalRuns: 3, lastRunStartedAt: new Date('2026-07-01T00:00:00Z') },
+      stats: {
+        totalRuns: 3,
+        totalUsers: 1,
+        actorReviewCount: 0,
+        actorReviewRating: 0,
+        lastRunStartedAt: new Date('2026-07-01T00:00:00Z'),
+      },
       currentPricingInfo: { pricingModel: 'FREE' },
       url: null,
     });
@@ -146,7 +157,18 @@ describe('formatStoreItem', () => {
     const item = formatStoreItem(row({ title: null, last_run_started_at: null }), null);
     expect(item.title).toBe('echo');
     expect(item.stats.lastRunStartedAt).toBeNull();
-    expect(item).toHaveProperty('inputSchema', null);
+    // No schema: the key is absent (the spec types it as an optional object).
+    expect(item).not.toHaveProperty('inputSchema');
+    expect(formatStoreItem(row(), inputSchema)).toHaveProperty('inputSchema', inputSchema);
+  });
+
+  it('reports no reviews and one user once the actor has run', () => {
+    expect(formatStoreItem(row({ total_runs: 0 })).stats).toMatchObject({
+      totalRuns: 0,
+      totalUsers: 0,
+      actorReviewCount: 0,
+      actorReviewRating: 0,
+    });
   });
 });
 
@@ -306,7 +328,7 @@ describe('GET /v2/store', () => {
     const { data } = res.json();
     expect(data.limit).toBe(10);
     expect(data.items[0].inputSchema).toEqual(inputSchema);
-    expect(data.items[1].inputSchema).toBeNull();
+    expect(data.items[1]).not.toHaveProperty('inputSchema');
 
     const schemaCalls = mockQuery.mock.calls.filter(([sql]) => (sql as string).includes('unnest('));
     expect(schemaCalls).toHaveLength(1);

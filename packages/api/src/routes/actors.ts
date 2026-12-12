@@ -12,7 +12,7 @@ import {
   type ActorDefinition,
   ListRunsQuerySchema,
 } from '@crawlee-cloud/contract';
-import { listRuns, loadRun, formatRun } from './runs.js';
+import { listRuns, loadRun, formatRun, type RunRow } from './runs.js';
 import {
   parseRunStartRequest,
   unsupportedRunBodyMessage,
@@ -31,6 +31,8 @@ import { redis } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
 import { resolveActor, ACTOR_NOT_FOUND, type ActorRow } from '../lib/resolve-actor.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
+import { publicUrls, withPublicUrls } from '../lib/public-urls.js';
+import { formatVersion, type VersionRow } from './registry.js';
 import { authorizeImageInTransaction } from '../lib/image-ownership.js';
 import { parseImageRef } from '../lib/image-policy.js';
 
@@ -464,9 +466,14 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         count: pageResult.rows.length,
         offset,
         limit,
+        // Newest first, always (see ORDER BY above).
+        desc: true,
         items: pageResult.rows.map((row) => ({
           ...formatActor(row),
-          stats: { lastRunStartedAt: row.last_run_started_at ?? null },
+          // A list item's title is typed as a string, so no null.
+          title: row.title ?? undefined,
+          // Likewise a date: omitted for an actor that never ran.
+          stats: row.last_run_started_at ? { lastRunStartedAt: row.last_run_started_at } : {},
         })),
       },
     };
@@ -615,7 +622,12 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     }
 
     if (committedActor.created) reply.status(201);
-    return { data: formatActor(committedActor.row) };
+    return {
+      data: formatActor(
+        committedActor.row,
+        await loadActorDetails(committedActor.row.id, committedActor.row.user_id)
+      ),
+    };
   });
 
   /**
@@ -632,7 +644,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       return ACTOR_NOT_FOUND;
     }
 
-    return { data: formatActor(actor) };
+    return { data: formatActor(actor, await loadActorDetails(actor.id, actor.user_id)) };
   });
 
   /**
@@ -769,7 +781,12 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       client.release(releaseError);
     }
 
-    return { data: formatActor({ ...updatedActor, username: current.username }) };
+    return {
+      data: formatActor(
+        { ...updatedActor, username: current.username },
+        await loadActorDetails(updatedActor.id, updatedActor.user_id)
+      ),
+    };
   });
 
   /**
@@ -917,7 +934,9 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         return ACTOR_NOT_FOUND;
       }
 
-      return { data: await listRuns(request.user!.id, { ...q, actorId: actor.id }) };
+      return {
+        data: await listRuns(request.user!.id, { ...q, actorId: actor.id }, publicUrls(request)),
+      };
     }
   );
 
@@ -1015,21 +1034,13 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     const buildNumber = buildStamp?.build_number ?? null;
 
     // Create run record with READY status so Runner picks it up (with user ownership)
-    const result = await query<{
-      id: string;
-      actor_id: string;
-      status: string;
-      started_at: Date;
-      default_dataset_id: string;
-      default_key_value_store_id: string;
-      default_request_queue_id: string;
-      timeout_secs: number;
-      memory_mbytes: number;
-      created_at: Date;
-    }>(
+    // meta.origin: ACTOR when an actor's own run token started it
+    // (Actor.call / Actor.start), API for every other caller.
+    const origin = request.user!.runId ? 'ACTOR' : 'API';
+    const result = await query<Omit<RunRow, 'default_dataset_item_count'>>(
       `
-      INSERT INTO runs (id, actor_id, user_id, status, default_dataset_id, default_key_value_store_id, default_request_queue_id, timeout_secs, memory_mbytes, build_id, build_number)
-      VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8, $9, $10)
+      INSERT INTO runs (id, actor_id, user_id, status, default_dataset_id, default_key_value_store_id, default_request_queue_id, timeout_secs, memory_mbytes, build_id, build_number, origin)
+      VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8, $9, $10, $11)
       RETURNING *
     `,
       [
@@ -1043,6 +1054,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         memory,
         buildId,
         buildNumber,
+        origin,
       ]
     );
 
@@ -1109,7 +1121,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         });
         // Only null if the run was deleted mid-wait; fall through to the
         // creation response below.
-        if (run) return { data: formatRun(run) };
+        if (run) return { data: formatRun(run, publicUrls(request)) };
       } catch (err) {
         request.log.warn(
           { err, runId },
@@ -1120,18 +1132,11 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       }
     }
 
+    // The full run object, like every other run endpoint (apify-client 3
+    // validates the start response as a run). Its dataset was created above
+    // and is still empty.
     return {
-      data: {
-        id: result.rows[0]!.id,
-        actId: actor.rows[0].id,
-        status: result.rows[0]!.status,
-        startedAt: result.rows[0]!.started_at,
-        defaultDatasetId: datasetId,
-        defaultKeyValueStoreId: kvStoreId,
-        defaultRequestQueueId: requestQueueId,
-        buildId,
-        buildNumber,
-      },
+      data: formatRun({ ...result.rows[0]!, default_dataset_item_count: 0 }, publicUrls(request)),
     };
   });
 
@@ -1172,12 +1177,19 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       headers['content-type'] = 'application/json';
     }
 
-    const res = await fastify.inject({
-      method: 'POST',
-      url: `/v2/acts/${encodeURIComponent(request.params.actorId)}/runs${search}`,
-      headers,
-      ...(payload !== undefined ? { payload } : {}),
-    });
+    // The injected request would otherwise build its URLs (consoleUrl)
+    // from light-my-request's localhost authority, not this request's.
+    // (Awaited inside the callback: inject dispatches lazily, on then().)
+    const res = await withPublicUrls(
+      publicUrls(request),
+      async () =>
+        await fastify.inject({
+          method: 'POST',
+          url: `/v2/acts/${encodeURIComponent(request.params.actorId)}/runs${search}`,
+          headers,
+          ...(payload !== undefined ? { payload } : {}),
+        })
+    );
     reply.status(res.statusCode);
     const contentType = res.headers['content-type'];
     if (contentType) reply.header('content-type', contentType);
@@ -1198,7 +1210,49 @@ function publicRunOptions(options: unknown): unknown {
   return rest;
 }
 
-function formatActor(row: ActorRowWithUsername) {
+/** What a single-actor response adds to the row: its versions and stats. */
+interface ActorDetails {
+  versions: VersionRow[];
+  totalBuilds: number;
+  totalRuns: number;
+  lastRunStartedAt: Date | null;
+}
+
+/**
+ * The versions and stats of one of `userId`'s actors, for the Apify actor
+ * object (apify-client 3 requires `versions` and `stats`). Runs are counted
+ * through `user_id` so the query walks idx_runs_user_actor_created.
+ */
+async function loadActorDetails(actorId: string, userId: string | null): Promise<ActorDetails> {
+  const [versions, stats] = await Promise.all([
+    query<VersionRow>(
+      `/* actor-details */ SELECT * FROM actor_versions WHERE actor_id = $1 ORDER BY created_at, id`,
+      [actorId]
+    ),
+    query<{ total_builds: number; total_runs: number; last_run_started_at: Date | null }>(
+      `/* actor-details */ SELECT
+         (SELECT COUNT(*) FROM actor_builds WHERE actor_id = $1)::int AS total_builds,
+         (SELECT COUNT(*) FROM runs WHERE user_id = $2 AND actor_id = $1)::int AS total_runs,
+         (SELECT MAX(created_at) FROM runs WHERE user_id = $2 AND actor_id = $1)
+           AS last_run_started_at`,
+      [actorId, userId]
+    ),
+  ]);
+  const row = stats.rows[0];
+  return {
+    versions: versions.rows,
+    totalBuilds: row?.total_builds ?? 0,
+    totalRuns: row?.total_runs ?? 0,
+    lastRunStartedAt: row?.last_run_started_at ?? null,
+  };
+}
+
+/**
+ * The actor object: the dashboard's fields plus Apify's (apify-client 3
+ * validates single-actor responses against the spec). `details` is given
+ * for single-actor responses; list items carry no versions.
+ */
+function formatActor(row: ActorRowWithUsername, details?: ActorDetails) {
   return {
     id: row.id,
     name: row.name,
@@ -1207,11 +1261,26 @@ function formatActor(row: ActorRowWithUsername) {
     userId: row.user_id,
     title: row.title,
     description: row.description,
-    defaultRunOptions: publicRunOptions(row.default_run_options),
+    // Required to be an object: `{}` when the actor has no defaults.
+    defaultRunOptions: publicRunOptions(row.default_run_options) ?? {},
     maxRetries: row.max_retries,
     retryDelaySecs: row.retry_delay_secs,
     hasProxyOverride: row.proxy_password_encrypted !== null,
+    // Actors are only ever visible to their owner here.
+    isPublic: false,
     createdAt: row.created_at,
     modifiedAt: row.modified_at,
+    ...(details
+      ? {
+          versions: details.versions.map(formatVersion),
+          stats: {
+            totalBuilds: details.totalBuilds,
+            totalRuns: details.totalRuns,
+            // Omitted, not null, for an actor that never ran: the spec
+            // types it as a date.
+            ...(details.lastRunStartedAt ? { lastRunStartedAt: details.lastRunStartedAt } : {}),
+          },
+        }
+      : {}),
   };
 }

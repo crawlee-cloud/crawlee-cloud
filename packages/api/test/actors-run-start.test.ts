@@ -381,7 +381,12 @@ describe('POST /v2/acts/:actorId/runs body contract', () => {
     expect(response.statusCode).toBe(201);
     const data = response.json().data;
     expect(data.status).toBe('SUCCEEDED');
-    expect(data.options).toEqual({ timeoutSecs: 3600, memoryMbytes: 1024 });
+    expect(data.options).toEqual({
+      build: 'latest',
+      timeoutSecs: 3600,
+      memoryMbytes: 1024,
+      diskMbytes: 0,
+    });
     const loadCall = mockQuery.mock.calls[mockQuery.mock.calls.length - 1];
     expect(loadCall[0]).toContain('WHERE r.id = $1 AND r.user_id = $2');
     // Answered without waiting: stays in the latency histogram.
@@ -456,6 +461,21 @@ describe('POST /v2/acts/:actorId/runs body contract', () => {
       expect(runInsertParams()).toContain(512);
       // Outer request + forwarded request both carried the header.
       expect(authHeaders).toEqual(['Bearer tok-1', 'Bearer tok-1']);
+    });
+
+    it("builds the run's URLs from the outer request's origin", async () => {
+      mockRunStart();
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/acts/actor-1/run-sync',
+        headers: { host: 'api.example.com' },
+        payload: { query: 'x' },
+      });
+
+      expect(response.statusCode).toBe(201);
+      // Not light-my-request's localhost authority of the inner request.
+      expect(response.json().data.consoleUrl).toBe('http://api.example.com/v2/actor-runs/run-1');
     });
 
     it('URL-encodes the actor param', async () => {

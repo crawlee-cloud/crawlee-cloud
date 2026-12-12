@@ -26,14 +26,15 @@ export interface StoreActorRow {
 }
 
 /**
- * The input schema as an item's `inputSchema`, or null. The MCP server
- * reads `Object.entries(inputSchema.properties)` on any non-null value, so a
- * schema without a `properties` object is reported as no schema rather than
- * crashing the search.
+ * The input schema as an item's `inputSchema`, or null for none. The MCP
+ * server reads `Object.entries(inputSchema.properties)` on any present value,
+ * and apify-client 3 requires a string `type` and a `properties` object, so a
+ * schema without them is reported as no schema rather than failing the search.
  */
 export function storeInputSchema(input: unknown): Record<string, unknown> | null {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
-  const { properties } = input as { properties?: unknown };
+  const { type, properties } = input as { type?: unknown; properties?: unknown };
+  if (typeof type !== 'string') return null;
   if (!properties || typeof properties !== 'object' || Array.isArray(properties)) return null;
   return input as Record<string, unknown>;
 }
@@ -41,9 +42,11 @@ export function storeInputSchema(input: unknown): Record<string, unknown> | null
 /**
  * An Apify store item (apify-client's ActorStoreList). Fields with no
  * equivalent here get neutral values the MCP actor card handles: no picture,
- * no categories, FREE pricing, and `stats` without user counts or ratings
- * (the card then skips those lines). `url` is null: there is no store page.
- * `inputSchema` is present only when requested.
+ * no categories, FREE pricing, and `stats` with no reviews (the spec
+ * requires the review fields, so they are 0). `url` is null: there is no store page.
+ * `inputSchema` is present only when requested and the default build has
+ * one: Apify's spec types it as an optional object, not nullable, so "no
+ * schema" is an absent key.
  */
 export function formatStoreItem(row: StoreActorRow, inputSchema?: Record<string, unknown> | null) {
   return {
@@ -58,11 +61,17 @@ export function formatStoreItem(row: StoreActorRow, inputSchema?: Record<string,
     categories: [],
     stats: {
       totalRuns: Number(row.total_runs),
+      // The spec requires these three. Only the owner can see or run an
+      // actor here, so it has one user once it has run; there are no
+      // reviews.
+      totalUsers: Number(row.total_runs) > 0 ? 1 : 0,
+      actorReviewCount: 0,
+      actorReviewRating: 0,
       lastRunStartedAt: row.last_run_started_at ?? null,
     },
     currentPricingInfo: { pricingModel: 'FREE' },
     url: null,
-    ...(inputSchema !== undefined ? { inputSchema } : {}),
+    ...(inputSchema ? { inputSchema } : {}),
   };
 }
 

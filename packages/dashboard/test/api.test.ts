@@ -20,6 +20,7 @@ import {
   getMyApifyProfile,
   listRuns,
   getRun,
+  getBuilds,
   deleteActor,
   rerunRun,
   startRun,
@@ -379,5 +380,49 @@ describe('list querystring construction', () => {
 
     const [url] = fetchMock.mock.calls[0] as [string];
     expect(url).toBe('http://localhost:3000/v2/actor-runs');
+  });
+});
+
+describe('getBuilds', () => {
+  const build = (id: string) => ({ id, actorId: 'a1' });
+
+  it('pages through the paginated builds list until total is read', async () => {
+    const firstPage = Array.from({ length: 1000 }, (_, i) => build(`b${i}`));
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ data: { items: firstPage, total: 1001 } }))
+      .mockResolvedValueOnce(jsonResponse({ data: { items: [build('b1000')], total: 1001 } }));
+
+    const builds = await getBuilds('a1');
+
+    expect(builds).toHaveLength(1001);
+    expect(builds[1000]!.id).toBe('b1000');
+    const urls = fetchMock.mock.calls.map((c) => (c as [string])[0]);
+    expect(urls).toEqual([
+      'http://localhost:3000/v2/acts/a1/builds?offset=0&limit=1000',
+      'http://localhost:3000/v2/acts/a1/builds?offset=1000&limit=1000',
+    ]);
+  });
+
+  it('makes one request when the first page holds every build', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ data: { items: [build('b1'), build('b2')], total: 2 } })
+    );
+
+    await expect(getBuilds('a1')).resolves.toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a build repeated across pages when the list shifted while paging', async () => {
+    const firstPage = Array.from({ length: 1000 }, (_, i) => build(`b${i}`));
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ data: { items: firstPage, total: 1001 } }))
+      .mockResolvedValueOnce(
+        jsonResponse({ data: { items: [build('b999'), build('b1000')], total: 1002 } })
+      );
+
+    const builds = await getBuilds('a1');
+
+    expect(builds.map((b) => b.id).filter((id) => id === 'b999')).toHaveLength(1);
+    expect(builds).toHaveLength(1001);
   });
 });

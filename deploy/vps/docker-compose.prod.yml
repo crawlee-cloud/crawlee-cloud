@@ -46,6 +46,10 @@ services:
       - API_SECRET=${API_SECRET}
       - PROXY_ENCRYPTION_KEY=${PROXY_ENCRYPTION_KEY}
       - CORS_ORIGINS=https://${DOMAIN},https://dashboard.${DOMAIN}
+      # Public addresses used in API responses (`consoleUrl`,
+      # `recordPublicUrl`); Caddy terminates TLS, so the API can't infer https.
+      - PUBLIC_API_URL=https://${DOMAIN}
+      - DASHBOARD_URL=https://dashboard.${DOMAIN}
       - RATE_LIMIT_MAX=100
       - LOG_LEVEL=info
       - ADMIN_EMAIL=${ADMIN_EMAIL}

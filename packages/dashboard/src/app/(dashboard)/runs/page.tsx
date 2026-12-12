@@ -608,7 +608,9 @@ export default function RunsPage() {
                       <StatusChip status={run.status} />
                     </td>
                     <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum">
-                      {fmtDuration(run.startedAt, run.finishedAt)}
+                      {/* Not startedAt, which is the creation time for a run no
+                          runner has started (READY, or aborted before it was claimed). */}
+                      {fmtDuration(run.executionStartedAt ?? undefined, run.finishedAt)}
                     </td>
                     <td className="px-5 py-3 font-mono text-[11px] tnum text-right">
                       {/* Item count is the cell content; click navigates
@@ -636,12 +638,12 @@ export default function RunsPage() {
                       <CostCell cost={costs[run.id]} />
                     </td>
                     <td className="px-5 py-3 font-mono text-[11px] text-muted-foreground tnum text-right">
-                      {/* startedAt is stamped at claim (queue wait excluded);
-                          a READY run has no start yet — show queued-since
-                          off createdAt instead of mislabeling creation as
-                          the start. */}
-                      {run.startedAt && run.status !== 'READY' ? (
-                        timeAgo(run.startedAt)
+                      {/* executionStartedAt is stamped at claim (queue wait
+                          excluded); a run no runner has started has none —
+                          show queued-since off createdAt instead of
+                          mislabeling creation as the start. */}
+                      {run.executionStartedAt ? (
+                        timeAgo(run.executionStartedAt)
                       ) : (
                         <span title={`created ${timeAgo(run.createdAt)}`}>queued</span>
                       )}
