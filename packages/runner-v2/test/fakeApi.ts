@@ -14,6 +14,11 @@ export interface FakeApi {
   /** Accept the upgrade but never send the challenge. */
   silent: boolean;
   enrollStatus: number;
+  /** The refusal's `error` body and Retry-After header when enrollStatus isn't 201. */
+  enrollError: { type?: string; message: string };
+  enrollRetryAfter: string | null;
+  /** Stop answering pings, like a half-open connection whose replies never arrive. */
+  mute: boolean;
   close(): Promise<void>;
 }
 
@@ -27,6 +32,9 @@ export async function startFakeApi(): Promise<FakeApi> {
     upgradeStatus: null,
     silent: false,
     enrollStatus: 201,
+    enrollError: { message: 'token used' },
+    enrollRetryAfter: null,
+    mute: false,
     close: async () => {},
   };
   const server: Server = createServer((req, res) => {
@@ -38,8 +46,11 @@ export async function startFakeApi(): Promise<FakeApi> {
         api.enrolls.push({ ...body, accessId: String(req.headers['cf-access-client-id'] ?? '') });
         if (api.enrollStatus !== 201) {
           res
-            .writeHead(api.enrollStatus, { 'content-type': 'application/json' })
-            .end(JSON.stringify({ error: { message: 'token used' } }));
+            .writeHead(api.enrollStatus, {
+              'content-type': 'application/json',
+              ...(api.enrollRetryAfter ? { 'retry-after': api.enrollRetryAfter } : {}),
+            })
+            .end(JSON.stringify({ error: api.enrollError }));
           return;
         }
         const runnerId = `r${api.enrolls.length}`;
@@ -70,6 +81,11 @@ export async function startFakeApi(): Promise<FakeApi> {
       sock.on('message', (d) => {
         const m = JSON.parse(String(d)) as Record<string, unknown>;
         api.frames.push(m);
+        // the API answers pings itself (byte-exact pong), like a hibernated server's auto-response
+        if (m.type === 'ping') {
+          if (!api.mute) sock.send('{"type":"pong"}');
+          return;
+        }
         if (m.type !== 'hello') return;
         const raw = keys.get(runner);
         const spki = raw

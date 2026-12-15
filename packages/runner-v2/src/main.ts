@@ -36,9 +36,10 @@ async function main(): Promise<number> {
       return end ? 1 : 0;
     } catch (err) {
       if (err instanceof EnrollError && !err.fatal) {
-        log(`${err.message}; retrying in ${delay / 1000} s`);
-        await new Promise((r) => setTimeout(r, delay));
-        delay = Math.min(delay * 2, 60_000);
+        const wait = err.retryMs ?? delay;
+        log(`${err.message}; retrying in ${Math.round(wait / 1000)} s`);
+        await new Promise((r) => setTimeout(r, wait));
+        if (err.retryMs === undefined) delay = Math.min(delay * 2, 60_000);
         continue;
       }
       throw err;

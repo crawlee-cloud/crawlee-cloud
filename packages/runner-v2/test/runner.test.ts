@@ -353,4 +353,61 @@ describe('review fixes', () => {
     await markStopped(dir, a, 'runner revoked');
     expect(await readStopped(dir, () => {}, api.url)).toMatchObject({ reason: 'runner revoked' });
   });
+
+  it('drops a socket that goes silent (no pongs) and reconnects, but keeps a healthy one', async () => {
+    const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    const logs: string[] = [];
+    const c = new RunnerConnection(cfg(), id, {
+      ...fast,
+      silenceMs: 150,
+      log: (m) => logs.push(m),
+    });
+    const done = c.start();
+    await until(() => c.connected);
+    // pongs keep arriving: well past the silence limit, still the first socket
+    await new Promise((r) => setTimeout(r, 400));
+    expect(api.sockets).toHaveLength(1);
+    expect(logs.some((l) => l.includes('no frame'))).toBe(false);
+    // replies stop (a half-open path): the runner gives up on the socket and connects again
+    api.mute = true;
+    await until(() => logs.some((l) => l.includes('no frame from the API')));
+    api.mute = false;
+    await until(() => api.sockets.length === 2 && c.connected);
+    c.stop();
+    expect(await done).toBeNull();
+  });
+
+  it('retries the same token on a rate limit or a plan limit, and stops only on a spent token', async () => {
+    const tok = cfg({ RUNNER_ENROLL_TOKEN: 't' });
+    api.enrollStatus = 429;
+    api.enrollError = { type: 'rate-limit-exceeded', message: 'Too many enrollment attempts.' };
+    api.enrollRetryAfter = '1'; // clamped up to 5 s, so a server can't make it hammer
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({ fatal: false, retryMs: 5_000 });
+    api.enrollRetryAfter = '86400'; // and down to 5 minutes
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({ fatal: false, retryMs: 300_000 });
+    api.enrollRetryAfter = null;
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({ fatal: false, retryMs: 60_000 });
+
+    api.enrollStatus = 403;
+    api.enrollError = {
+      type: 'plan-limit-reached',
+      message: 'A free workspace can have 1 runner.',
+    };
+    const plan = await loadOrEnroll(tok).catch((e: unknown) => e as EnrollError);
+    expect(plan).toMatchObject({ fatal: false, retryMs: 300_000 });
+    expect(plan.message).toContain('stays valid');
+    expect(plan.message).not.toContain('Make a new token');
+
+    // any other refusal still asks for a new token
+    api.enrollError = { type: 'insufficient-permissions', message: 'No.' };
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({
+      fatal: true,
+      message: expect.stringContaining('Make a new token'),
+    });
+    api.enrollStatus = 401;
+    api.enrollError = { type: 'token-invalid', message: 'The enrollment token is invalid.' };
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({ fatal: true });
+    expect(api.enrolls).toHaveLength(6); // every try sent the same token, none was spent
+    expect(new Set(api.enrolls.map((e) => e.token))).toEqual(new Set(['t']));
+  });
 });

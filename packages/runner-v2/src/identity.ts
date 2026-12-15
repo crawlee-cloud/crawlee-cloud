@@ -15,6 +15,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path';
 import { CHALLENGE_CONTEXT } from '@crawlee-cloud/runner-protocol';
 import type { RunnerConfig } from './config.js';
+import { retryAfterMs } from './retryAfter.js';
 
 export interface Identity {
   apiUrl: string;
@@ -37,11 +38,16 @@ interface Stored {
 export class EnrollError extends Error {
   constructor(
     message: string,
-    readonly fatal: boolean
+    readonly fatal: boolean,
+    /** For a retryable refusal: how long to wait before the next try (else the caller's own backoff). */
+    readonly retryMs?: number
   ) {
     super(message);
   }
 }
+
+/** A refused enrollment that keeps the token unspent is retried at most this slowly (the token lasts 15 minutes). */
+export const ENROLL_SLOW_RETRY_MS = 5 * 60_000;
 
 export const identityPath = (dataDir: string) => join(dataDir, 'identity.json');
 
@@ -128,10 +134,22 @@ export async function loadOrEnroll(
     );
   const out = (await res.json().catch(() => null)) as {
     data?: { workspaceId?: string; runnerId?: string };
-    error?: { message?: string };
+    error?: { type?: string; message?: string };
   } | null;
   if (res.status !== 201 || !out?.data?.workspaceId || !out.data.runnerId) {
     const why = out?.error?.message ?? `HTTP ${res.status}`;
+    // refusals that leave the token unspent: retry the same token instead of asking for a new one
+    if (res.status === 429) {
+      const ra = retryAfterMs(res.headers.get('retry-after'));
+      const ms = Math.min(Math.max(ra ?? 60_000, 5_000), ENROLL_SLOW_RETRY_MS);
+      throw new EnrollError(`Enrollment rate-limited: ${why}`, false, ms);
+    }
+    if (res.status === 403 && out?.error?.type === 'plan-limit-reached')
+      throw new EnrollError(
+        `Enrollment refused: ${why} The token stays valid until it expires`,
+        false,
+        ENROLL_SLOW_RETRY_MS
+      );
     // 4xx: the token is wrong, used or expired; retrying the same one can't help
     throw new EnrollError(
       `Enrollment refused: ${why}${res.status < 500 ? ' Make a new token in the dashboard.' : ''}`,
