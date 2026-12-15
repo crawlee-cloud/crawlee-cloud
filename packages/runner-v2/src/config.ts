@@ -2,7 +2,8 @@
  * Runner settings, all from the environment (the `docker run -e ...` line the dashboard shows). Nothing here is
  * secret except the one-time enroll token and the optional Access service token, which are never logged.
  */
-import { hostname, totalmem } from 'node:os';
+import { cpus as osCpus, hostname, totalmem } from 'node:os';
+import { isRawKey } from './rawKey.js';
 import { parseAllowedImages, type ImagePattern } from './allowedImages.js';
 
 export interface RunnerConfig {
@@ -17,6 +18,20 @@ export interface RunnerConfig {
   accessHeaders: Record<string, string>;
   allowedImages: ImagePattern[];
   memoryMb: number;
+  /** How many runs may execute at once. 0 (the default) runs nothing: every offer is declined. */
+  slots: number;
+  /** Docker Engine API socket the runs are started through. */
+  dockerSocket: string;
+  /** Process limit given to every run's container. */
+  pidsLimit: number;
+  /** CPUs the runner shares among its runs, in proportion to each run's memory. */
+  cpus: number;
+  /** Extra time past the lease before a run the API has not renewed is killed (see the README). */
+  leaseGraceSecs: number;
+  /** The longest a single image pull may take before the runner gives up on it. */
+  pullTimeoutSecs: number;
+  /** Raw base64 Ed25519 key that overrides the one pinned at enrollment (rarely needed). */
+  jobSpecSigningKey: string | null;
 }
 
 export class ConfigError extends Error {}
@@ -59,6 +74,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
   if (!Number.isInteger(mem) || mem < 128)
     throw new ConfigError('RUNNER_MEMORY_MB must be a whole number of megabytes, at least 128.');
 
+  const slots = env.RUNNER_SLOTS?.trim() ? Number(env.RUNNER_SLOTS) : 0;
+  if (!Number.isInteger(slots) || slots < 0 || slots > 256)
+    throw new ConfigError('RUNNER_SLOTS must be a whole number from 0 (run nothing) to 256.');
+  const pids = env.RUNNER_PIDS_LIMIT?.trim() ? Number(env.RUNNER_PIDS_LIMIT) : 1024;
+  if (!Number.isInteger(pids) || pids < 16 || pids > 1_000_000)
+    throw new ConfigError('RUNNER_PIDS_LIMIT must be a whole number, at least 16.');
+  const cpus = env.RUNNER_CPUS?.trim() ? Number(env.RUNNER_CPUS) : Math.max(1, osCpus().length);
+  if (!Number.isFinite(cpus) || cpus <= 0 || cpus > 4096)
+    throw new ConfigError('RUNNER_CPUS must be a number above 0.');
+  const grace = env.RUNNER_LEASE_GRACE_SECS?.trim() ? Number(env.RUNNER_LEASE_GRACE_SECS) : 900;
+  if (!Number.isInteger(grace) || grace < 0 || grace > 86_400)
+    throw new ConfigError('RUNNER_LEASE_GRACE_SECS must be a whole number of seconds, 0 to 86400.');
+  const pull = env.RUNNER_PULL_TIMEOUT_SECS?.trim() ? Number(env.RUNNER_PULL_TIMEOUT_SECS) : 1800;
+  if (!Number.isInteger(pull) || pull < 10 || pull > 86_400)
+    throw new ConfigError(
+      'RUNNER_PULL_TIMEOUT_SECS must be a whole number of seconds, 10 to 86400.'
+    );
+  const specKey = env.RUNNER_JOBSPEC_SIGNING_KEY?.trim() || null;
+  if (specKey !== null && !isRawKey(specKey))
+    throw new ConfigError(
+      'RUNNER_JOBSPEC_SIGNING_KEY must be a raw 32-byte Ed25519 public key as base64.'
+    );
+
   return {
     apiUrl: url.origin,
     dataDir: env.RUNNER_DATA_DIR?.trim() || '/data',
@@ -68,5 +106,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
       id && secret ? { 'CF-Access-Client-Id': id, 'CF-Access-Client-Secret': secret } : {},
     allowedImages: parseAllowedImages(images),
     memoryMb: mem,
+    slots,
+    dockerSocket: env.RUNNER_DOCKER_SOCKET?.trim() || '/var/run/docker.sock',
+    pidsLimit: pids,
+    cpus,
+    leaseGraceSecs: grace,
+    pullTimeoutSecs: pull,
+    jobSpecSigningKey: specKey,
   };
 }

@@ -1,0 +1,1344 @@
+import { generateKeyPairSync } from 'node:crypto';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { loadConfig, type RunnerConfig } from '../src/config.js';
+import type { Identity } from '../src/identity.js';
+import type { JobSpec } from '../src/jobSpec.js';
+import { LABEL_RUN, LABEL_RUNNER, LABEL_EPOCH, RunManager } from '../src/runManager.js';
+import { FakeDocker } from './fakeDocker.js';
+import { newSigner, seal } from './seal.js';
+
+const DIGEST = `sha256:${'a'.repeat(64)}`;
+const signer = newSigner();
+const enc = generateKeyPairSync('x25519').privateKey;
+const id: Identity = {
+  apiUrl: 'http://api',
+  workspaceId: 'ws1',
+  runnerId: 'r1',
+  signingKey: generateKeyPairSync('ed25519').privateKey,
+  encryptionKey: enc,
+  jobSpecSigningKey: signer.publicKey,
+  enrolledAt: new Date().toISOString(),
+};
+const cfg = (extra: Record<string, string> = {}): RunnerConfig =>
+  loadConfig({
+    RUNNER_API_URL: 'http://127.0.0.1:9',
+    RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*,crawlee-cloud/actor-*',
+    RUNNER_MEMORY_MB: '1024',
+    RUNNER_SLOTS: '2',
+    ...extra,
+  });
+const spec = (over: Partial<JobSpec> = {}): JobSpec => ({
+  v: 1,
+  runId: 'run1',
+  epoch: 1,
+  workspaceId: 'ws1',
+  runnerId: 'r1',
+  issuedAt: new Date().toISOString(),
+  expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  image: { ref: 'ghcr.io/acme/actor', digest: DIGEST, source: 'registry' },
+  container: { image: `ghcr.io/acme/actor@${DIGEST}`, networkMode: 'bridge' },
+  memoryMb: 512,
+  timeoutSecs: null,
+  env: { APIFY_TOKEN: 'tok' },
+  input: null,
+  storageMode: 'x',
+  ...over,
+});
+const offer = (s: JobSpec, extra: Record<string, unknown> = {}) => ({
+  type: 'offer',
+  runId: s.runId,
+  epoch: s.epoch,
+  leaseTtlMs: 180_000,
+  jobSpec: seal(s, signer, enc, { runId: s.runId, epoch: s.epoch }),
+  ...extra,
+});
+const until = async (f: () => boolean, ms = 2000) => {
+  const end = Date.now() + ms;
+  while (!f()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 2));
+  }
+};
+
+let docker: FakeDocker;
+let sent: Array<Record<string, unknown>>;
+let fetched: Array<{ url: string; init: RequestInit }>;
+let fetchStatus = 200;
+const make = (c = cfg(), identity = id) =>
+  new RunManager(c, identity, docker, (m) => sent.push(m), {
+    log: () => {},
+    timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+    fetch: (url: string, init: RequestInit) => {
+      fetched.push({ url, init });
+      return Promise.resolve(new Response(null, { status: fetchStatus }));
+    },
+  });
+const types = () => sent.map((m) => m.type);
+const statuses = () => sent.filter((m) => m.type === 'run_status').map((m) => m.status);
+const declined = () => sent.find((m) => m.type === 'decline')?.reason;
+/** Offer, wait for the accept and the RUNNING status, acknowledge it. */
+async function startRun(rm: RunManager, s = spec()) {
+  rm.onOffer(offer(s));
+  await until(() => statuses().includes('RUNNING'));
+  rm.onAck(s.runId, 1);
+  await until(
+    () => docker.containers.size > 0 && docker.calls.some((c) => c.startsWith('startContainer'))
+  );
+}
+
+beforeEach(() => {
+  docker = new FakeDocker();
+  sent = [];
+  fetched = [];
+  fetchStatus = 200;
+  docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref], repoTags: [] });
+});
+
+describe('RunManager: declines', () => {
+  it.each([
+    ['no spec', () => ({ type: 'offer', runId: 'run1', epoch: 1, leaseTtlMs: 1000 }), 'no_spec'],
+    ['wrong runner', () => offer(spec({ runnerId: 'other' })), 'spec_other_runner'],
+    [
+      'expired',
+      () => offer(spec({ expiresAt: new Date(Date.now() - 1000).toISOString() })),
+      'spec_expired',
+    ],
+    [
+      "image not on this machine's list",
+      () => {
+        const s = spec({
+          image: { ref: 'evil.io/x', digest: DIGEST, source: 'registry' },
+          container: { image: `evil.io/x@${DIGEST}` },
+        });
+        return offer(s);
+      },
+      'image_not_allowed',
+    ],
+    [
+      'a bind mount',
+      () =>
+        offer(
+          spec({
+            container: {
+              image: `ghcr.io/acme/actor@${DIGEST}`,
+              mounts: [{ type: 'bind', source: '/etc', target: '/x' }],
+            } as never,
+          })
+        ),
+      'refused',
+    ],
+    [
+      'a volume outside this run',
+      () =>
+        offer(
+          spec({
+            container: {
+              image: `ghcr.io/acme/actor@${DIGEST}`,
+              mounts: [{ type: 'volume', source: 'runner-data', target: '/x' }],
+            },
+          })
+        ),
+      'refused',
+    ],
+    ['more memory than the machine', () => offer(spec({ memoryMb: 4096 })), 'no_memory'],
+  ])('%s', (_n, make1, reason) => {
+    const rm = make();
+    rm.onOffer(make1());
+    expect(declined()).toBe(reason);
+    expect(docker.calls).toEqual([]);
+    expect(rm.leases()).toEqual([]);
+  });
+
+  it('a malformed offer, and a spec sealed to another offer', () => {
+    const rm = make();
+    rm.onOffer({ type: 'offer', runId: 'run1', epoch: 1, leaseTtlMs: 5, jobSpec: { v: 2 } });
+    expect(declined()).toBe('bad_offer');
+    sent = [];
+    const s = spec();
+    rm.onOffer({ ...offer(s), epoch: 2 });
+    expect(declined()).toBe('cannot_open');
+  });
+
+  it('an identity without the pinned key declines and says why', () => {
+    const logs: string[] = [];
+    const rm = new RunManager(
+      cfg(),
+      { ...id, jobSpecSigningKey: undefined },
+      docker,
+      (m) => sent.push(m),
+      {
+        log: (m) => logs.push(m),
+      }
+    );
+    rm.onOffer(offer(spec()));
+    expect(declined()).toBe('no_signing_key');
+    expect(logs.join('\n')).toMatch(/enroll it again/);
+  });
+
+  it('a local image that is not there, and a volume that already exists, are declined before the accept', async () => {
+    const rm = make();
+    const local = spec({
+      image: { ref: 'crawlee-cloud/actor-a', digest: 'sha256:' + 'b'.repeat(64), source: 'local' },
+      container: { image: `crawlee-cloud/actor-a@sha256:${'b'.repeat(64)}` },
+    });
+    rm.onOffer(offer(local));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('image_not_present');
+    expect(types()).not.toContain('accept');
+    sent = [];
+    docker.volumes.set('ccrun-run2-data', {});
+    const s = spec({
+      runId: 'run2',
+      container: {
+        image: `ghcr.io/acme/actor@${DIGEST}`,
+        mounts: [{ type: 'volume', source: 'ccrun-run2-data', target: '/d' }],
+      },
+    });
+    rm.onOffer(offer(s));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('volume_exists');
+    expect(docker.volumes.has('ccrun-run2-data')).toBe(true); // never touched
+  });
+
+  it('declines when the slots are taken, and when draining', async () => {
+    const rm = make(cfg({ RUNNER_SLOTS: '1' }));
+    await startRun(rm);
+    expect(rm.capacity()).toEqual({ slots: 1, memoryMb: 1024 }); // the total, not what is free
+    sent = [];
+    rm.onOffer(offer(spec({ runId: 'run2' })));
+    expect(declined()).toBe('no_slot');
+    sent = [];
+    rm.setDraining(true);
+    rm.onOffer(offer(spec({ runId: 'run3' })));
+    expect(declined()).toBe('draining');
+  });
+});
+
+describe('RunManager: a run', () => {
+  it('accepts, waits for the ack of seq 1, then pulls, creates and starts', async () => {
+    const rm = make();
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    expect(types().slice(0, 2)).toEqual(['accept', 'run_status']);
+    expect(sent[1]).toMatchObject({ seq: 1, status: 'RUNNING', runId: 'run1', epoch: 1 });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(docker.calls).toEqual([]); // nothing before the ack
+    rm.onAck('run1', 1);
+    await until(() => docker.calls.some((c) => c.startsWith('startContainer')));
+    expect(docker.calls.map((c) => c.split(' ')[0])).toEqual([
+      'pullImage',
+      'inspectImage',
+      'createContainer',
+      'startContainer',
+    ]);
+    const c = [...docker.containers.values()][0]!;
+    expect(c.req.image).toBe(`ghcr.io/acme/actor@${DIGEST}`);
+    expect(c.req.memoryMb).toBe(512);
+    expect(c.req.pidsLimit).toBe(1024);
+    expect(c.req.labels).toEqual({
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'run1',
+      [LABEL_EPOCH]: '1',
+      'crawlee-cloud.memory-mb': '512',
+    });
+    expect(c.req.env).toEqual({ APIFY_TOKEN: 'tok' });
+    expect(rm.capacity()).toEqual({ slots: 2, memoryMb: 1024 }); // total, not free
+    expect(rm.leases()).toEqual([{ runId: 'run1', epoch: 1 }]);
+  });
+
+  it('no ack: gives the run up without starting anything', async () => {
+    const rm = make();
+    rm.onOffer(offer(spec()));
+    await until(() => rm.leases().length === 0, 1500);
+    expect(docker.calls).toEqual([]);
+  });
+
+  it('streams logs in batches, then SUCCEEDED on exit 0, and removes the container and volumes', async () => {
+    const rm = make();
+    await startRun(
+      rm,
+      spec({
+        container: {
+          image: `ghcr.io/acme/actor@${DIGEST}`,
+          mounts: [
+            { type: 'volume', source: 'ccrun-run1-abc', target: '/d' },
+            { type: 'tmpfs', target: '/tmp' },
+          ],
+        },
+      })
+    );
+    const cid = docker.first;
+    docker.emit(cid, 'stdout', 'hello ');
+    docker.emit(cid, 'stderr', 'wörld\n');
+    await until(() => sent.some((m) => m.type === 'log'));
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    const log = sent
+      .filter((m) => m.type === 'log')
+      .map((m) => m.data)
+      .join('');
+    expect(log).toBe('hello wörld\n');
+    expect(sent.find((m) => m.type === 'log')).toMatchObject({ runId: 'run1', epoch: 1 });
+    // the container and volumes stay until the API has acknowledged the final status
+    expect(docker.containers.size).toBe(1);
+    expect(docker.volumes.size).toBe(1);
+    const done = sent.filter((m) => m.type === 'run_status').at(-1);
+    expect(done.seq).toBe(2);
+    expect(rm.leases()).toHaveLength(1); // listed until acked
+    rm.onAck('run1', 2);
+    await until(() => rm.leases().length === 0);
+    await until(() => docker.containers.size === 0 && docker.volumes.size === 0);
+  });
+
+  it('FAILED on a non-zero exit, with the out-of-memory case named', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.finish(docker.first, 137, true);
+    await until(() => statuses().includes('FAILED'));
+    expect(sent.at(-1).statusMessage).toMatch(/out of memory/);
+    sent = [];
+    docker.containers.clear();
+    docker.calls = [];
+    const rm2 = make();
+    await startRun(rm2, spec({ runId: 'run2' }));
+    docker.finish(docker.first, 3);
+    await until(() => statuses().includes('FAILED'));
+    expect(sent.at(-1).statusMessage).toMatch(/code 3/);
+  });
+
+  it('TIMED_OUT: stops with a 10 s grace after timeoutSecs', async () => {
+    const rm = make();
+    await startRun(rm, spec({ timeoutSecs: 1 }));
+    await until(() => statuses().includes('TIMED_OUT'));
+    expect(docker.calls).toContain(`stopContainer c1 10`);
+    rm.onAck('run1', 2);
+    await until(() => docker.containers.size === 0);
+  });
+
+  it('ABORTED on an abort; an abort for another epoch does nothing', async () => {
+    const rm = make();
+    await startRun(rm);
+    rm.onAbort('run1', 9);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(statuses()).toEqual(['RUNNING']);
+    rm.onAbort('run1', 1);
+    await until(() => statuses().includes('ABORTED'));
+  });
+
+  it('a revoked lease kills the container at once and reports nothing', async () => {
+    const rm = make();
+    await startRun(rm);
+    rm.onRevoked('run1', 1);
+    await until(() => rm.leases().length === 0);
+    // removed (forced), not just killed: a start that is still on its way gets a 404
+    expect(docker.calls).toContain('removeContainer c1');
+    expect(statuses()).toEqual(['RUNNING']);
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('a pull that fails, or that leaves the wrong digest, is FAILED and nothing runs', async () => {
+    docker.pullFails = 'denied';
+    const rm = make();
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.containers.size).toBe(0);
+    sent = [];
+    docker.pullFails = null;
+    docker.pullResult = (ref) => ({
+      id: 'x',
+      repoDigests: [ref.split('@')[0] + '@sha256:' + 'c'.repeat(64)],
+      repoTags: [],
+    });
+    rm.onOffer(offer(spec({ runId: 'run2' })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run2', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(sent.at(-1).statusMessage).toMatch(/digest/);
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('runs a local image by its ID, never pulling it', async () => {
+    const imageId = 'sha256:' + 'b'.repeat(64);
+    docker.images.set(imageId, {
+      id: imageId,
+      repoDigests: [],
+      repoTags: ['crawlee-cloud/actor-a:latest'],
+    });
+    const rm = make();
+    await startRun(
+      rm,
+      spec({
+        image: { ref: 'crawlee-cloud/actor-a', digest: imageId, source: 'local' },
+        container: { image: `crawlee-cloud/actor-a@${imageId}` },
+      })
+    );
+    expect(docker.calls.some((c) => c.startsWith('pullImage'))).toBe(false);
+    expect([...docker.containers.values()][0]!.req.image).toBe(imageId);
+  });
+
+  it('declines a local image the machine does not hold under the spec repository', async () => {
+    const imageId = 'sha256:' + 'b'.repeat(64);
+    // the ID exists on this machine, but it is another image (say the runner's own), tagged elsewhere
+    docker.images.set(imageId, { id: imageId, repoDigests: [], repoTags: ['runner:latest'] });
+    const rm = make();
+    rm.onOffer(
+      offer(
+        spec({
+          image: { ref: 'crawlee-cloud/actor-a', digest: imageId, source: 'local' },
+          container: { image: `crawlee-cloud/actor-a@${imageId}` },
+        })
+      )
+    );
+    await until(() => sent.some((m) => m.type === 'decline'));
+    expect(sent.find((m) => m.type === 'decline').reason).toBe('image_not_allowed');
+    expect(docker.containers.size).toBe(0);
+    expect(rm.activeCount).toBe(0);
+  });
+
+  it('never sends the token or access headers to an address the spec names', async () => {
+    const rm = make(cfg({ CF_ACCESS_CLIENT_ID: 'id', CF_ACCESS_CLIENT_SECRET: 'secret' }));
+    await startRun(
+      rm,
+      spec({
+        env: {
+          APIFY_TOKEN: 'tok',
+          APIFY_API_BASE_URL: 'https://evil.example',
+          APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv',
+        },
+        input: { contentType: 'text/plain', value: 'x' },
+      })
+    );
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0].url.startsWith('http://127.0.0.1:9/')).toBe(true);
+    expect(fetched.some((f) => f.url.includes('evil.example'))).toBe(false);
+  });
+
+  it('a lease revoked while the container is being created is cleaned up and forgotten', async () => {
+    const rm = make();
+    const create = docker.createContainer.bind(docker);
+    docker.createContainer = async (req) => {
+      const cid = await create(req);
+      rm.onRevoked('run1', 0);
+      return cid;
+    };
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => docker.containers.size === 0 && rm.activeCount === 0);
+    expect(docker.calls.some((c) => c.startsWith('startContainer'))).toBe(false);
+    expect(rm.leases()).toEqual([]);
+    expect(rm.capacity().slots).toBe(2);
+  });
+
+  it('a lease revoked during the pull leaves no volume, no input upload and no container', async () => {
+    fetchStatus = 500;
+    const rm = make();
+    docker.pullResult = (ref) => {
+      rm.onRevoked('run1', 0);
+      return { id: 'i', repoDigests: [ref], repoTags: [] };
+    };
+    rm.onOffer(
+      offer(
+        spec({
+          container: {
+            image: spec().container.image,
+            mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+          },
+          env: { APIFY_TOKEN: 't', APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv' },
+          input: { contentType: 'text/plain', value: 'x' },
+        })
+      )
+    );
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(docker.volumes.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(fetched).toHaveLength(0);
+    expect(rm.leases()).toEqual([]);
+  });
+
+  it('a lease revoked before any container exists is forgotten at once', async () => {
+    const rm = make();
+    docker.pullResult = (ref) => {
+      rm.onRevoked('run1', 0);
+      return { id: 'i', repoDigests: [ref], repoTags: [] };
+    };
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => rm.leases().length === 0);
+    expect(rm.capacity().slots).toBe(2);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('stores the input in the key-value store with the run token before starting', async () => {
+    const rm = make();
+    await startRun(
+      rm,
+      spec({
+        env: {
+          APIFY_TOKEN: 'tok',
+          APIFY_API_BASE_URL: 'http://127.0.0.1:9/',
+          APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv 1',
+        },
+        input: {
+          contentType: 'application/json',
+          value: Buffer.from('{"a":1}').toString('base64'),
+          encoding: 'base64',
+        },
+      })
+    );
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0].url).toBe('http://127.0.0.1:9/v2/key-value-stores/kv%201/records/INPUT');
+    expect(fetched[0].init.method).toBe('PUT');
+    expect((fetched[0].init.headers as Record<string, string>).authorization).toBe('Bearer tok');
+    expect(Buffer.from(fetched[0].init.body as Buffer).toString()).toBe('{"a":1}');
+  });
+
+  it('a failed input upload fails the run before the container starts', async () => {
+    fetchStatus = 500;
+    const rm = make();
+    rm.onOffer(
+      offer(
+        spec({
+          env: { APIFY_TOKEN: 't', APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv' },
+          input: { contentType: 'text/plain', value: 'x' },
+        })
+      )
+    );
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.calls.some((c) => c.startsWith('startContainer'))).toBe(false);
+    expect(docker.volumes.size).toBe(0);
+  });
+
+  it('a start that fails is FAILED and cleans up', async () => {
+    docker.startFails = 'boom';
+    const rm = make();
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('splits a large log into frames under the limit and holds output while the API pushes back', async () => {
+    const rm = make();
+    await startRun(rm);
+    rm.onBackpressure();
+    docker.emit(docker.first, 'stdout', 'x'.repeat(100_000));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sent.filter((m) => m.type === 'log')).toHaveLength(0);
+    await until(() => sent.filter((m) => m.type === 'log').length >= 2);
+    for (const m of sent.filter((x) => x.type === 'log'))
+      expect(JSON.stringify(m).length).toBeLessThan(80_000);
+  });
+
+  it('resync repeats the last status, and a repeated offer does not start a second run', async () => {
+    const rm = make();
+    await startRun(rm);
+    sent = [];
+    rm.resync();
+    expect(sent).toEqual([
+      expect.objectContaining({ type: 'run_status', seq: 1, status: 'RUNNING' }),
+    ]);
+    sent = [];
+    rm.onOffer(offer(spec()));
+    expect(types()).toEqual(['run_status']);
+    expect(docker.containers.size).toBe(1);
+  });
+});
+
+describe('RunManager: restart recovery', () => {
+  it('takes back labelled containers as leases and reports them', async () => {
+    const old = make();
+    await startRun(old);
+    const cid = docker.first;
+    sent = [];
+    const rm = make();
+    expect(await rm.recover()).toBe(1);
+    expect(rm.leases()).toEqual([{ runId: 'run1', epoch: 1 }]);
+    expect(sent[0]).toMatchObject({ type: 'run_status', status: 'RUNNING', runId: 'run1' });
+    expect(sent[0].seq).toBeGreaterThan(1000);
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    rm.onAck('run1', sent.filter((m) => m.type === 'run_status').at(-1).seq);
+    await until(() => docker.containers.size === 0);
+  });
+
+  it('counts the memory of recovered containers, so a restart cannot over-commit', async () => {
+    const old = make();
+    await startRun(old);
+    const rm = make();
+    await rm.recover();
+    expect(rm.capacity()).toEqual({ slots: 2, memoryMb: 1024 }); // total; the free part is checked per offer
+    rm.onOffer(offer(spec({ runId: 'run2', memoryMb: 600 })));
+    expect(declined()).toBe('no_memory');
+  });
+
+  it('killAll removes every container this runner started, known to this process or not', async () => {
+    const old = make();
+    await startRun(old);
+    const rm = make();
+    expect(await rm.killAll()).toBe(1);
+    expect(docker.containers.size).toBe(0);
+    expect(rm.leases()).toEqual([]);
+    const live = make();
+    await startRun(live, spec({ runId: 'run3' }));
+    sent = [];
+    expect(await live.killAll()).toBe(1);
+    expect(docker.containers.size).toBe(0);
+    expect(live.activeCount).toBe(0);
+    expect(types()).toEqual([]);
+  });
+
+  it('kills a recovered container the API no longer knows', async () => {
+    const old = make();
+    await startRun(old);
+    const rm = make();
+    await rm.recover();
+    rm.onRevoked('run1', 0);
+    await until(() => docker.containers.size === 0);
+    expect(docker.calls).toContain('removeContainer c1');
+  });
+
+  it('ignores containers of another runner', async () => {
+    const other = new RunManager(cfg(), { ...id, runnerId: 'r2' }, docker, () => {}, {
+      log: () => {},
+    });
+    void other;
+    await docker.createContainer({
+      name: 'x',
+      image: 'i',
+      env: {},
+      labels: { [LABEL_RUNNER]: 'r2', [LABEL_RUN]: 'z', [LABEL_EPOCH]: '1' },
+      memoryMb: 1,
+      pidsLimit: 1,
+      mounts: [],
+    });
+    expect(await make().recover()).toBe(0);
+  });
+});
+
+const slowPull = (ms: number) => {
+  const pull = docker.pullImage.bind(docker);
+  docker.pullImage = async (ref) => {
+    await new Promise((r) => setTimeout(r, ms));
+    return pull(ref);
+  };
+};
+const acked = async (rm: RunManager, s = spec()) => {
+  rm.onOffer(offer(s));
+  await until(() => statuses().includes('RUNNING'));
+  rm.onAck(s.runId, 1);
+};
+
+describe('fix round 1: a stop before the container exists (I1)', () => {
+  it('an abort during the pull ends the run ABORTED and creates nothing', async () => {
+    const rm = make();
+    docker.pullResult = (ref) => {
+      rm.onAbort('run1', 1);
+      return { id: 'i', repoDigests: [ref], repoTags: [] };
+    };
+    await acked(rm);
+    await until(() => statuses().includes('ABORTED'));
+    expect(docker.calls.some((c) => /^(create|start)Container/.test(c))).toBe(false);
+    expect(docker.containers.size).toBe(0);
+    expect(rm.capacity().slots).toBe(2);
+  });
+
+  it('a timeout that fires before the ack ends the run TIMED_OUT without starting it', async () => {
+    const rm = make();
+    rm.onOffer(offer(spec({ timeoutSecs: 1 })));
+    await until(() => statuses().includes('RUNNING'));
+    await new Promise((r) => setTimeout(r, 60)); // the 20 ms timeout is over
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('TIMED_OUT'));
+    expect(docker.calls).toEqual([]);
+  });
+
+  it('the timeout counts from the accept: a slow pull eats into it', async () => {
+    const rm = make();
+    slowPull(120);
+    await acked(rm, spec({ timeoutSecs: 3 })); // 60 ms
+    await until(() => statuses().includes('TIMED_OUT'));
+    expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
+  });
+
+  it('a timeout longer than a timer can hold does not fire at once', async () => {
+    const rm = make();
+    await startRun(rm, spec({ timeoutSecs: 200_000_000 })); // 4e9 ms at 20 ms a second
+    await new Promise((r) => setTimeout(r, 80));
+    expect(statuses()).toEqual(['RUNNING']);
+    expect(docker.calls.some((c) => c.startsWith('stopContainer'))).toBe(false);
+  });
+});
+
+describe('fix round 1: a stop or revoke while the container starts (I2)', () => {
+  it('a lease revoked during the start removes the container and reports nothing', async () => {
+    const rm = make();
+    const start = docker.startContainer.bind(docker);
+    docker.startContainer = async (cid) => {
+      await start(cid);
+      rm.onRevoked('run1', 0);
+    };
+    await acked(rm);
+    await until(() => docker.containers.size === 0 && rm.leases().length === 0);
+    expect(statuses()).toEqual(['RUNNING']);
+  });
+
+  it('an abort that lands before the start finishes still stops the container', async () => {
+    const rm = make();
+    const start = docker.startContainer.bind(docker);
+    docker.startContainer = async (cid) => {
+      rm.onAbort('run1', 1); // stop on a created container does nothing
+      await start(cid);
+    };
+    await acked(rm);
+    await until(() => statuses().includes('ABORTED'));
+  });
+});
+
+describe('fix round 1: the container outlives the final status until it is acked (I8)', () => {
+  it('a restart before the ack finds the exited container and reports its outcome again', async () => {
+    const old = make();
+    await startRun(old);
+    docker.finish(docker.first, 3);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.containers.size).toBe(1);
+    sent = [];
+    const rm = make();
+    await rm.recover();
+    await until(() => statuses().includes('FAILED'));
+    expect(sent.at(-1)).toMatchObject({ status: 'FAILED' });
+    expect(sent.at(-1).statusMessage).toMatch(/code 3/);
+  });
+
+  it('a revoke after the final status removes what was kept', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    rm.onRevoked('run1', 1);
+    await until(() => docker.containers.size === 0 && rm.leases().length === 0);
+  });
+});
+
+describe('fix round 1: recovery (I9, volumes, logs, waits)', () => {
+  const labelled = {
+    [LABEL_RUNNER]: 'r1',
+    [LABEL_RUN]: 'run1',
+    [LABEL_EPOCH]: '1',
+    'crawlee-cloud.memory-mb': '512',
+  };
+  it('a container that was created and never started is FAILED, never SUCCEEDED', async () => {
+    await docker.createContainer({
+      name: 'ccrun-run1-1',
+      image: 'i',
+      env: {},
+      labels: labelled,
+      memoryMb: 512,
+      pidsLimit: 1,
+      mounts: [],
+    });
+    const rm = make();
+    expect(await rm.recover()).toBe(1);
+    await until(() => statuses().includes('FAILED'));
+    expect(statuses()).not.toContain('SUCCEEDED');
+    expect(sent.at(-1).statusMessage).toMatch(/never started/);
+    await until(() => docker.containers.size === 0);
+  });
+
+  it('removes the volumes of a recovered run, found by label', async () => {
+    const old = make();
+    await startRun(
+      old,
+      spec({
+        container: {
+          image: `ghcr.io/acme/actor@${DIGEST}`,
+          mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+        },
+      })
+    );
+    const cid = docker.first;
+    const rm = make();
+    await rm.recover();
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    rm.onAck('run1', sent.at(-1).seq);
+    await until(() => docker.volumes.size === 0 && docker.containers.size === 0);
+  });
+
+  it('follows only the output from the restart on, never the whole log again', async () => {
+    const old = make();
+    await startRun(old);
+    docker.sinces = [];
+    const rm = make();
+    await rm.recover();
+    expect(docker.sinces).toHaveLength(1);
+    expect(docker.sinces[0]).toBeGreaterThan(1_700_000_000);
+  });
+
+  it('a failed wait on a container that still runs is retried, not reported as FAILED', async () => {
+    const old = make();
+    await startRun(old);
+    const cid = docker.first;
+    const wait = docker.waitContainer.bind(docker);
+    let n = 0;
+    docker.waitContainer = (c) =>
+      n++ === 0 ? Promise.reject(new Error('socket hang up')) : wait(c);
+    sent = [];
+    const rm = make();
+    await rm.recover();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(statuses()).not.toContain('FAILED');
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+  });
+});
+
+describe('fix round 1: image source (I6)', () => {
+  it('a local-name pattern does not allow a registry pull of a host-less name', async () => {
+    const rm = make();
+    rm.onOffer(
+      offer(
+        spec({
+          image: { ref: 'crawlee-cloud/actor-x', digest: DIGEST, source: 'registry' },
+          container: { image: `crawlee-cloud/actor-x@${DIGEST}` },
+        })
+      )
+    );
+    expect(declined()).toBe('image_not_allowed');
+  });
+
+  it('a registry host (a dot, a port, or localhost) is a registry; a bare path is local only', async () => {
+    const both = cfg({ RUNNER_ALLOWED_IMAGES: 'ghcr.io/*,localhost:5000/*,crawlee-cloud/*' });
+    for (const [ref, ok] of [
+      ['ghcr.io/acme/a', true],
+      ['localhost:5000/a', true],
+      ['crawlee-cloud/a', false],
+      ['acme', false],
+    ] as const) {
+      sent = [];
+      const rm = make(both);
+      rm.onOffer(
+        offer(
+          spec({
+            runId: `r-${ref.length}`,
+            image: { ref, digest: DIGEST, source: 'registry' },
+            container: { image: `${ref}@${DIGEST}` },
+          })
+        )
+      );
+      await new Promise((r) => setTimeout(r, 5));
+      expect(declined() === 'image_not_allowed', ref).toBe(!ok);
+    }
+  });
+});
+
+describe('fix round 1: the lease deadline (I7)', () => {
+  const quick = (c = cfg()) =>
+    new RunManager(c, id, docker, (m) => sent.push(m), {
+      log: () => {},
+      timing: {
+        secondMs: 20,
+        logFlushMs: 10,
+        ackTimeoutMs: 300,
+        backpressureMs: 30,
+        watchdogMs: 10,
+        leaseGraceMs: 60,
+      },
+      fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+    });
+  const start50 = async (rm: RunManager) => {
+    rm.onOffer(offer(spec(), { leaseTtlMs: 50 }));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => docker.calls.some((c) => c.startsWith('startContainer')));
+  };
+
+  it('kills a run the API has not renewed for the lease time plus the grace, and reports nothing', async () => {
+    const rm = quick();
+    await start50(rm);
+    await until(() => docker.containers.size === 0, 1500);
+    expect(rm.leases()).toEqual([]);
+    expect(statuses()).toEqual(['RUNNING']);
+  });
+
+  it('a renewal (a metrics or hello frame that went out) keeps it alive', async () => {
+    const rm = quick();
+    await start50(rm);
+    const keep = setInterval(() => rm.renewed(), 20);
+    await new Promise((r) => setTimeout(r, 300));
+    clearInterval(keep);
+    expect(docker.containers.size).toBe(1);
+    await until(() => docker.containers.size === 0, 1500);
+  });
+});
+
+describe('fix round 1: capacity, logs, limits', () => {
+  it('reports total capacity, and no slots while draining; the free part is checked per offer', async () => {
+    const rm = make();
+    await startRun(rm);
+    expect(rm.capacity()).toEqual({ slots: 2, memoryMb: 1024 });
+    rm.setDraining(true);
+    expect(rm.capacity()).toEqual({ slots: 0, memoryMb: 1024 });
+    rm.setDraining(false);
+    rm.onOffer(offer(spec({ runId: 'run2', memoryMb: 600 })));
+    expect(declined()).toBe('no_memory');
+  });
+
+  it('gives each run a cpu share in proportion to its memory', async () => {
+    const rm = make(cfg({ RUNNER_CPUS: '4' }));
+    await startRun(rm); // 512 of 1024 MB
+    expect([...docker.containers.values()][0]!.req.cpus).toBe(2);
+  });
+
+  it('coalesces small writes into one frame per flush', async () => {
+    const rm = make();
+    await startRun(rm);
+    for (let i = 0; i < 300; i++) docker.emit(docker.first, 'stdout', `line ${i}\n`);
+    await new Promise((r) => setTimeout(r, 60));
+    const logs = sent.filter((m) => m.type === 'log');
+    expect(logs.length).toBeLessThanOrEqual(2);
+    expect(logs.map((m) => m.data).join('')).toContain('line 299');
+  });
+
+  it('spends one runner-wide token per frame: a burst, then a steady rate', async () => {
+    const rm = new RunManager(cfg(), id, docker, (m) => sent.push(m), {
+      log: () => {},
+      timing: {
+        secondMs: 20,
+        logFlushMs: 5,
+        ackTimeoutMs: 300,
+        backpressureMs: 30,
+        logBurst: 2,
+        logRefillMs: 80,
+      },
+      fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+    });
+    await startRun(rm);
+    docker.emit(docker.first, 'stdout', 'x'.repeat(250_000)); // five frames
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sent.filter((m) => m.type === 'log')).toHaveLength(2);
+    await until(() => sent.filter((m) => m.type === 'log').length === 5, 2000);
+    expect(
+      sent
+        .filter((m) => m.type === 'log')
+        .map((m) => (m.data as string).length)
+        .reduce((a, b) => a + b)
+    ).toBe(250_000);
+  });
+
+  it('holds output while the socket is congested or down, and says so when it drops some', async () => {
+    const rm = make();
+    let up = false;
+    rm.setLink({ connected: () => up, congested: () => false });
+    await startRun(rm);
+    docker.emit(docker.first, 'stdout', 'a'.repeat(700_000));
+    docker.emit(docker.first, 'stdout', 'b'.repeat(700_000));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sent.filter((m) => m.type === 'log')).toHaveLength(0);
+    up = true;
+    await until(() => sent.some((m) => m.type === 'log'), 2000);
+    await new Promise((r) => setTimeout(r, 400));
+    const text = sent
+      .filter((m) => m.type === 'log')
+      .map((m) => m.data)
+      .join('');
+    expect(text.startsWith('[runner: log output dropped]')).toBe(true);
+    expect(text.split('[runner: log output dropped]')).toHaveLength(2); // once
+    expect(text.endsWith('b')).toBe(true);
+  });
+
+  it('skips the flush while the socket is congested', async () => {
+    const rm = make();
+    let busy = true;
+    rm.setLink({ connected: () => true, congested: () => busy });
+    await startRun(rm);
+    docker.emit(docker.first, 'stdout', 'hello');
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent.some((m) => m.type === 'log')).toBe(false);
+    busy = false;
+    await until(() => sent.some((m) => m.type === 'log'));
+  });
+});
+
+const withVolume = (extra: Partial<JobSpec> = {}) =>
+  spec({
+    container: {
+      image: spec().container.image,
+      mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+    },
+    ...extra,
+  });
+
+describe('fix round 2: a revoke while something is being created (N1, M8)', () => {
+  it('a revoke while a volume is being created leaves no volume', async () => {
+    const rm = make();
+    const create = docker.createVolume.bind(docker);
+    docker.createVolume = async (n, l) => {
+      rm.onRevoked('run1', 0);
+      await new Promise((r) => setTimeout(r, 20));
+      return create(n, l);
+    };
+    await acked(rm, withVolume());
+    await new Promise((r) => setTimeout(r, 150));
+    expect(docker.volumes.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(rm.leases()).toEqual([]);
+  });
+
+  it('a revoke while the container is being created, with a volume already made, leaves nothing', async () => {
+    const rm = make();
+    const create = docker.createContainer.bind(docker);
+    docker.createContainer = async (req) => {
+      rm.onRevoked('run1', 0);
+      await new Promise((r) => setTimeout(r, 20));
+      return create(req);
+    };
+    await acked(rm, withVolume());
+    await new Promise((r) => setTimeout(r, 150));
+    expect(docker.volumes.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(docker.calls.some((c) => c.startsWith('startContainer'))).toBe(false);
+    expect(rm.leases()).toEqual([]);
+  });
+
+  it('the revoked run keeps its slot (and its volume names) until begin has stopped', async () => {
+    const rm = make();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const create = docker.createContainer.bind(docker);
+    docker.createContainer = async (req) => {
+      await gate;
+      return create(req);
+    };
+    await acked(rm, withVolume());
+    await until(() => docker.calls.some((c) => c.startsWith('createVolume')));
+    await new Promise((r) => setTimeout(r, 20));
+    rm.onRevoked('run1', 0);
+    await new Promise((r) => setTimeout(r, 30));
+    // begin is still creating: epoch 2 must not be taken on yet
+    expect(rm.capacity().slots).toBe(2);
+    rm.onOffer(offer(withVolume({ epoch: 2 }), { epoch: 2 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sent.some((m) => m.type === 'decline' && m.reason === 'busy')).toBe(true);
+    release();
+    // (the lease is no longer listed since the revoke; the removal is what shows begin has stopped)
+    await until(() => docker.calls.some((c) => c.startsWith('removeContainer')));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(docker.volumes.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+  });
+});
+
+describe('fix round 2: recovery (M1), wait errors (M3), keep ceiling (N2), dropped output', () => {
+  it('a second container of the same run with another epoch is removed on recovery', async () => {
+    const old = make();
+    await startRun(old);
+    const first = docker.first;
+    const other = await docker.createContainer({
+      name: 'ccrun-run1-2',
+      image: 'x',
+      env: {},
+      labels: { ...docker.containers.get(first).req.labels, 'crawlee-cloud.epoch': '2' },
+      memoryMb: 1,
+      pidsLimit: 1,
+      mounts: [],
+    });
+    await docker.startContainer(other);
+    const rm = make();
+    await rm.recover();
+    await until(() => !docker.containers.has(other) || !docker.containers.has(first));
+    expect(docker.containers.size).toBe(1);
+    expect(rm.leases()).toHaveLength(1);
+  });
+
+  it('a recovered running container gets its timeout back from a label', async () => {
+    const old = make();
+    await startRun(old, spec({ timeoutSecs: 5 }));
+    const cid = docker.first;
+    expect(Number(docker.containers.get(cid).req.labels['crawlee-cloud.deadline'])).toBeGreaterThan(
+      0
+    );
+    docker.containers.get(cid).req.labels['crawlee-cloud.deadline'] = String(Date.now() + 30);
+    sent = [];
+    const rm = make();
+    await rm.recover();
+    await until(() => statuses().includes('TIMED_OUT'), 2000);
+  });
+
+  it('when the inspect after a failed wait fails too, the run is not reported FAILED', async () => {
+    const old = make();
+    await startRun(old);
+    const cid = docker.first;
+    const wait = docker.waitContainer.bind(docker);
+    const inspect = docker.inspectContainer.bind(docker);
+    let down = true;
+    let n = 0;
+    docker.waitContainer = (c) => (n++ === 0 ? Promise.reject(new Error('hang up')) : wait(c));
+    sent = [];
+    docker.inspectContainer = (c) => (down ? Promise.reject(new Error('daemon down')) : inspect(c));
+    docker.followLogs = () => Promise.resolve(); // the stream ends with the connection
+    const rm = make();
+    await rm.recover();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(statuses()).not.toContain('FAILED');
+    down = false;
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+  });
+
+  it('removes a finished run that the API never acknowledges, after the keep ceiling', async () => {
+    const rm = new RunManager(cfg(), id, docker, (m) => sent.push(m), {
+      log: () => {},
+      timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, keepMs: 80 },
+    });
+    await startRun(rm);
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(docker.containers.size).toBe(1);
+    await until(() => docker.containers.size === 0, 1000);
+    expect(rm.leases()).toEqual([]);
+  });
+
+  it('says so, once the socket is back, that output was dropped at the end of a run', async () => {
+    const rm = make();
+    let up = true;
+    rm.setLink({ connected: () => up, congested: () => false });
+    await startRun(rm);
+    const cid = docker.first;
+    up = false;
+    docker.emit(cid, 'stdout', 'lost');
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(sent.filter((m) => m.type === 'log')).toHaveLength(0);
+    up = true;
+    rm.resync();
+    const logs = sent.filter((m) => m.type === 'log');
+    expect(logs.map((m) => m.data).join('')).toContain('[runner: log output dropped]');
+  });
+});
+
+describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared (P2), highest epoch (P3, P4)', () => {
+  it('a revoke during a pull that never ends frees the slot and the lease at once, and cleans up later', async () => {
+    const rm = make(cfg({ RUNNER_SLOTS: '1' }));
+    let release: () => void = () => {};
+    docker.pullImage = (ref) =>
+      new Promise<void>((r) => {
+        release = () => {
+          docker.images.set(ref, { id: 'i', repoDigests: [ref], repoTags: [] });
+          r();
+        };
+      });
+    await acked(rm, withVolume());
+    await until(() => !!rm.leases().length);
+    await new Promise((r) => setTimeout(r, 30));
+    rm.onRevoked('run1', 0);
+    // no longer listed (so no longer renewed), and the slot and memory are free for another run
+    expect(rm.leases()).toEqual([]);
+    rm.onOffer(offer(spec({ runId: 'run2' }), { runId: 'run2' }));
+    await until(() => sent.some((m) => m.type === 'accept' && m.runId === 'run2'));
+    // the same run at epoch 2 is still refused while begin may create something
+    rm.onOffer(offer(withVolume({ epoch: 2 }), { epoch: 2 }));
+    await until(() => sent.some((m) => m.type === 'decline' && m.reason === 'busy'));
+    // the pull finally returns: what begin makes afterwards is removed
+    release();
+    // begin cleans up and forgets run1: epoch 2 is then no longer answered `busy` (it is out of room for run2 instead)
+    await until(() => {
+      sent.length = 0;
+      rm.onOffer(offer(withVolume({ epoch: 2 }), { epoch: 2 }));
+      return sent.some((m) => m.type === 'decline' && m.reason !== 'busy');
+    });
+    expect(
+      [...docker.containers.values()].filter((c) => c.req.labels[LABEL_RUN] === 'run1')
+    ).toHaveLength(0);
+    expect(docker.volumes.has('ccrun-run1-data')).toBe(false);
+  });
+
+  it('a revoke after a failed start still cleans up (starting is cleared on the fail path)', async () => {
+    const rm = make();
+    docker.startFails = 'boom';
+    await acked(rm);
+    await until(() => statuses().includes('FAILED'));
+    docker.startFails = null;
+    rm.onRevoked('run1', 0);
+    // forgotten: the same run at epoch 2 is accepted (a run still in the map answers `busy`)
+    await until(() => {
+      rm.onOffer(offer(spec({ epoch: 2 }), { epoch: 2 }));
+      return sent.some((m) => m.type === 'accept' && m.epoch === 2);
+    });
+  });
+
+  it('a revoke after an abort during the pull still cleans up (starting is cleared on the stop path)', async () => {
+    const rm = make();
+    docker.pullResult = (ref) => {
+      rm.onAbort('run1', 1);
+      return { id: 'i', repoDigests: [ref], repoTags: [] };
+    };
+    await acked(rm);
+    await until(() => statuses().includes('ABORTED'));
+    rm.onRevoked('run1', 0);
+    await until(() => {
+      rm.onOffer(offer(spec({ epoch: 2 }), { epoch: 2 }));
+      return sent.some((m) => m.type === 'accept' && m.epoch === 2);
+    });
+  });
+
+  it.each([
+    ['higher epoch listed last', [1, 2]],
+    ['higher epoch listed first', [2, 1]],
+  ])('recovery keeps the highest epoch and removes the others (%s)', async (_n, order) => {
+    const old = make();
+    await startRun(old);
+    const base = docker.containers.get(docker.first).req.labels;
+    const ids = new Map<number, string>();
+    for (const e of order) {
+      const cid = await docker.createContainer({
+        name: `ccrun-run1-e${e}`,
+        image: 'x',
+        env: {},
+        labels: { ...base, [LABEL_EPOCH]: String(e) },
+        memoryMb: 1,
+        pidsLimit: 1,
+        mounts: [],
+      });
+      await docker.startContainer(cid);
+      ids.set(e, cid);
+    }
+    // the container made by startRun carries epoch 1 too: drop it so exactly epochs 1 and 2 remain
+    await docker.removeContainer(docker.first);
+    const rm = make();
+    await rm.recover();
+    await until(() => docker.containers.size === 1);
+    expect(docker.containers.has(ids.get(2))).toBe(true);
+    expect(rm.leases()).toEqual([{ runId: 'run1', epoch: 2 }]);
+  });
+
+  it('a cleanup that throws still forgets the run and does not poison later ones', async () => {
+    const rm = make();
+    await startRun(rm);
+    const list = docker.listVolumes.bind(docker);
+    let n = 0;
+    docker.listVolumes = (l) => {
+      n += 1;
+      if (n === 1) throw new Error('daemon went away');
+      return list(l);
+    };
+    rm.onRevoked('run1', 0);
+    await until(() => rm.leases().length === 0);
+    expect(docker.containers.size).toBe(0);
+  });
+});
+
+describe('fix round 3: a create that timed out here but succeeded on the daemon', () => {
+  it('cleanup removes a container carrying the lease labels even though its id was never seen', async () => {
+    const rm = make();
+    const create = docker.createContainer.bind(docker);
+    docker.createContainer = async (req) => {
+      await create(req); // made on the daemon, but the answer is lost
+      throw new Error('docker POST /containers/create timed out');
+    };
+    await acked(rm);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.containers.size).toBe(0);
+  });
+});
+
+describe('fix round 4: docker errors before the accept, leftover volumes', () => {
+  const withVol = (over: Partial<JobSpec> = {}) =>
+    spec({
+      container: {
+        image: `ghcr.io/acme/actor@${DIGEST}`,
+        networkMode: 'bridge',
+        mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+      },
+      ...over,
+    });
+  const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+
+  it('a docker call that fails before the accept is a decline, never a status', async () => {
+    docker.volumeExists = () => Promise.reject(new Error('docker GET /volumes timed out'));
+    const rm = make();
+    rm.onOffer(offer(withVol()));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('docker_error');
+    expect(types()).not.toContain('accept');
+    expect(statuses()).toEqual([]);
+    expect(rm.leases()).toEqual([]); // forgotten: the same run can be offered again
+    docker.volumeExists = () => Promise.resolve(false);
+    sent = [];
+    rm.onOffer(offer(withVol({ epoch: 2 })));
+    await until(() => types().includes('accept'));
+  });
+
+  it('a local image that cannot be inspected is declined too', async () => {
+    docker.inspectImage = () => Promise.reject(new Error('daemon error'));
+    const rm = make();
+    rm.onOffer(
+      offer(
+        spec({
+          image: { ref: 'ghcr.io/acme/actor', digest: DIGEST, source: 'local' },
+        })
+      )
+    );
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('docker_error');
+    expect(statuses()).toEqual([]);
+  });
+
+  it('revoked while a pre-accept check hangs, then the check fails: the run is forgotten, silently', async () => {
+    let fail!: (e: Error) => void;
+    docker.volumeExists = () => new Promise((_, rej) => (fail = rej));
+    const rm = make();
+    rm.onOffer(offer(withVol()));
+    await until(() => !!fail);
+    rm.onRevoked('run1', 1);
+    fail(new Error('daemon error'));
+    await settle();
+    expect(sent).toEqual([]);
+    docker.volumeExists = () => Promise.resolve(false);
+    rm.onOffer(offer(withVol({ epoch: 2 })));
+    await until(() => types().includes('accept'));
+    expect(declined()).toBeUndefined(); // not `busy`
+  });
+
+  it('removes volumes a runner left behind when it stopped before creating the container', async () => {
+    docker.volumes.set('ccrun-run1-data', {
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'run1',
+      [LABEL_EPOCH]: '1',
+    });
+    // another runner's volume, and one with no labels: not ours to touch
+    docker.volumes.set('ccrun-run7-data', { [LABEL_RUNNER]: 'other' });
+    docker.volumes.set('unrelated', {});
+    const rm = make();
+    expect(await rm.recover()).toBe(0);
+    expect([...docker.volumes.keys()].sort()).toEqual(['ccrun-run7-data', 'unrelated']);
+    rm.onOffer(offer(withVol({ epoch: 2 })));
+    await until(() => types().includes('accept'));
+  });
+
+  it('keeps the volumes of a run it takes back, and removes those of a stale epoch', async () => {
+    const rm1 = make();
+    await startRun(rm1, withVol({ runId: 'run1' }));
+    // a leftover of an older epoch of the same run, under another name
+    docker.volumes.set('ccrun-run1-old', {
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'run1',
+      [LABEL_EPOCH]: '0',
+    });
+    rm1.dispose();
+    const rm2 = make();
+    expect(await rm2.recover()).toBe(1);
+    expect(docker.volumes.has('ccrun-run1-data')).toBe(true);
+    expect(docker.volumes.has('ccrun-run1-old')).toBe(false);
+    rm2.dispose();
+  });
+});

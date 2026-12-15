@@ -2,7 +2,7 @@
 
 The runner for the runner protocol v2. It runs on your machine, enrolls once with a one-time token, and keeps one outbound, signed WebSocket to the API. It needs no inbound ports.
 
-**Status:** private (not published) until it runs Actors. This first version enrolls, connects and stays online, but takes no runs. It reports `slots: 0`, so the API never offers it work. Running Actors (job specs, leases, the container sandbox) comes next.
+**Status:** private (not published). It enrolls, connects and stays online. It runs Actors only when you set `RUNNER_SLOTS` above 0. With the default (0) it reports no capacity, so the API never offers it work and nothing about an existing install changes.
 
 ## Run it
 
@@ -20,15 +20,22 @@ One runner per machine. Add machines to add capacity: the API spreads queued run
 
 ## Settings
 
-| Variable                                         | Default              | Meaning                                                                                                                                                                       |
-| ------------------------------------------------ | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RUNNER_API_URL`                                 | required             | API origin, without `/v2`. https only (plain http only to localhost).                                                                                                         |
-| `RUNNER_ENROLL_TOKEN`                            | none                 | One-time token. Needed only for the first start.                                                                                                                              |
-| `RUNNER_ALLOWED_IMAGES`                          | required             | Comma-separated image patterns this machine may run. `*` matches anything. Registry paths (`ghcr.io/acme/*`) or local names (`crawlee-cloud/actor-*`). A bare `*` is refused. |
-| `RUNNER_DATA_DIR`                                | `/data`              | Where `identity.json` (keys, mode 0600) is kept.                                                                                                                              |
-| `RUNNER_NAME`                                    | host name            | Shown in the dashboard.                                                                                                                                                       |
-| `RUNNER_MEMORY_MB`                               | the machine's memory | Memory reported to the API.                                                                                                                                                   |
-| `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | none                 | Only for an API behind Cloudflare Access. Set both or neither.                                                                                                                |
+| Variable                                         | Default                | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------ | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RUNNER_API_URL`                                 | required               | API origin, without `/v2`. https only (plain http only to localhost).                                                                                                                                                                                                                                                                                                                                                       |
+| `RUNNER_ENROLL_TOKEN`                            | none                   | One-time token. Needed only for the first start.                                                                                                                                                                                                                                                                                                                                                                            |
+| `RUNNER_ALLOWED_IMAGES`                          | required               | Comma-separated image patterns this machine may run. `*` matches anything. Registry paths (`ghcr.io/acme/*`) or local names (`crawlee-cloud/actor-*`). A bare `*` is refused. An image that is pulled must name its registry host (its first path component has a `.` or `:`, or is `localhost`); a host-less name such as `crawlee-cloud/actor-*` matches local images only, so it can never cause a pull from Docker Hub. |
+| `RUNNER_SLOTS`                                   | `0`                    | Runs this machine executes at once. 0 turns execution off. Above 0, the runner needs the Docker socket and reports this many slots.                                                                                                                                                                                                                                                                                         |
+| `RUNNER_CPUS`                                    | the machine's CPUs     | CPUs shared among runs. Each container gets this many times its share of the memory (`NanoCpus`). Must not exceed the Docker daemon's CPU count (checked against a real daemon: it rejects a larger value at create); on Docker Desktop that is the VM's, not the host's.                                                                                                                                                   |
+| `RUNNER_LEASE_GRACE_SECS`                        | `900`                  | How long past a lease's TTL the runner waits to hear from the API before it kills a run (see Lease deadline).                                                                                                                                                                                                                                                                                                               |
+| `RUNNER_PULL_TIMEOUT_SECS`                       | `1800`                 | The longest one image pull may take (10 to 86400 seconds). Every other Docker call is abandoned after 2 minutes; a wait for a container to exit has no limit. A call that times out fails the run (or, for a revoked run, is cleaned up when it returns).                                                                                                                                                                   |
+| `RUNNER_DOCKER_SOCKET`                           | `/var/run/docker.sock` | Docker Engine socket to use.                                                                                                                                                                                                                                                                                                                                                                                                |
+| `RUNNER_PIDS_LIMIT`                              | `1024`                 | Process limit for each Actor container.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `RUNNER_JOBSPEC_SIGNING_KEY`                     | from enrollment        | Override for the control plane's job-spec signing key (raw base64 of the 32-byte Ed25519 public key). Normally pinned at enrollment.                                                                                                                                                                                                                                                                                        |
+| `RUNNER_DATA_DIR`                                | `/data`                | Where `identity.json` (keys, mode 0600) is kept.                                                                                                                                                                                                                                                                                                                                                                            |
+| `RUNNER_NAME`                                    | host name              | Shown in the dashboard.                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `RUNNER_MEMORY_MB`                               | the machine's memory   | Memory reported to the API.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | none                   | Only for an API behind Cloudflare Access. Set both or neither.                                                                                                                                                                                                                                                                                                                                                              |
 
 ## Behaviour
 
@@ -44,3 +51,65 @@ One runner per machine. Add machines to add capacity: the API spreads queued run
 - **Refused enrollment:** a rate limit (429, honouring `Retry-After` between 5 s and 5 minutes) or the workspace's runner limit (403 `plan-limit-reached`, every 5 minutes) leaves the token unspent, so the runner retries the same token until it expires. Any other refusal stops it with "Make a new token in the dashboard".
 - **Before enrolling:** checks that `/data` is writable, so the one-time token is never spent on keys that can't be saved.
 - **Lost answer at enrollment:** the new keys are saved in `/data/enroll-pending.json` (0600, tied to the API and the token's hash) before the token is sent. If the API's answer is lost, the retry sends the same keys and the API answers with the same runner, so the token isn't wasted. Needs an API that replays a spent token for the same keys.
+
+## Running Actors
+
+Set `RUNNER_SLOTS` above 0 and mount the Docker socket. The control plane then offers runs with a sealed job spec.
+
+1. **Open the spec.** The spec travels sealed to this runner's X25519 key (HKDF-SHA256 with salt = ephemeral key + runner key and info `crawlee-cloud-jobspec-v1`, AES-256-GCM, AAD = `<runId>\n<epoch>`). The plaintext is `{spec, sig}`; `sig` is an Ed25519 signature over `crawlee-cloud-jobspec-v1\n` + the spec text. The verifying key is the one the API returned at enrollment (`jobSpecSigningKey`, stored in `identity.json`), so a spec nobody signed is refused.
+2. **Check it.** The shared checks from `@crawlee-cloud/runner-protocol` (`checkJobSpec`) reject anything outside the runner's rules, then this runner's own `RUNNER_ALLOWED_IMAGES` decides which images may run. The protocol check is given only the pinned repository of the image, so it validates shape and digest pinning; the allowlist patterns stay the runner owner's decision. A refusal sends `decline` with a reason (`bad_offer`, `no_spec`, `no_signing_key`, `spec_*`, `refused`, `image_not_pinned`, `image_not_allowed`, `no_slot`, `no_memory`, `draining`, `busy`, `image_not_present`, `volume_exists`).
+3. **Take the lease.** `accept`, then `run_status RUNNING` with `seq` 1. Nothing touches Docker until the API acks that status.
+4. **Prepare.** Pulls the image by digest and confirms the digest through `RepoDigests`. A local image is never pulled; its image ID must equal the pinned digest, and the machine must hold it under a tag whose repository is the one the spec names and `RUNNER_ALLOWED_IMAGES` allows (otherwise `image_not_allowed`), so a spec cannot run some other image that happens to be present. Volumes are created fresh as `ccrun-<runId>-...` (a name that already exists is declined, never reused). The input is uploaded to the run's default key-value store as `INPUT` through the Apify-compatible API at the API address this runner enrolled with (never an address the spec names), with the run's own token (256 KB max). The access headers go only there; a failed upload fails the run before it starts.
+5. **Run.** The container gets the labels `crawlee-cloud.runner`, `.run` and `.epoch`, starts, and its output goes to the API in `log` frames (a batch each second, or at 60 KB; frames of up to 58,000 characters; one runner-wide budget of 40 frames at once, then 20 a second, well under the API's per-socket limit of 200 then 50 a second, so a chatty Actor cannot get the socket closed with 4429; output waits while the socket is down or has 256 KB queued, and while the API answers `backpressure`; the wait is capped at 1 MB per run, and what is dropped is replaced by one `[runner: log output dropped]` line). Output that is still waiting when the socket is down at the end of a run is lost; the runner sends the `[runner: log output dropped]` line when the socket is back.
+6. **Finish.** `SUCCEEDED` (exit 0), `FAILED` (non-zero exit, out of memory, or any failure after accept), `TIMED_OUT` (the spec's timeout, then a stop with a 10 s grace), `ABORTED` (an `abort` for the current epoch). The container and volumes are removed **after the API has acknowledged the final status**, not before, so a restart in between finds the exited container and reports its outcome again from its exit code (a container that was created but never started is `FAILED`, never `SUCCEEDED`). A revoked lease, or a lease that expired (below), removes the container with force and reports nothing. A finished run stays in the lease list until its final status is acked, but frees its slot at once. If the ack never comes, what was kept is removed after 15 minutes and the outcome is lost. A lease revoked while the runner is still creating the run's volumes or container keeps the slot (and the volume names) until that has been cleaned up. The timeout counts from the accept; an abort or timeout that arrives before the container exists ends the run without starting it. A timeout longer than a timer can hold (24.8 days) is re-armed for the rest.
+
+Limits on every container: `json-file` logs capped at 10 MB x 2 files, and a CPU share of `RUNNER_CPUS` in proportion to the run's memory.
+
+### Capacity
+
+`hello` and `metrics` report the runner's **total** capacity (`RUNNER_SLOTS`, `RUNNER_MEMORY_MB`; 0 slots while draining), not what is free: the API counts the runs it has leased itself and would otherwise subtract them twice. Each offer is still checked against what is free here (`no_slot`, `no_memory`). A run with the same id and a different epoch is declined `busy` until the earlier one is acknowledged and gone.
+
+### Lease deadline
+
+The API takes a lease away from a runner it has not heard from. The runner does the same on its side: it remembers when a `hello` was accepted or a `metrics` frame went out on an open socket, and a run with no such moment for its lease TTL plus `RUNNER_LEASE_GRACE_SECS` (default 15 minutes) is killed and removed without a report, so a machine that lost the API for a long time stops running work the API has already given to someone else. Set the grace above the longest outage you want to ride out.
+
+### Security model
+
+Every container is created by the runner from a fixed set of fields. A job spec cannot add a Docker option the runner does not set itself.
+
+- `no-new-privileges` is always set, whatever the spec lists. All capabilities are dropped (`CapDrop: ALL`). `Privileged` is false. The memory and process limits are set by the runner (`RUNNER_PIDS_LIMIT`).
+- The root file system stays **writable**. A read-only root would break Actors built on the Apify SDK, which write to `/tmp` and their storage folders.
+- Registry credentials: the runner reads inline `auths` from its own Docker config only. Credential helpers are not supported.
+- Network: the default bridge network can reach the cloud metadata address (169.254.169.254) and your LAN. Block that on the host (a firewall rule on the bridge, rootless Docker or `userns-remap`, or a dedicated machine with no sensitive neighbours); the runner does not.
+- Mounting `/var/run/docker.sock` gives the runner full control of that machine's Docker. Run it on a machine you dedicate to this.
+
+### Restart and shutdown
+
+SIGTERM only closes the connection. Containers keep running. On the next start the runner lists containers labelled with its own id, takes them back as leases, reports them `RUNNING` and supervises them; leases the API has since revoked are killed. Each container carries its memory limit as a label, so recovered runs count against `RUNNER_MEMORY_MB` again. Output is followed from the restart on (`since`); log lines written while the runner was down are not sent. Volumes of recovered runs are found by their labels and removed with the run. A second container of the same run with another epoch is removed. A run that has a timeout carries its deadline as a container label, so a recovered run that is still running gets its timeout back.
+
+A runner that is revoked or refused for good (close code 4403 or 4401) first stops and removes every container it started, then records the stop. Volumes of runs this process did not itself start are left for you to remove (`docker volume ls --filter name=ccrun-`).
+
+If Docker cannot be reached at start with `RUNNER_SLOTS` above 0, the runner exits with a message naming the socket.
+
+### Open points
+
+- `expiresAt` of the job spec is checked when the offer arrives, not again after the ack or the pull.
+- `STARTING` cannot be reported while the image is pulled (the protocol has no such status): the run shows `RUNNING` from the accept.
+- A fixed test vector produced by the sender's own code (rather than this repository's sealing helper) is not in the tests yet.
+
+- The `log` frame (`{type: "log", runId, epoch, data}`) is not yet in `@crawlee-cloud/runner-protocol`; its wire format was matched to the control plane in use. It should move into the protocol package.
+- The `ack` of a run's first `RUNNING` status is waited for up to 60 s; after that the run is dropped without a report and the control plane's lease timeout takes over.
+
+### Tests
+
+`npm test` runs against an in-memory Docker. `RUNNER_DOCKER_IT=1 npm test` also runs `test/docker.integration.test.ts` against a real daemon (needs a local `node:22-alpine`; everything it creates is named `rv2it-...` and removed).
+
+## A revoke while a run is still being prepared
+
+A lease revoked while the runner is pulling or creating things stops being listed in `hello` and `metrics` (so it is no
+longer renewed) and gives its slot and memory back at once, even if a Docker call is hanging. The run stays known only
+so that what it creates afterwards is removed and its names are not reused too early; an offer for the same run at a
+later epoch is declined `busy` until then.
+
+On restart, if the machine holds containers of several epochs of the same run, the highest epoch is the lease taken
+back and the others are removed with their volumes.

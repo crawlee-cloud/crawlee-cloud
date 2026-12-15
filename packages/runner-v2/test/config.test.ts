@@ -4,6 +4,21 @@ import { ConfigError, loadConfig } from '../src/config.js';
 
 const base = { RUNNER_API_URL: 'https://api.example.com', RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*' };
 
+describe('config: limits', () => {
+  it('has a lease grace of 15 minutes and a cpu count of this machine, both settable', () => {
+    const c = loadConfig(base);
+    expect(c.leaseGraceSecs).toBe(900);
+    expect(c.pullTimeoutSecs).toBe(1800);
+    expect(c.cpus).toBeGreaterThan(0);
+    const d = loadConfig({ ...base, RUNNER_LEASE_GRACE_SECS: '60', RUNNER_CPUS: '2.5' });
+    expect(d).toMatchObject({ leaseGraceSecs: 60, cpus: 2.5 });
+    expect(() => loadConfig({ ...base, RUNNER_CPUS: '0' })).toThrow(/RUNNER_CPUS/);
+    expect(() => loadConfig({ ...base, RUNNER_LEASE_GRACE_SECS: '-1' })).toThrow(
+      /RUNNER_LEASE_GRACE_SECS/
+    );
+  });
+});
+
 describe('config', () => {
   it('needs an API URL, defaults to /data and needs no Access headers', () => {
     expect(() => loadConfig({ RUNNER_ALLOWED_IMAGES: 'x/*' })).toThrow(
@@ -55,5 +70,43 @@ describe('allowed images', () => {
     expect(() => parseAllowedImages('*')).toThrow(/can't be/);
     expect(() => parseAllowedImages('ghcr.io/a b')).toThrow(/invalid/);
     expect(() => parseAllowedImages(' , ')).toThrow(/no images/);
+  });
+});
+
+describe('config: execution settings', () => {
+  it('runs nothing unless RUNNER_SLOTS is above 0', () => {
+    expect(loadConfig(base)).toMatchObject({ slots: 0, dockerSocket: '/var/run/docker.sock' });
+    expect(loadConfig(base).jobSpecSigningKey).toBeNull();
+    expect(loadConfig({ ...base, RUNNER_SLOTS: '4' }).slots).toBe(4);
+    for (const bad of ['-1', '1.5', 'x', '1000'])
+      expect(() => loadConfig({ ...base, RUNNER_SLOTS: bad })).toThrow(/RUNNER_SLOTS/);
+  });
+  it('takes a socket path, a pids limit and an optional signing-key override', () => {
+    const key = Buffer.alloc(32, 1).toString('base64');
+    const c = loadConfig({
+      ...base,
+      RUNNER_DOCKER_SOCKET: '/run/user/1000/docker.sock',
+      RUNNER_PIDS_LIMIT: '512',
+      RUNNER_JOBSPEC_SIGNING_KEY: key,
+    });
+    expect(c).toMatchObject({
+      dockerSocket: '/run/user/1000/docker.sock',
+      pidsLimit: 512,
+      jobSpecSigningKey: key,
+    });
+    expect(loadConfig(base).pidsLimit).toBe(1024);
+    expect(() => loadConfig({ ...base, RUNNER_JOBSPEC_SIGNING_KEY: 'abc' })).toThrow(
+      /RUNNER_JOBSPEC_SIGNING_KEY/
+    );
+    expect(() => loadConfig({ ...base, RUNNER_PIDS_LIMIT: '0' })).toThrow(/RUNNER_PIDS_LIMIT/);
+  });
+});
+
+describe('config: pull timeout', () => {
+  it('is settable and validated, naming the variable', () => {
+    expect(loadConfig({ ...base, RUNNER_PULL_TIMEOUT_SECS: '60' }).pullTimeoutSecs).toBe(60);
+    expect(() => loadConfig({ ...base, RUNNER_PULL_TIMEOUT_SECS: '1' })).toThrow(
+      /RUNNER_PULL_TIMEOUT_SECS/
+    );
   });
 });

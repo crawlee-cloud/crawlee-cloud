@@ -23,6 +23,8 @@ export interface FakeApi {
   spendTokens: boolean;
   /** How many more enrollments to commit and then answer by dropping the connection (a lost 201). */
   dropAnswers: number;
+  /** Raw base64 key the enroll answer pins for job specs (null: an older API that sends none). */
+  jobSpecSigningKey: string | null;
   close(): Promise<void>;
 }
 
@@ -42,8 +44,14 @@ export async function startFakeApi(): Promise<FakeApi> {
     mute: false,
     spendTokens: false,
     dropAnswers: 0,
+    jobSpecSigningKey: null,
     close: async () => {},
   };
+  const enrollData = (runnerId: string) => ({
+    workspaceId: 'ws_test',
+    runnerId,
+    ...(api.jobSpecSigningKey ? { jobSpecSigningKey: api.jobSpecSigningKey } : {}),
+  });
   const server: Server = createServer((req, res) => {
     if (req.method === 'POST' && req.url === '/runners/enroll') {
       let b = '';
@@ -67,7 +75,7 @@ export async function startFakeApi(): Promise<FakeApi> {
           if (same)
             res
               .writeHead(201, { 'content-type': 'application/json' })
-              .end(JSON.stringify({ data: { workspaceId: 'ws_test', runnerId: used.runnerId } }));
+              .end(JSON.stringify({ data: enrollData(used.runnerId) }));
           else
             res
               .writeHead(401, { 'content-type': 'application/json' })
@@ -89,7 +97,7 @@ export async function startFakeApi(): Promise<FakeApi> {
         }
         res
           .writeHead(201, { 'content-type': 'application/json' })
-          .end(JSON.stringify({ data: { workspaceId: 'ws_test', runnerId } }));
+          .end(JSON.stringify({ data: enrollData(runnerId) }));
       });
       return;
     }

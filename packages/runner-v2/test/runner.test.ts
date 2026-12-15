@@ -211,6 +211,62 @@ describe('connection', () => {
   });
 });
 
+describe('drain', () => {
+  const fakeRuns = () => {
+    let release!: () => void;
+    let draining = false;
+    const runs = {
+      draining: () => draining,
+      setDraining: (on: boolean) => (draining = on),
+      idle: () => new Promise<void>((r) => (release = r)),
+      release: () => release(),
+      capacity: () => ({ slots: draining ? 0 : 1, memoryMb: 1024 }),
+      leases: () => [],
+      renewed: () => {},
+      resync: () => {},
+      setSender: () => {},
+      setLink: () => {},
+    };
+    return runs;
+  };
+
+  it('sends no `drained` for a drain called off by `resume`, and one for a repeated drain', async () => {
+    const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    const runs = fakeRuns();
+    const conn = new RunnerConnection(cfg(), id, {
+      ...fast,
+      runs: runs as unknown as ConstructorParameters<typeof RunnerConnection>[2]['runs'],
+    });
+    const done = conn.start();
+    await until(() => conn.connected);
+    const drained = () => api.frames.filter((f) => f.type === 'drained').length;
+    const sock = api.sockets[0];
+
+    sock.send(JSON.stringify({ type: 'drain' }));
+    await until(() => runs.draining());
+    const first = runs.release;
+    sock.send(JSON.stringify({ type: 'resume' }));
+    await until(() => !runs.draining());
+    first();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(drained()).toBe(0);
+
+    sock.send(JSON.stringify({ type: 'drain' }));
+    await until(() => runs.draining());
+    const a = runs.release;
+    sock.send(JSON.stringify({ type: 'drain' }));
+    await new Promise((r) => setTimeout(r, 30));
+    const b = runs.release;
+    a();
+    b();
+    await until(() => drained() === 1);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(drained()).toBe(1);
+    conn.stop();
+    await done;
+  });
+});
+
 describe('review fixes', () => {
   it('reads Retry-After as seconds or an HTTP-date', () => {
     const now = Date.parse('2026-12-15T12:00:00Z');

@@ -2,7 +2,7 @@
   "name": "@crawlee-cloud/runner-v2",
   "private": true,
   "version": "1.7.0",
-  "description": "Runner for the runner protocol v2: enrolls with a one-time token, keeps one signed outbound WebSocket. This first version takes no runs.",
+  "description": "Runner v2 for Crawlee Cloud: one outbound connection to the API, runs the Actor containers it offers",
   "type": "module",
   "main": "./dist/main.js",
   "bin": {
