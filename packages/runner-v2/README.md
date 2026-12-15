@@ -71,7 +71,11 @@ Every container is created by the runner from a fixed set of fields. A job spec 
 
 ### Restart and shutdown
 
-SIGTERM only closes the connection. Containers keep running. On the next start the runner lists containers labelled with its own id, takes them back as leases, reports them `RUNNING` and supervises them; leases the API has since revoked are killed. Not covered: log lines written while the runner was down, and the memory of recovered containers is not counted against `RUNNER_MEMORY_MB`.
+SIGTERM only closes the connection. Containers keep running. On the next start the runner lists containers labelled with its own id, takes them back as leases, reports them `RUNNING` and supervises them; leases the API has since revoked are killed. Each container carries its memory limit as a label, so recovered runs count against `RUNNER_MEMORY_MB` again. Not covered: log lines written while the runner was down.
+
+A runner that is revoked or refused for good (close code 4403 or 4401) first stops and removes every container it started, then records the stop. Volumes of runs this process did not itself start are left for you to remove (`docker volume ls --filter name=ccrun-`).
+
+If Docker cannot be reached at start with `RUNNER_SLOTS` above 0, the runner exits with a message naming the socket.
 
 ### Open points
 

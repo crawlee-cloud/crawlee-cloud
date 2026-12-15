@@ -48,6 +48,7 @@ const DEFAULT_TIMING: RunTiming = {
 export const LABEL_RUNNER = 'crawlee-cloud.runner';
 export const LABEL_RUN = 'crawlee-cloud.run';
 export const LABEL_EPOCH = 'crawlee-cloud.epoch';
+export const LABEL_MEMORY = 'crawlee-cloud.memory-mb';
 
 /** The API's frame limit is 80 KB: stay clear of it, and of the 64 KB batch limit. */
 const MAX_FRAME_BYTES = 60_000;
@@ -282,13 +283,35 @@ export class RunManager {
     }
   }
 
+  /**
+   * The runner is revoked or refused for good: stop and remove every container this runner started, whether this
+   * process knows it or not, and the volumes of the runs it knows. Reports nothing (the API has let go of them).
+   */
+  async killAll(): Promise<number> {
+    this.dispose();
+    const found = await this.docker.listContainers({ [LABEL_RUNNER]: this.id.runnerId });
+    for (const c of found) {
+      await this.docker.killContainer(c.id).catch(() => {});
+      await this.docker.removeContainer(c.id).catch((e: unknown) => {
+        this.log(`could not remove container ${c.name}: ${String(e)}`);
+      });
+    }
+    for (const run of [...this.runs.values()]) {
+      run.revoked = true;
+      for (const w of run.ackWaiters.splice(0)) w.resolve(false);
+      await this.cleanup(run);
+      this.forget(run);
+    }
+    return found.length;
+  }
+
   // ── restart recovery ──
 
   /**
    * Containers this runner started before a restart are still running (or finished) on Docker. Take them back so
    * they are listed as leases in `hello`: the API keeps those it knows and revokes the rest (which then get killed).
-   * Not covered: output written while the runner was down is read again from the restart on, not from the gap; and
-   * the memory they hold is not counted until they finish (it is not in the container's labels).
+   * Not covered: output written while the runner was down is read again from the restart on, not from the gap.
+   * The memory they hold comes from the container's label (a container without one counts as 0).
    */
   async recover(): Promise<number> {
     const found = await this.docker.listContainers({ [LABEL_RUNNER]: this.id.runnerId });
@@ -302,7 +325,7 @@ export class RunManager {
       const run: Run = {
         runId,
         epoch,
-        memoryMb: 0,
+        memoryMb: Math.max(0, Math.floor(Number(c.labels[LABEL_MEMORY]) || 0)),
         seq: Math.floor((this.deps.now ?? Date.now)() / 1000),
         acked: 0,
         last: null,
@@ -360,21 +383,32 @@ export class RunManager {
     }
 
     const fail = (m: string) => this.finishFailed(run, m);
+    // a lease revoked while the steps below run: whatever exists by now is removed and the run forgotten
+    const gone = async (): Promise<boolean> => {
+      if (!run.revoked) return false;
+      await this.cleanup(run);
+      this.forget(run);
+      return true;
+    };
     try {
       let image = imageId;
       if (!local) {
         await this.docker.pullImage(vetted.image);
+        if (await gone()) return;
         const digest = spec.image.digest;
         const got = await this.docker.inspectImage(vetted.image);
         if (!got || !got.repoDigests.some((d) => d.endsWith(`@${digest}`)))
           return await fail('the pulled image does not match the digest in the spec');
+        if (await gone()) return;
         image = vetted.image;
       }
       for (const v of names) {
-        await this.docker.createVolume(v, this.labels(run));
         run.volumes.push(v);
+        await this.docker.createVolume(v, this.labels(run));
+        if (await gone()) return;
       }
       await this.putInput(spec);
+      if (await gone()) return;
       const req: ContainerRequest = {
         name: `ccrun-${runId}-${epoch}`,
         image,
@@ -389,12 +423,10 @@ export class RunManager {
         securityOpt: vetted.securityOpt ?? ['no-new-privileges'],
       };
       run.containerId = await this.docker.createContainer(req);
-      if (run.revoked) {
-        await this.cleanup(run);
-        return this.forget(run);
-      }
+      if (await gone()) return;
       await this.docker.startContainer(run.containerId);
     } catch (e) {
+      if (await gone()) return;
       return await fail(
         `could not start: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
       );
@@ -488,6 +520,7 @@ export class RunManager {
       [LABEL_RUNNER]: this.id.runnerId,
       [LABEL_RUN]: run.runId,
       [LABEL_EPOCH]: String(run.epoch),
+      [LABEL_MEMORY]: String(run.memoryMb),
     };
   }
 

@@ -235,7 +235,12 @@ describe('RunManager: a run', () => {
     expect(c.req.image).toBe(`ghcr.io/acme/actor@${DIGEST}`);
     expect(c.req.memoryMb).toBe(512);
     expect(c.req.pidsLimit).toBe(1024);
-    expect(c.req.labels).toEqual({ [LABEL_RUNNER]: 'r1', [LABEL_RUN]: 'run1', [LABEL_EPOCH]: '1' });
+    expect(c.req.labels).toEqual({
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'run1',
+      [LABEL_EPOCH]: '1',
+      'crawlee-cloud.memory-mb': '512',
+    });
     expect(c.req.env).toEqual({ APIFY_TOKEN: 'tok' });
     expect(rm.capacity()).toEqual({ slots: 1, memoryMb: 512 });
     expect(rm.leases()).toEqual([{ runId: 'run1', epoch: 1 }]);
@@ -424,6 +429,34 @@ describe('RunManager: a run', () => {
     expect(rm.capacity().slots).toBe(2);
   });
 
+  it('a lease revoked during the pull leaves no volume, no input upload and no container', async () => {
+    fetchStatus = 500;
+    const rm = make();
+    docker.pullResult = (ref) => {
+      rm.onRevoked('run1', 0);
+      return { id: 'i', repoDigests: [ref], repoTags: [] };
+    };
+    rm.onOffer(
+      offer(
+        spec({
+          container: {
+            image: spec().container.image,
+            mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+          },
+          env: { APIFY_TOKEN: 't', APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv' },
+          input: { contentType: 'text/plain', value: 'x' },
+        })
+      )
+    );
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(docker.volumes.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(fetched).toHaveLength(0);
+    expect(rm.leases()).toEqual([]);
+  });
+
   it('a lease revoked before any container exists is forgotten at once', async () => {
     const rm = make();
     docker.pullResult = (ref) => {
@@ -532,6 +565,32 @@ describe('RunManager: restart recovery', () => {
     docker.finish(cid, 0);
     await until(() => statuses().includes('SUCCEEDED'));
     expect(docker.containers.size).toBe(0);
+  });
+
+  it('counts the memory of recovered containers, so a restart cannot over-commit', async () => {
+    const old = make();
+    await startRun(old);
+    const rm = make();
+    await rm.recover();
+    expect(rm.capacity()).toEqual({ slots: 1, memoryMb: 1024 - 512 });
+    rm.onOffer(offer(spec({ runId: 'run2', memoryMb: 600 })));
+    expect(declined()).toBe('no_memory');
+  });
+
+  it('killAll removes every container this runner started, known to this process or not', async () => {
+    const old = make();
+    await startRun(old);
+    const rm = make();
+    expect(await rm.killAll()).toBe(1);
+    expect(docker.containers.size).toBe(0);
+    expect(rm.leases()).toEqual([]);
+    const live = make();
+    await startRun(live, spec({ runId: 'run3' }));
+    sent = [];
+    expect(await live.killAll()).toBe(1);
+    expect(docker.containers.size).toBe(0);
+    expect(live.activeCount).toBe(0);
+    expect(types()).toEqual([]);
   });
 
   it('kills a recovered container the API no longer knows', async () => {

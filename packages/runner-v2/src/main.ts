@@ -36,7 +36,11 @@ async function main(): Promise<number> {
         // runs are opt-in (RUNNER_SLOTS). Containers started before a restart are taken back first, so `hello` lists
         // them as leases. Stopping this process leaves running containers running: the next start recovers them.
         runs = new RunManager(cfg, id, new SocketDocker(cfg.dockerSocket), () => {}, { log });
-        const n = await runs.recover();
+        const n = await runs.recover().catch((e: unknown) => {
+          throw new ConfigError(
+            `RUNNER_SLOTS is above 0 but Docker is not reachable at ${cfg.dockerSocket} (mount the socket): ${e instanceof Error ? e.message : String(e)}`
+          );
+        });
         log(
           `running up to ${cfg.slots} run(s) at a time${n ? `; recovered ${n} from before the restart` : ''}`
         );
@@ -44,8 +48,13 @@ async function main(): Promise<number> {
       const conn = new RunnerConnection(cfg, id, { log, runs });
       for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => conn.stop());
       const end = await conn.start();
-      runs?.dispose();
-      if (end?.permanent) await markStopped(cfg.dataDir, id, end.reason);
+      if (!end?.permanent) runs?.dispose();
+      if (end?.permanent) {
+        // told to go away for good: nothing this runner started may keep running
+        const n = await runs?.killAll().catch(() => 0);
+        if (n) log(`stopped and removed ${n} container(s) this runner had started`);
+        await markStopped(cfg.dataDir, id, end.reason);
+      }
       return end ? 1 : 0;
     } catch (err) {
       if (err instanceof EnrollError && !err.fatal) {
