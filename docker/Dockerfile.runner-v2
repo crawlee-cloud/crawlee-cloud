@@ -15,8 +15,10 @@ FROM node:22-slim
 ENV NODE_ENV=production RUNNER_DATA_DIR=/data
 WORKDIR /app
 COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/packages/runner-protocol/package.json ./node_modules/@crawlee-cloud/runner-protocol/package.json
-COPY --from=builder /app/packages/runner-protocol/dist ./node_modules/@crawlee-cloud/runner-protocol/dist
+# node_modules/@crawlee-cloud/runner-protocol is an npm workspace link to ../../packages/runner-protocol: keep that
+# layout instead of copying through the link, which only works because COPY happens to follow it
+COPY --from=builder /app/packages/runner-protocol/package.json ./packages/runner-protocol/package.json
+COPY --from=builder /app/packages/runner-protocol/dist ./packages/runner-protocol/dist
 COPY --from=builder /app/packages/runner-v2/package.json ./
 COPY --from=builder /app/packages/runner-v2/dist ./dist
 VOLUME ["/data"]

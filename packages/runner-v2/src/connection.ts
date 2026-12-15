@@ -5,7 +5,9 @@
  * connected runner with free slots and memory (one VPS or many), so each machine reports its own capacity.
  *
  * This first version runs nothing: it reports `slots: 0`, so the scheduler never offers it a run, and it declines any
- * offer that arrives anyway. Reconnects back off with jitter; 429/503 honour Retry-After; a revoked runner or a bad key
+ * offer that arrives anyway. A socket with no frame from the API (pongs included) for three ping intervals is dropped
+ * and reconnected, since a half-open connection would otherwise look alive. Reconnects back off with jitter; 429/503
+ * honour Retry-After; a revoked runner or a bad key
  * (4401, 4403) stops it for good, since retrying can't help. HTTP 401/404 before the upgrade is retried slowly in the
  * process: it could be a proxy's, and exiting would only make Docker restart the runner in a loop.
  */
@@ -15,14 +17,9 @@ import WebSocket from 'ws';
 import type { RunnerConfig } from './config.js';
 import { signChallenge, type Identity } from './identity.js';
 
-/** Seconds or an HTTP-date (RFC 9110, 10.2.3), as milliseconds from `now`; null when absent or unreadable. */
-export function retryAfterMs(value: string | undefined, now = Date.now()): number | null {
-  if (!value) return null;
-  const v = value.trim();
-  if (/^\d+$/.test(v)) return Number(v) * 1000;
-  const at = Date.parse(v);
-  return Number.isNaN(at) ? null : Math.max(0, at - now);
-}
+import { retryAfterMs } from './retryAfter.js';
+
+export { retryAfterMs };
 
 /**
  * `permanent`: the API's runner endpoint itself refused this runner over the WebSocket (4403 revoked, 4401 signature
@@ -37,6 +34,8 @@ export interface ConnectionDeps {
   backoff?: { baseMs: number; maxMs: number; slowMs: number };
   /** From the upgrade to `welcome`; the server's own limit for the hello is 10 s. */
   signInMs?: number;
+  /** After `welcome`, how long without any frame from the API before the socket counts as dead (default 3 pings). */
+  silenceMs?: number;
   pingMs?: number;
   metricsMs?: number;
 }
@@ -56,6 +55,8 @@ export class RunnerConnection {
   private attempt = 0;
   private stopped = false;
   private connectedAt = 0;
+  /** When the current socket last delivered a frame; the API answers every ping with a pong. */
+  private lastFrameAt = 0;
   private done!: (s: Stop | null) => void;
   readonly finished: Promise<Stop | null>;
   connected = false;
@@ -139,7 +140,10 @@ export class RunnerConnection {
       ws.terminate();
     });
     ws.on('error', (err) => this.log(`connection error: ${err.message}`));
-    ws.on('message', (data: Buffer) => this.onMessage(ws, data.toString('utf8'))); // ws hands text frames over as a Buffer
+    ws.on('message', (data: Buffer) => {
+      this.lastFrameAt = Date.now(); // any frame, even one that isn't a message, shows the path is alive
+      this.onMessage(ws, data.toString('utf8')); // ws hands text frames over as a Buffer
+    });
     ws.on('close', (code, reason) => {
       this.clearSignIn();
       this.clearTimers();
@@ -207,8 +211,19 @@ export class RunnerConnection {
         this.connected = true;
         this.connectedAt = Date.now();
         this.log(`connected as runner ${this.id.runnerId}`);
+        this.lastFrameAt = Date.now();
         this.timers.push(
-          setInterval(() => this.send(ws, { type: 'ping' }), this.deps.pingMs ?? PING_INTERVAL_MS)
+          setInterval(() => {
+            // a half-open socket (a NAT or load balancer dropped it without a FIN) still accepts writes, so only the
+            // missing pongs show it: give up on it and reconnect instead of waiting out the kernel's retransmits
+            const silence = this.deps.silenceMs ?? 3 * PING_INTERVAL_MS;
+            if (Date.now() - this.lastFrameAt > silence) {
+              this.log(`no frame from the API in ${Math.round(silence / 1000)} s; reconnecting`);
+              ws.terminate();
+              return;
+            }
+            this.send(ws, { type: 'ping' });
+          }, this.deps.pingMs ?? PING_INTERVAL_MS)
         );
         this.timers.push(
           setInterval(
