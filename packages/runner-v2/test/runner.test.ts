@@ -353,4 +353,122 @@ describe('review fixes', () => {
     await markStopped(dir, a, 'runner revoked');
     expect(await readStopped(dir, () => {}, api.url)).toMatchObject({ reason: 'runner revoked' });
   });
+
+  it('drops a socket that goes silent (no pongs) and reconnects, but keeps a healthy one', async () => {
+    const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    const logs: string[] = [];
+    const c = new RunnerConnection(cfg(), id, {
+      ...fast,
+      silenceMs: 150,
+      log: (m) => logs.push(m),
+    });
+    const done = c.start();
+    await until(() => c.connected);
+    // pongs keep arriving: well past the silence limit, still the first socket
+    await new Promise((r) => setTimeout(r, 400));
+    expect(api.sockets).toHaveLength(1);
+    expect(logs.some((l) => l.includes('no frame'))).toBe(false);
+    // replies stop (a half-open path): the runner gives up on the socket and connects again
+    api.mute = true;
+    await until(() => logs.some((l) => l.includes('no frame from the API')));
+    api.mute = false;
+    await until(() => api.sockets.length === 2 && c.connected);
+    c.stop();
+    expect(await done).toBeNull();
+  });
+
+  it('retries the same token on a rate limit or a plan limit, and stops only on a spent token', async () => {
+    const tok = cfg({ RUNNER_ENROLL_TOKEN: 't' });
+    api.enrollStatus = 429;
+    api.enrollError = { type: 'rate-limit-exceeded', message: 'Too many enrollment attempts.' };
+    api.enrollRetryAfter = '1'; // clamped up to 5 s, so a server can't make it hammer
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({ fatal: false, retryMs: 5_000 });
+    api.enrollRetryAfter = '86400'; // and down to 5 minutes
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({ fatal: false, retryMs: 300_000 });
+    api.enrollRetryAfter = null;
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({ fatal: false, retryMs: 60_000 });
+
+    api.enrollStatus = 403;
+    api.enrollError = {
+      type: 'plan-limit-reached',
+      message: 'A free workspace can have 1 runner.',
+    };
+    const plan = await loadOrEnroll(tok).catch((e: unknown) => e as EnrollError);
+    expect(plan).toMatchObject({ fatal: false, retryMs: 300_000 });
+    expect(plan.message).toContain('stays valid');
+    expect(plan.message).not.toContain('Make a new token');
+
+    // any other refusal still asks for a new token
+    api.enrollError = { type: 'insufficient-permissions', message: 'No.' };
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({
+      fatal: true,
+      message: expect.stringContaining('Make a new token'),
+    });
+    api.enrollStatus = 401;
+    api.enrollError = { type: 'token-invalid', message: 'The enrollment token is invalid.' };
+    await expect(loadOrEnroll(tok)).rejects.toMatchObject({ fatal: true });
+    expect(api.enrolls).toHaveLength(6); // every try sent the same token, none was spent
+    expect(new Set(api.enrolls.map((e) => e.token))).toEqual(new Set(['t']));
+  });
+
+  it('a lost 201 is retried with the keys saved before the token went out, and gets the same runner', async () => {
+    api.spendTokens = true;
+    const tok = cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' });
+    // the API commits the enrollment, then the answer is lost (a reset on the way back)
+    const lost = (async (u: string, init: RequestInit) => {
+      await fetch(u, init);
+      throw new Error('socket hang up');
+    }) as typeof fetch;
+    await expect(loadOrEnroll(tok, lost)).rejects.toMatchObject({ fatal: false });
+    const pending = join(dir, 'enroll-pending.json');
+    expect((await stat(pending)).mode & 0o777).toBe(0o600);
+    expect(await readFile(pending, 'utf8')).not.toContain('tok-a'); // only the token's hash
+    // the retry sends the same keys: the API replays the same runner instead of refusing the spent token
+    const id = await loadOrEnroll(tok);
+    expect(id.runnerId).toBe('r1');
+    expect(api.enrolls).toHaveLength(2);
+    expect(api.enrolls[1].signingKey).toBe(api.enrolls[0].signingKey);
+    expect(api.enrolls[1].encryptionKey).toBe(api.enrolls[0].encryptionKey);
+    await expect(stat(pending)).rejects.toMatchObject({ code: 'ENOENT' }); // the keys moved to identity.json
+    // and the identity works: it signs in
+    const c = new RunnerConnection(cfg(), id, fast);
+    const done = c.start();
+    await until(() => c.connected);
+    c.stop();
+    await done;
+  });
+
+  it('pending keys are only reused for the same token and API', async () => {
+    api.spendTokens = true;
+    const lost = (async (u: string, init: RequestInit) => {
+      await fetch(u, init);
+      throw new Error('reset');
+    }) as typeof fetch;
+    await expect(loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }), lost)).rejects.toMatchObject({
+      fatal: false,
+    });
+    // a new token: new keys (it enrolls a new runner)
+    const b = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-b' }));
+    expect(api.enrolls[1].signingKey).not.toBe(api.enrolls[0].signingKey);
+    expect(b.runnerId).toBe('r2');
+    // a pending file that can't be read is left alone and retried later (it may hold the keys the API has)
+    if (process.getuid?.() !== 0) {
+      await writeFile(join(dir, 'enroll-pending.json'), 'keep');
+      await chmod(join(dir, 'enroll-pending.json'), 0o000);
+      await rm(identityPath(dir));
+      await expect(loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }))).rejects.toMatchObject({
+        fatal: false,
+        message: expect.stringContaining("Can't read"),
+      });
+      await chmod(join(dir, 'enroll-pending.json'), 0o600);
+      expect(await readFile(join(dir, 'enroll-pending.json'), 'utf8')).toBe('keep');
+    }
+    // a damaged pending file is replaced, and the spent token with other keys is refused as before
+    await rm(identityPath(dir), { force: true });
+    await writeFile(join(dir, 'enroll-pending.json'), '{broken');
+    await expect(loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }))).rejects.toMatchObject({
+      fatal: true,
+      message: expect.stringContaining('Make a new token'),
+    });
+  });
 });

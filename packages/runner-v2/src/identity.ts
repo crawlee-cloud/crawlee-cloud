@@ -2,9 +2,11 @@
  * The runner's identity: an Ed25519 signing key (signs every connection's challenge) and an X25519 encryption key
  * (job specs will be sealed to it), made on this machine at first start. The public halves are registered with the
  * one-time enroll token; the private keys never leave `dataDir/identity.json` (mode 0600). Later starts reuse it,
- * so a restart needs no new token.
+ * so a restart needs no new token. Until the API answers, the keys wait in `dataDir/enroll-pending.json` (0600, bound
+ * to the API and the token's hash), so a retry after a lost answer sends the same keys and gets the same runner.
  */
 import {
+  createHash,
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
@@ -15,6 +17,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path';
 import { CHALLENGE_CONTEXT } from '@crawlee-cloud/runner-protocol';
 import type { RunnerConfig } from './config.js';
+import { retryAfterMs } from './retryAfter.js';
 
 export interface Identity {
   apiUrl: string;
@@ -37,11 +40,16 @@ interface Stored {
 export class EnrollError extends Error {
   constructor(
     message: string,
-    readonly fatal: boolean
+    readonly fatal: boolean,
+    /** For a retryable refusal: how long to wait before the next try (else the caller's own backoff). */
+    readonly retryMs?: number
   ) {
     super(message);
   }
 }
+
+/** A refused enrollment that keeps the token unspent is retried at most this slowly (the token lasts 15 minutes). */
+export const ENROLL_SLOW_RETRY_MS = 5 * 60_000;
 
 export const identityPath = (dataDir: string) => join(dataDir, 'identity.json');
 
@@ -101,13 +109,14 @@ export async function loadOrEnroll(
   // ready the folder first, and prove it is writable, so a token is never spent on keys that can't be saved
   await prepareDataDir(cfg.dataDir);
 
-  const ed = generateKeyPairSync('ed25519');
-  const x = generateKeyPairSync('x25519');
+  // the keys are saved before the token goes out: if the 201 is lost after the API spent the token, the retry sends
+  // the same keys, which the API answers with the same runner (a replay) instead of refusing the spent token
+  const { ed, x } = await pendingKeys(cfg, log);
   // built outside the try: only a failed request is a network error worth retrying
   const body = JSON.stringify({
     token: cfg.enrollToken,
-    signingKey: rawPublicKey(ed.publicKey),
-    encryptionKey: rawPublicKey(x.publicKey),
+    signingKey: rawPublicKey(createPublicKey(ed)),
+    encryptionKey: rawPublicKey(createPublicKey(x)),
     name: cfg.name,
   });
   let res: Response;
@@ -128,10 +137,22 @@ export async function loadOrEnroll(
     );
   const out = (await res.json().catch(() => null)) as {
     data?: { workspaceId?: string; runnerId?: string };
-    error?: { message?: string };
+    error?: { type?: string; message?: string };
   } | null;
   if (res.status !== 201 || !out?.data?.workspaceId || !out.data.runnerId) {
     const why = out?.error?.message ?? `HTTP ${res.status}`;
+    // refusals that leave the token unspent: retry the same token instead of asking for a new one
+    if (res.status === 429) {
+      const ra = retryAfterMs(res.headers.get('retry-after'));
+      const ms = Math.min(Math.max(ra ?? 60_000, 5_000), ENROLL_SLOW_RETRY_MS);
+      throw new EnrollError(`Enrollment rate-limited: ${why}`, false, ms);
+    }
+    if (res.status === 403 && out?.error?.type === 'plan-limit-reached')
+      throw new EnrollError(
+        `Enrollment refused: ${why} The token stays valid until it expires`,
+        false,
+        ENROLL_SLOW_RETRY_MS
+      );
     // 4xx: the token is wrong, used or expired; retrying the same one can't help
     throw new EnrollError(
       `Enrollment refused: ${why}${res.status < 500 ? ' Make a new token in the dashboard.' : ''}`,
@@ -143,17 +164,13 @@ export async function loadOrEnroll(
     apiUrl: cfg.apiUrl,
     workspaceId: out.data.workspaceId,
     runnerId: out.data.runnerId,
-    signingKeyPem: ed.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
-    encryptionKeyPem: x.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+    signingKeyPem: pem(ed),
+    encryptionKeyPem: pem(x),
     enrolledAt: new Date().toISOString(),
   };
-  const tmp = `${path}.tmp`;
-  // a leftover (or planted) tmp file or symlink is removed, then created exclusively: 'wx' never follows a link,
-  // and `mode` applies only to a file this call creates, so the chmod makes 0600 certain
-  await rm(tmp, { force: true });
-  await writeFile(tmp, JSON.stringify(s), { mode: 0o600, flag: 'wx' });
-  await chmod(tmp, 0o600);
-  await rename(tmp, path); // atomic: a crash never leaves half a file
+  await writeSecret(path, JSON.stringify(s));
+  // the keys now live in identity.json
+  await rm(pendingPath(cfg.dataDir), { force: true });
   // a stop record left by an earlier runner on this volume must never park this one
   await rm(stoppedPath(cfg.dataDir), { force: true });
   log(`enrolled as runner ${s.runnerId} in workspace ${s.workspaceId}`);
@@ -161,9 +178,88 @@ export async function loadOrEnroll(
     apiUrl: s.apiUrl,
     workspaceId: s.workspaceId,
     runnerId: s.runnerId,
-    signingKey: ed.privateKey,
+    signingKey: ed,
     enrolledAt: s.enrolledAt,
   };
+}
+
+/** Keys made for an enrollment that hasn't been answered yet, bound to the API and the token (by its hash). */
+export const pendingPath = (dataDir: string) => join(dataDir, 'enroll-pending.json');
+
+interface Pending {
+  v: 1;
+  apiUrl: string;
+  tokenSha256: string;
+  signingKeyPem: string;
+  encryptionKeyPem: string;
+}
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+const pem = (k: KeyObject) => k.export({ format: 'pem', type: 'pkcs8' }).toString();
+
+/**
+ * The private keys to enroll with: the pending ones when they were made for this API and this token (a retry), else
+ * new ones, saved before they are used. Anything else in the pending file (damaged, another token or API) is replaced.
+ */
+async function pendingKeys(
+  cfg: RunnerConfig,
+  log: (m: string) => void
+): Promise<{ ed: KeyObject; x: KeyObject }> {
+  const p = pendingPath(cfg.dataDir);
+  const tokenSha256 = sha256(cfg.enrollToken ?? '');
+  let text: string | null = null;
+  try {
+    text = await readFile(p, 'utf8');
+  } catch (err) {
+    // only a missing file means "no keys yet"; an I/O error (EACCES, EIO) may pass, and replacing the file now would
+    // lose keys the API may already hold for this token, so retry later without touching it
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+      throw new EnrollError(`Can't read ${p}: ${(err as Error).message}`, false);
+  }
+  try {
+    const v = (text === null ? null : JSON.parse(text)) as Partial<Pending> | null;
+    if (
+      v &&
+      v.v === 1 &&
+      v.apiUrl === cfg.apiUrl &&
+      v.tokenSha256 === tokenSha256 &&
+      typeof v.signingKeyPem === 'string' &&
+      typeof v.encryptionKeyPem === 'string'
+    ) {
+      const ed = createPrivateKey(v.signingKeyPem);
+      const x = createPrivateKey(v.encryptionKeyPem);
+      if (ed.asymmetricKeyType === 'ed25519' && x.asymmetricKeyType === 'x25519') {
+        log('retrying the enrollment with the keys saved for this token');
+        return { ed, x };
+      }
+    }
+  } catch {
+    // damaged content: make new keys below
+  }
+  const ed = generateKeyPairSync('ed25519').privateKey;
+  const x = generateKeyPairSync('x25519').privateKey;
+  const rec: Pending = {
+    v: 1,
+    apiUrl: cfg.apiUrl,
+    tokenSha256,
+    signingKeyPem: pem(ed),
+    encryptionKeyPem: pem(x),
+  };
+  await writeSecret(p, JSON.stringify(rec));
+  return { ed, x };
+}
+
+/**
+ * A private file, written atomically: a leftover (or planted) tmp file or symlink is removed, then created
+ * exclusively ('wx' never follows a link, and `mode` applies only to a file this call creates, so the chmod makes
+ * 0600 certain), then renamed into place, so a crash never leaves half a file.
+ */
+async function writeSecret(path: string, content: string): Promise<void> {
+  const tmp = `${path}.tmp`;
+  await rm(tmp, { force: true });
+  await writeFile(tmp, content, { mode: 0o600, flag: 'wx' });
+  await chmod(tmp, 0o600);
+  await rename(tmp, path);
 }
 
 const damagedError = (path: string) =>
