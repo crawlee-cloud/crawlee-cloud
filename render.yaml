@@ -14,7 +14,7 @@ services:
     dockerfilePath: docker/Dockerfile.api
     dockerContext: .
     plan: starter
-    healthCheckPath: /v2/health
+    healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production
@@ -66,6 +66,13 @@ services:
           name: crawlee-api
           type: web
           envVarKey: RENDER_EXTERNAL_URL
+
+  # Paid: this creates a starter Redis instance (billed monthly) on every new blueprint deploy.
+  - type: redis
+    name: crawlee-redis
+    plan: starter
+    maxmemoryPolicy: noeviction
+    ipAllowList: [] # internal network only; the API reaches it via fromService
 
   - type: pserv
     name: crawlee-minio
