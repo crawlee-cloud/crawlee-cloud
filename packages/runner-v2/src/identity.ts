@@ -164,7 +164,14 @@ async function readStored(path: string): Promise<Stored | null> {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw err;
   }
-  const s = JSON.parse(text) as Partial<Stored>;
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    v = null;
+  }
+  // anything but an object (bad JSON, null, a number, an array) is damaged content, like a missing field
+  const s = (typeof v === 'object' && v !== null && !Array.isArray(v) ? v : {}) as Partial<Stored>;
   if (
     s.v !== 1 ||
     !s.apiUrl ||
@@ -257,7 +264,7 @@ export async function readStopped(
   } catch (err) {
     // only damaged content counts (a missing file reads as null); an I/O error such as EACCES or EIO may pass, so it
     // is thrown rather than parking the runner on a record that can't be checked against the identity
-    if (!(err instanceof EnrollError || err instanceof SyntaxError)) throw err;
+    if (!(err instanceof EnrollError)) throw err;
     damaged = true;
   }
   const valid =

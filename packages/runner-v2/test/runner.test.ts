@@ -302,8 +302,10 @@ describe('review fixes', () => {
     await markStopped(parked, id, 'runner revoked');
     await writeFile(join(parked, 'identity.json'), '{broken');
     expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
-    await writeFile(join(parked, 'identity.json'), JSON.stringify({ v: 1 }));
-    expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
+    for (const content of [JSON.stringify({ v: 1 }), 'null', '42', '[]']) {
+      await writeFile(join(parked, 'identity.json'), content);
+      expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
+    }
     // an I/O error reading the identity is thrown, never taken as damage (it may pass)
     await rm(join(parked, 'identity.json'));
     await mkdir(join(parked, 'identity.json')); // EISDIR
