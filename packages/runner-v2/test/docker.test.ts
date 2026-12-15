@@ -207,3 +207,12 @@ it('does not time out a wait for a container exit', async () => {
   const d = new SocketDocker(join(dir, 's.sock'), dir, { callTimeoutMs: 60, pullTimeoutMs: 250 });
   expect(await d.waitContainer('abc')).toBe(3);
 });
+
+it('gives up on a pull that sends a few lines and then stalls', async () => {
+  answer = (_q, res) => {
+    res.writeHead(200);
+    res.write('{"status":"Pulling"}\n'); // never ended
+  };
+  const d = new SocketDocker(join(dir, 's.sock'), dir, { callTimeoutMs: 60, pullTimeoutMs: 120 });
+  await expect(d.pullImage('repo@sha256:' + 'a'.repeat(64))).rejects.toThrow(/timed out/);
+});

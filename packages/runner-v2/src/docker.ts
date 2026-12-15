@@ -142,21 +142,22 @@ export class SocketDocker implements DockerEngine {
             if (timer) clearTimeout(timer);
             resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) });
           });
-          res.on('error', reject);
+          res.on('error', (e) => {
+            if (timer) clearTimeout(timer);
+            reject(e);
+          });
         }
       );
       // a daemon that stops answering must not hold the caller for ever: abort the socket
       const timer =
         timeoutMs > 0
-          ? setTimeout(
-              () =>
-                req.destroy(
-                  new Error(
-                    `docker ${method} ${path.split('?')[0]} timed out after ${timeoutMs} ms`
-                  )
-                ),
-              timeoutMs
-            )
+          ? setTimeout(() => {
+              const e = new Error(
+                `docker ${method} ${path.split('?')[0]} timed out after ${timeoutMs} ms`
+              );
+              reject(e);
+              req.destroy(e);
+            }, timeoutMs)
           : null;
       req.on('error', (e) => {
         if (timer) clearTimeout(timer);

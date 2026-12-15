@@ -422,7 +422,7 @@ export class RunManager {
   async recover(): Promise<number> {
     // the highest epoch of a run is the one the API can still hold; the others are strays, removed below
     const found = (await this.docker.listContainers({ [LABEL_RUNNER]: this.id.runnerId })).sort(
-      (a, b) => Number(b.labels[LABEL_EPOCH]) - Number(a.labels[LABEL_EPOCH])
+      (a, b) => (Number(b.labels[LABEL_EPOCH]) || 0) - (Number(a.labels[LABEL_EPOCH]) || 0)
     );
     let n = 0;
     for (const c of found) {
@@ -758,6 +758,16 @@ export class RunManager {
       await this.docker.removeContainer(run.containerId).catch((e: unknown) => {
         this.log(`run ${run.runId}: could not remove the container: ${String(e)}`);
       });
+    // a create that timed out here may still have succeeded on the daemon: remove any container carrying this lease's labels
+    const strays = await this.docker
+      .listContainers({
+        [LABEL_RUNNER]: this.id.runnerId,
+        [LABEL_RUN]: run.runId,
+        [LABEL_EPOCH]: String(run.epoch),
+      })
+      .catch(() => []);
+    for (const c of strays)
+      if (c.id !== run.containerId) await this.docker.removeContainer(c.id).catch(() => {});
     // the volumes this process made, and any a run before a restart made (found by their labels)
     const found = await this.docker
       .listVolumes({

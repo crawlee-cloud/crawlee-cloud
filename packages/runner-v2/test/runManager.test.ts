@@ -1150,10 +1150,12 @@ describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared
     await until(() => sent.some((m) => m.type === 'decline' && m.reason === 'busy'));
     // the pull finally returns: what begin makes afterwards is removed
     release();
-    await until(
-      () => docker.volumes.size === 0 && ![...docker.containers.values()].some(() => false)
-    );
-    await new Promise((r) => setTimeout(r, 60));
+    // begin cleans up and forgets run1: epoch 2 is then no longer answered `busy` (it is out of room for run2 instead)
+    await until(() => {
+      sent.length = 0;
+      rm.onOffer(offer(withVolume({ epoch: 2 }), { epoch: 2 }));
+      return sent.some((m) => m.type === 'decline' && m.reason !== 'busy');
+    });
     expect(
       [...docker.containers.values()].filter((c) => c.req.labels[LABEL_RUN] === 'run1')
     ).toHaveLength(0);
@@ -1167,8 +1169,11 @@ describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared
     await until(() => statuses().includes('FAILED'));
     docker.startFails = null;
     rm.onRevoked('run1', 0);
-    await until(() => rm.leases().length === 0);
-    expect(docker.containers.size).toBe(0);
+    // forgotten: the same run at epoch 2 is accepted (a run still in the map answers `busy`)
+    await until(() => {
+      rm.onOffer(offer(spec({ epoch: 2 }), { epoch: 2 }));
+      return sent.some((m) => m.type === 'accept' && m.epoch === 2);
+    });
   });
 
   it('a revoke after an abort during the pull still cleans up (starting is cleared on the stop path)', async () => {
@@ -1180,7 +1185,10 @@ describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared
     await acked(rm);
     await until(() => statuses().includes('ABORTED'));
     rm.onRevoked('run1', 0);
-    await until(() => rm.leases().length === 0);
+    await until(() => {
+      rm.onOffer(offer(spec({ epoch: 2 }), { epoch: 2 }));
+      return sent.some((m) => m.type === 'accept' && m.epoch === 2);
+    });
   });
 
   it.each([
@@ -1225,6 +1233,20 @@ describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared
     };
     rm.onRevoked('run1', 0);
     await until(() => rm.leases().length === 0);
+    expect(docker.containers.size).toBe(0);
+  });
+});
+
+describe('fix round 3: a create that timed out here but succeeded on the daemon', () => {
+  it('cleanup removes a container carrying the lease labels even though its id was never seen', async () => {
+    const rm = make();
+    const create = docker.createContainer.bind(docker);
+    docker.createContainer = async (req) => {
+      await create(req); // made on the daemon, but the answer is lost
+      throw new Error('docker POST /containers/create timed out');
+    };
+    await acked(rm);
+    await until(() => statuses().includes('FAILED'));
     expect(docker.containers.size).toBe(0);
   });
 });
