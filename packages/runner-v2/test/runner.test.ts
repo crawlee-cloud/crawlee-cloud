@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -48,10 +48,25 @@ describe('enrollment', () => {
     expect(Buffer.from(api.enrolls[0].signingKey, 'base64')).toHaveLength(32);
     expect(Buffer.from(api.enrolls[0].encryptionKey, 'base64')).toHaveLength(32);
     expect((await stat(identityPath(dir))).mode & 0o777).toBe(0o600);
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
     expect(await readFile(identityPath(dir), 'utf8')).not.toContain('tok');
     const again = await loadOrEnroll(cfg());
     expect(again.runnerId).toBe('r1');
     expect(api.enrolls).toHaveLength(1);
+  });
+
+  it('writes the identity safely over a planted tmp symlink and under a loose umask', async () => {
+    const target = join(await mkdtemp(join(tmpdir(), 'elsewhere-')), 'stolen');
+    await writeFile(target, 'x', { mode: 0o644 });
+    await symlink(target, `${identityPath(dir)}.tmp`);
+    const old = process.umask(0o000);
+    try {
+      await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    } finally {
+      process.umask(old);
+    }
+    expect(await readFile(target, 'utf8')).toBe('x'); // the key never went through the link
+    expect((await stat(identityPath(dir))).mode & 0o777).toBe(0o600);
   });
 
   it('stops on a refused or redirected enrollment, a missing token, a damaged file or another API', async () => {

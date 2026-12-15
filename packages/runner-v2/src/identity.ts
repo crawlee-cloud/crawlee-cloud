@@ -11,7 +11,7 @@ import {
   sign,
   type KeyObject,
 } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CHALLENGE_CONTEXT } from '@crawlee-cloud/runner-protocol';
 import type { RunnerConfig } from './config.js';
@@ -137,8 +137,13 @@ export async function loadOrEnroll(
     enrolledAt: new Date().toISOString(),
   };
   await mkdir(cfg.dataDir, { recursive: true, mode: 0o700 });
+  await chmod(cfg.dataDir, 0o700); // mkdir's mode is masked by the umask and ignored for an existing folder
   const tmp = `${path}.tmp`;
-  await writeFile(tmp, JSON.stringify(s), { mode: 0o600 });
+  // a leftover (or planted) tmp file or symlink is removed, then created exclusively: 'wx' never follows a link,
+  // and `mode` applies only to a file this call creates, so the chmod makes 0600 certain
+  await rm(tmp, { force: true });
+  await writeFile(tmp, JSON.stringify(s), { mode: 0o600, flag: 'wx' });
+  await chmod(tmp, 0o600);
   await rename(tmp, path); // atomic: a crash never leaves half a file
   log(`enrolled as runner ${s.runnerId} in workspace ${s.workspaceId}`);
   return {
