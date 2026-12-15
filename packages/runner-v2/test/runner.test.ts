@@ -410,4 +410,53 @@ describe('review fixes', () => {
     expect(api.enrolls).toHaveLength(6); // every try sent the same token, none was spent
     expect(new Set(api.enrolls.map((e) => e.token))).toEqual(new Set(['t']));
   });
+
+  it('a lost 201 is retried with the keys saved before the token went out, and gets the same runner', async () => {
+    api.spendTokens = true;
+    const tok = cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' });
+    // the API commits the enrollment, then the answer is lost (a reset on the way back)
+    const lost = (async (u: string, init: RequestInit) => {
+      await fetch(u, init);
+      throw new Error('socket hang up');
+    }) as typeof fetch;
+    await expect(loadOrEnroll(tok, lost)).rejects.toMatchObject({ fatal: false });
+    const pending = join(dir, 'enroll-pending.json');
+    expect((await stat(pending)).mode & 0o777).toBe(0o600);
+    expect(await readFile(pending, 'utf8')).not.toContain('tok-a'); // only the token's hash
+    // the retry sends the same keys: the API replays the same runner instead of refusing the spent token
+    const id = await loadOrEnroll(tok);
+    expect(id.runnerId).toBe('r1');
+    expect(api.enrolls).toHaveLength(2);
+    expect(api.enrolls[1].signingKey).toBe(api.enrolls[0].signingKey);
+    expect(api.enrolls[1].encryptionKey).toBe(api.enrolls[0].encryptionKey);
+    await expect(stat(pending)).rejects.toMatchObject({ code: 'ENOENT' }); // the keys moved to identity.json
+    // and the identity works: it signs in
+    const c = new RunnerConnection(cfg(), id, fast);
+    const done = c.start();
+    await until(() => c.connected);
+    c.stop();
+    await done;
+  });
+
+  it('pending keys are only reused for the same token and API', async () => {
+    api.spendTokens = true;
+    const lost = (async (u: string, init: RequestInit) => {
+      await fetch(u, init);
+      throw new Error('reset');
+    }) as typeof fetch;
+    await expect(loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }), lost)).rejects.toMatchObject({
+      fatal: false,
+    });
+    // a new token: new keys (it enrolls a new runner)
+    const b = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-b' }));
+    expect(api.enrolls[1].signingKey).not.toBe(api.enrolls[0].signingKey);
+    expect(b.runnerId).toBe('r2');
+    // a damaged pending file is replaced, and the spent token with other keys is refused as before
+    await rm(identityPath(dir));
+    await writeFile(join(dir, 'enroll-pending.json'), '{broken');
+    await expect(loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }))).rejects.toMatchObject({
+      fatal: true,
+      message: expect.stringContaining('Make a new token'),
+    });
+  });
 });
