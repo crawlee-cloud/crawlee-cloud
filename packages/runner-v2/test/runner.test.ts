@@ -121,6 +121,8 @@ describe('connection', () => {
       instanceId: conn.instanceId,
       capacity: { slots: 0, memoryMb: 1024 },
       leases: [],
+      // the patterns as set on the machine, so the account can see what this runner may run
+      allowedImages: ['crawlee-cloud/actor-*'],
     });
     await until(
       () =>

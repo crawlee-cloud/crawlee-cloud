@@ -225,6 +225,8 @@ export class RunnerConnection {
           instanceId: this.instanceId,
           capacity: this.capacity(),
           leases: this.leases(),
+          // shown to the account's users so they can see what this machine may run; the API never changes it
+          allowedImages: this.cfg.allowedImages.map((p) => p.source),
         });
         return;
       case 'welcome':
