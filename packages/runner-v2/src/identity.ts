@@ -228,6 +228,8 @@ export async function markStopped(
 /**
  * The stop record, honoured only if it is well formed and names the runner saved in identity.json; anything else
  * (damaged, another runner's, no identity) is ignored and reported through `log`, so a stray file can't park a runner.
+ * A well-formed record is still honoured when identity.json exists but can't be read: the runner couldn't start
+ * anyway, and exiting would only make Docker restart it in a loop.
  */
 export async function readStopped(
   dataDir: string,
@@ -248,10 +250,11 @@ export async function readStopped(
     rec = null;
   }
   let stored: Stored | null = null;
+  let unreadable = false;
   try {
     stored = await readStored(identityPath(dataDir));
   } catch {
-    stored = null;
+    unreadable = true; // there but damaged or unreadable (a missing one reads as null)
   }
   const valid =
     rec !== null &&
@@ -259,9 +262,10 @@ export async function readStopped(
     typeof rec.at === 'string' &&
     typeof rec.apiUrl === 'string' &&
     typeof rec.runnerId === 'string' &&
-    stored !== null &&
-    rec.runnerId === stored.runnerId &&
-    rec.apiUrl === stored.apiUrl;
+    (unreadable ||
+      (stored !== null && rec.runnerId === stored.runnerId && rec.apiUrl === stored.apiUrl));
+  if (valid && unreadable)
+    log(`${identityPath(dataDir)} can't be read; honouring ${stoppedPath(dataDir)} anyway`);
   if (!valid) {
     log(
       `ignoring ${stoppedPath(dataDir)}: damaged, or not about the runner saved in ${identityPath(dataDir)}`

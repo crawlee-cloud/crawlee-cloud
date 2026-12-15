@@ -280,12 +280,36 @@ describe('review fixes', () => {
     expect(await readFile(target, 'utf8')).toBe('keep');
     api.upgradeStatus = 302;
     expect(await new RunnerConnection(cfg(), id, fast).start()).toMatchObject({ permanent: false });
-    api.upgradeStatus = 404; // a plain HTTP answer could be a proxy's: fatal, never permanent
-    expect(await new RunnerConnection(cfg(), id, fast).start()).toMatchObject({
-      fatal: true,
-      permanent: false,
-    });
-    api.upgradeStatus = null;
+    // a plain HTTP 401/404 could be a proxy's: retried slowly in the process, never an exit (Docker would loop it)
+    for (const status of [401, 404]) {
+      api.upgradeStatus = status;
+      const logs: string[] = [];
+      const c404 = new RunnerConnection(cfg(), id, {
+        ...fast,
+        backoff: { baseMs: 20, maxMs: 50, slowMs: 1500 },
+        log: (m) => logs.push(m),
+      });
+      const done404 = c404.start();
+      await until(() => logs.some((l) => l.includes('reconnecting in 2 s'))); // slowMs, not the 20 ms backoff
+      expect(logs.some((l) => l.includes(`doesn't know this runner (${status})`))).toBe(true);
+      api.upgradeStatus = null;
+      await until(() => c404.connected, 4000);
+      c404.stop();
+      expect(await done404).toBeNull();
+    }
+    // a well-formed record still parks the runner when identity.json is there but damaged
+    const parked = await mkdtemp(join(tmpdir(), 'parked-'));
+    await markStopped(parked, id, 'runner revoked');
+    await writeFile(join(parked, 'identity.json'), '{broken');
+    expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
+    await writeFile(join(parked, 'identity.json'), JSON.stringify({ v: 1 }));
+    expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
+    // but not when there is no identity at all, or when the record itself is damaged
+    await rm(join(parked, 'identity.json'));
+    expect(await readStopped(parked)).toBeNull();
+    await writeFile(join(parked, 'identity.json'), '{broken');
+    await writeFile(join(parked, 'stopped.json'), '{"reason":1}');
+    expect(await readStopped(parked)).toBeNull();
     expect(await readStopped(await mkdtemp(join(tmpdir(), 'none-')))).toBeNull();
   });
 });

@@ -34,8 +34,10 @@ One runner per machine. Add machines to add capacity: the API spreads queued run
 
 - **First start:** makes an Ed25519 signing key and an X25519 encryption key, registers the public halves with the token, and saves the identity to `/data/identity.json`. Later starts reuse it, so no new token is needed.
 - **Every connection:** signs the server's challenge (`CHALLENGE_CONTEXT` from `@crawlee-cloud/runner-protocol`, then workspace, runner and nonce), then pings every 15 s and reports metrics every 60 s.
-- **Reconnects:** backs off exponentially with jitter, up to 60 s. Honours `Retry-After` on 429 and 503. A frozen account (403 or close code 4423) is retried every 5 minutes.
-- **Stops for good, exit code 1:** if the runner is revoked (4403), its signature is refused (4401), the API no longer knows it (401/404), or Access redirects the connection.
-  It records why in `/data/stopped.json`. When Docker restarts the container, the runner reads that file, logs the reason and waits without connecting. To use the machine again, remove the volume (or `stopped.json` and `identity.json`) and enroll with a new token.
+- **Reconnects:** backs off exponentially with jitter, up to 60 s. Honours `Retry-After` on 429 and 503, kept between 1 s and 5 minutes. A frozen account (403 or close code 4423) is retried every 5 minutes.
+- **Unknown runner (HTTP 401/404 before the connection opens):** logged and retried every 5 minutes, without exiting. The answer could come from a proxy in front of the API, so the runner never stops for good on it. If the runner was removed, stop the container and enroll again with a new token.
+- **Stops for good, exit code 1:** if the API's runner endpoint closes the connection because the runner is revoked (4403) or its signature is refused (4401).
+  It records why in `/data/stopped.json`. When Docker restarts the container, the runner reads that file, logs the reason and waits without connecting. The record is honoured even if `identity.json` is later damaged. To use the machine again, remove the volume (or `stopped.json` and `identity.json`) and enroll with a new token.
+- **Access redirect:** exits with code 1 and a hint to set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`, without recording a stop.
 - **Sign-in deadline:** if the API accepts the connection but doesn't finish the sign-in within 30 s, the runner drops it and reconnects.
 - **Before enrolling:** checks that `/data` is writable, so the one-time token is never spent on keys that can't be saved.
