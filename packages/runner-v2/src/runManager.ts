@@ -1,0 +1,616 @@
+/**
+ * Runs the work the API offers. Everything is gated on the sealed job spec carried by the offer:
+ *
+ *   offer -> open + verify (pinned key) -> identity/expiry checks -> hard refusals (`checkJobSpec`, with this run's
+ *   volume prefix) -> this machine's own image allowlist -> capacity -> (local image / volumes present?) -> accept
+ *   -> `RUNNING` seq 1 -> wait for the API's ack of seq 1 -> pull -> volumes -> INPUT -> create -> start -> logs
+ *   -> exit -> cleanup -> the final status.
+ *
+ * Any failure before the accept is a `decline` with a short reason, and nothing was touched on Docker beyond reads.
+ * A failure after it (pull, create, start) is reported as `FAILED`. The container starts only once the API has
+ * acknowledged seq 1: the run's API token works only after the lease is taken, and the API may refuse the accept.
+ *
+ * The Docker create request is built from the vetted container part of the spec and settings of this runner only
+ * (memory, pids limit, labels). The spec cannot widen it.
+ */
+import { StringDecoder } from 'node:string_decoder';
+import {
+  checkJobSpec,
+  parseServerMessage,
+  pinnedRepository,
+  type JobSpecContainer,
+} from '@crawlee-cloud/runner-protocol';
+import { isAllowed } from './allowedImages.js';
+import type { RunnerConfig } from './config.js';
+import type { ContainerInfo, ContainerRequest, DockerEngine } from './docker.js';
+import type { Identity } from './identity.js';
+import { JobSpecError, openJobSpec, validateJobSpec, type JobSpec } from './jobSpec.js';
+
+export type Send = (m: Record<string, unknown>) => void;
+
+export interface RunTiming {
+  /** One "second" of a spec's timeout and of the stop grace, in ms. Tests shrink it. */
+  secondMs: number;
+  logFlushMs: number;
+  /** How long to wait for the API to acknowledge seq 1 before giving up on the run. */
+  ackTimeoutMs: number;
+  /** Pause log frames this long after the API answered `backpressure`. */
+  backpressureMs: number;
+}
+
+const DEFAULT_TIMING: RunTiming = {
+  secondMs: 1000,
+  logFlushMs: 1000,
+  ackTimeoutMs: 60_000,
+  backpressureMs: 2_000,
+};
+
+export const LABEL_RUNNER = 'crawlee-cloud.runner';
+export const LABEL_RUN = 'crawlee-cloud.run';
+export const LABEL_EPOCH = 'crawlee-cloud.epoch';
+
+/** The API's frame limit is 80 KB: stay clear of it, and of the 64 KB batch limit. */
+const MAX_FRAME_BYTES = 60_000;
+/** Log text kept while the API pushes back; the oldest goes first. */
+const MAX_LOG_BACKLOG = 1_000_000;
+const STOP_GRACE_SECS = 10;
+const MAX_INPUT_BYTES = 256 * 1024;
+
+type Status = 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'ABORTED' | 'TIMED_OUT';
+const TERMINAL = new Set<Status>(['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT']);
+
+interface Run {
+  runId: string;
+  epoch: number;
+  memoryMb: number;
+  seq: number;
+  acked: number;
+  last: { status: Status; message?: string } | null;
+  terminal: boolean;
+  /** Still holding a slot: false once the container is gone and only the final status awaits its ack. */
+  active: boolean;
+  containerId: string | null;
+  volumes: string[];
+  stopReason: 'abort' | 'timeout' | null;
+  revoked: boolean;
+  timeout: NodeJS.Timeout | null;
+  logBuf: string;
+  logTimer: NodeJS.Timeout | null;
+  ackWaiters: Array<{ seq: number; resolve: (ok: boolean) => void }>;
+}
+
+export class RunManager {
+  private readonly runs = new Map<string, Run>();
+  private draining = false;
+  private pausedUntil = 0;
+  private idleWaiters: Array<() => void> = [];
+  private readonly timing: RunTiming;
+
+  constructor(
+    private readonly cfg: RunnerConfig,
+    private readonly id: Identity,
+    private readonly docker: DockerEngine,
+    private send: Send,
+    private readonly deps: {
+      log?: (m: string) => void;
+      fetch?: typeof fetch;
+      now?: () => number;
+      timing?: Partial<RunTiming>;
+    } = {}
+  ) {
+    this.timing = { ...DEFAULT_TIMING, ...deps.timing };
+  }
+
+  private log(m: string) {
+    (this.deps.log ?? ((x) => console.log(`${new Date().toISOString()} ${x}`)))(m);
+  }
+
+  /** Replace the way frames leave (a new socket after a reconnect). */
+  setSender(send: Send): void {
+    this.send = send;
+  }
+
+  // ── what the connection reports ──
+
+  capacity(): { slots: number; memoryMb: number } {
+    let n = 0;
+    let mem = 0;
+    for (const r of this.runs.values())
+      if (r.active) {
+        n += 1;
+        mem += r.memoryMb;
+      }
+    return {
+      slots: this.draining ? 0 : Math.max(0, this.cfg.slots - n),
+      memoryMb: Math.max(0, this.cfg.memoryMb - mem),
+    };
+  }
+
+  /** Every run this machine still answers for, including one whose final status is not acknowledged yet. */
+  leases(): Array<{ runId: string; epoch: number }> {
+    return [...this.runs.values()].map((r) => ({ runId: r.runId, epoch: r.epoch }));
+  }
+
+  get activeCount(): number {
+    let n = 0;
+    for (const r of this.runs.values()) if (r.active) n += 1;
+    return n;
+  }
+
+  /** Resolves when no run is active (for `drain`). */
+  idle(): Promise<void> {
+    if (this.activeCount === 0) return Promise.resolve();
+    return new Promise((r) => this.idleWaiters.push(r));
+  }
+
+  setDraining(on: boolean): void {
+    this.draining = on;
+  }
+
+  // ── messages from the API ──
+
+  /** `m` is a raw frame; anything but a well-formed offer is declined or dropped. */
+  onOffer(m: Record<string, unknown>): void {
+    const parsed = parseServerMessage(m);
+    if (!parsed.ok || parsed.message.type !== 'offer') {
+      if (typeof m.runId === 'string' && typeof m.epoch === 'number')
+        this.decline(m.runId, m.epoch, 'bad_offer');
+      return;
+    }
+    const { runId, epoch, jobSpec } = parsed.message;
+    const have = this.runs.get(runId);
+    if (have) {
+      if (have.epoch === epoch)
+        this.resend(have); // the same offer again
+      else this.decline(runId, epoch, 'busy');
+      return;
+    }
+    const decline = (reason: string, detail?: string) => {
+      this.log(`declined run ${runId}: ${reason}${detail ? ` (${detail})` : ''}`);
+      this.decline(runId, epoch, reason);
+    };
+    if (this.draining) return decline('draining');
+    if (!jobSpec) return decline('no_spec');
+    const key = this.cfg.jobSpecSigningKey ?? this.id.jobSpecSigningKey;
+    if (!key)
+      return decline(
+        'no_signing_key',
+        "this runner was enrolled without the API's job-spec signing key; enroll it again with a new token, or set RUNNER_JOBSPEC_SIGNING_KEY"
+      );
+    let spec: JobSpec;
+    try {
+      spec = openJobSpec(jobSpec, {
+        encryptionKey: this.id.encryptionKey,
+        signingPublicKey: key,
+        runId,
+        epoch,
+      });
+    } catch (e) {
+      return decline(e instanceof JobSpecError ? e.reason : 'cannot_open');
+    }
+    const bad = validateJobSpec(
+      spec,
+      { workspaceId: this.id.workspaceId, runnerId: this.id.runnerId, runId, epoch },
+      (this.deps.now ?? Date.now)()
+    );
+    if (bad) return decline(bad);
+
+    // shape and hard refusals. The runner's own pattern list (below) is what limits the image; `checkJobSpec` is
+    // given the spec's own repository, so it only checks that the image is pinned
+    const repo = pinnedRepository(spec.container.image);
+    if (!repo) return decline('image_not_pinned');
+    const check = checkJobSpec(spec.container, [repo], { volumePrefix: volumePrefix(runId) });
+    if (!check.ok || !check.vetted) return decline('refused', check.refusals.join(','));
+    if (
+      !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
+      !isAllowed(repo, this.cfg.allowedImages)
+    )
+      return decline('image_not_allowed');
+
+    const cap = this.capacity();
+    if (cap.slots < 1) return decline('no_slot');
+    if (spec.memoryMb > cap.memoryMb) return decline('no_memory');
+
+    // reserve now: everything above is synchronous, so two offers cannot both take the last slot
+    const run: Run = {
+      runId,
+      epoch,
+      memoryMb: spec.memoryMb,
+      seq: 0,
+      acked: 0,
+      last: null,
+      terminal: false,
+      active: true,
+      containerId: null,
+      volumes: [],
+      stopReason: null,
+      revoked: false,
+      timeout: null,
+      logBuf: '',
+      logTimer: null,
+      ackWaiters: [],
+    };
+    this.runs.set(runId, run);
+    void this.begin(run, spec, check.vetted).catch((e: unknown) => {
+      this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`);
+      void this.finishFailed(run, 'the runner hit an unexpected error');
+    });
+  }
+
+  onAck(runId: string, seq: number): void {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    run.acked = Math.max(run.acked, seq);
+    run.ackWaiters = run.ackWaiters.filter((w) => {
+      if (w.seq > run.acked) return true;
+      w.resolve(true);
+      return false;
+    });
+    if (run.terminal && run.acked >= run.seq) this.forget(run);
+  }
+
+  onAbort(runId: string, epoch: number): void {
+    const run = this.runs.get(runId);
+    if (!run || run.epoch !== epoch || !run.active) return;
+    void this.stopRun(run, 'abort');
+  }
+
+  /** The API no longer holds this lease: stop the container at once and report nothing. */
+  onRevoked(runId: string, epoch: number): void {
+    const run = this.runs.get(runId);
+    if (!run || (epoch !== 0 && epoch !== run.epoch)) return;
+    run.revoked = true;
+    for (const w of run.ackWaiters.splice(0)) w.resolve(false);
+    if (!run.active) return this.forget(run);
+    if (run.containerId) void this.docker.killContainer(run.containerId).catch(() => {});
+  }
+
+  onBackpressure(): void {
+    this.pausedUntil = Date.now() + this.timing.backpressureMs;
+  }
+
+  /** After a reconnect: say again where every run stands (the API ignores a seq it has already seen). */
+  resync(): void {
+    for (const run of this.runs.values()) this.resend(run);
+  }
+
+  /** The API refused everything about this socket's runs, or the process is ending: nothing to do but let go. */
+  dispose(): void {
+    for (const run of this.runs.values()) {
+      if (run.timeout) clearTimeout(run.timeout);
+      if (run.logTimer) clearTimeout(run.logTimer);
+    }
+  }
+
+  // ── restart recovery ──
+
+  /**
+   * Containers this runner started before a restart are still running (or finished) on Docker. Take them back so
+   * they are listed as leases in `hello`: the API keeps those it knows and revokes the rest (which then get killed).
+   * Not covered: output written while the runner was down is read again from the restart on, not from the gap; and
+   * the memory they hold is not counted until they finish (it is not in the container's labels).
+   */
+  async recover(): Promise<number> {
+    const found = await this.docker.listContainers({ [LABEL_RUNNER]: this.id.runnerId });
+    let n = 0;
+    for (const c of found) {
+      const runId = c.labels[LABEL_RUN];
+      const epoch = Number(c.labels[LABEL_EPOCH]);
+      if (!runId || !Number.isInteger(epoch) || this.runs.has(runId)) continue;
+      n += 1;
+      // an earlier seq may already be acknowledged: continue above any the earlier process can have used
+      const run: Run = {
+        runId,
+        epoch,
+        memoryMb: 0,
+        seq: Math.floor((this.deps.now ?? Date.now)() / 1000),
+        acked: 0,
+        last: null,
+        terminal: false,
+        active: true,
+        containerId: c.id,
+        volumes: [],
+        stopReason: null,
+        revoked: false,
+        timeout: null,
+        logBuf: '',
+        logTimer: null,
+        ackWaiters: [],
+      };
+      this.runs.set(runId, run);
+      this.log(`recovered run ${runId} (container ${c.running ? 'running' : 'finished'})`);
+      this.report(run, 'RUNNING');
+      void this.supervise(run, c).catch((e: unknown) =>
+        this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`)
+      );
+    }
+    return n;
+  }
+
+  // ── the run itself ──
+
+  private async begin(run: Run, spec: JobSpec, vetted: JobSpecContainer): Promise<void> {
+    const { runId, epoch } = run;
+    const local = spec.image.source === 'local';
+    const imageId = spec.image.digest;
+    const mounts = vetted.mounts ?? [];
+    const names = mounts.flatMap((m) => (m.type === 'volume' && m.source ? [m.source] : []));
+
+    // checks that can still turn the offer down: nothing has been created yet
+    if (local) {
+      const have = await this.docker.inspectImage(imageId);
+      if (!have || have.id !== imageId) return this.refuse(run, 'image_not_present');
+    }
+    for (const v of names)
+      if (await this.docker.volumeExists(v)) return this.refuse(run, 'volume_exists');
+    if (run.revoked) return this.forget(run);
+
+    this.send({ type: 'accept', runId, epoch });
+    this.report(run, 'RUNNING');
+    if (!(await this.waitAck(run, 1))) {
+      this.log(`run ${runId}: no acknowledgement of the lease; giving it up`);
+      return this.forget(run);
+    }
+
+    const fail = (m: string) => this.finishFailed(run, m);
+    try {
+      let image = imageId;
+      if (!local) {
+        await this.docker.pullImage(vetted.image);
+        const digest = spec.image.digest;
+        const got = await this.docker.inspectImage(vetted.image);
+        if (!got || !got.repoDigests.some((d) => d.endsWith(`@${digest}`)))
+          return await fail('the pulled image does not match the digest in the spec');
+        image = vetted.image;
+      }
+      for (const v of names) {
+        await this.docker.createVolume(v, this.labels(run));
+        run.volumes.push(v);
+      }
+      await this.putInput(spec);
+      const req: ContainerRequest = {
+        name: `ccrun-${runId}-${epoch}`,
+        image,
+        env: spec.env,
+        labels: this.labels(run),
+        memoryMb: spec.memoryMb,
+        pidsLimit: this.cfg.pidsLimit,
+        networkMode: vetted.networkMode,
+        pidMode: vetted.pidMode,
+        ipcMode: vetted.ipcMode,
+        mounts,
+        securityOpt: vetted.securityOpt ?? ['no-new-privileges'],
+      };
+      run.containerId = await this.docker.createContainer(req);
+      if (run.revoked) return await this.cleanup(run);
+      await this.docker.startContainer(run.containerId);
+    } catch (e) {
+      return await fail(
+        `could not start: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
+      );
+    }
+    if (spec.timeoutSecs) {
+      run.timeout = setTimeout(
+        () => void this.stopRun(run, 'timeout'),
+        spec.timeoutSecs * this.timing.secondMs
+      );
+    }
+    const info = await this.docker.inspectContainer(run.containerId);
+    await this.supervise(run, info);
+  }
+
+  /** Follow the logs, wait for the exit, clean up, report the outcome. */
+  private async supervise(run: Run, info: ContainerInfo | null): Promise<void> {
+    const id = run.containerId;
+    if (!id) return;
+    const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+    const logs = this.docker
+      .followLogs(id, (stream, data) => this.addLog(run, decoders[stream].write(data)))
+      .catch((e: unknown) => this.log(`run ${run.runId}: log stream ended: ${String(e)}`));
+    let code: number;
+    try {
+      code = await this.docker.waitContainer(id);
+    } catch {
+      code = info?.exitCode ?? -1;
+    }
+    await logs;
+    this.addLog(run, decoders.stdout.end() + decoders.stderr.end());
+    await this.flushLogs(run);
+    const after = await this.docker.inspectContainer(id).catch(() => null);
+    await this.cleanup(run);
+    if (run.revoked) return this.forget(run);
+    if (run.stopReason === 'timeout') return this.finish(run, 'TIMED_OUT', 'the run timed out');
+    if (run.stopReason === 'abort') return this.finish(run, 'ABORTED');
+    if (code === 0) return this.finish(run, 'SUCCEEDED');
+    this.finish(
+      run,
+      'FAILED',
+      after?.oomKilled
+        ? 'the container ran out of memory'
+        : `the container exited with code ${code}`
+    );
+  }
+
+  private async stopRun(run: Run, reason: 'abort' | 'timeout'): Promise<void> {
+    if (run.stopReason || !run.active) return;
+    run.stopReason = reason;
+    if (run.timeout) clearTimeout(run.timeout);
+    if (!run.containerId) return; // not started: `begin` sees the flag at its next step
+    try {
+      await this.docker.stopContainer(run.containerId, STOP_GRACE_SECS);
+    } catch {
+      await this.docker.killContainer(run.containerId).catch(() => {});
+    }
+  }
+
+  private async putInput(spec: JobSpec): Promise<void> {
+    if (!spec.input) return;
+    const store = spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID;
+    const token = spec.env.APIFY_TOKEN;
+    const base = spec.env.APIFY_API_BASE_URL?.replace(/\/+$/, '') ?? this.cfg.apiUrl;
+    if (!store || !token) throw new Error('the spec has an input but no key-value store or token');
+    const body =
+      spec.input.encoding === 'base64'
+        ? Buffer.from(spec.input.value, 'base64')
+        : Buffer.from(spec.input.value, 'utf8');
+    if (body.length > MAX_INPUT_BYTES) throw new Error('the input is too large');
+    const res = await (this.deps.fetch ?? fetch)(
+      `${base}/v2/key-value-stores/${encodeURIComponent(store)}/records/INPUT`,
+      {
+        method: 'PUT',
+        headers: {
+          ...this.cfg.accessHeaders,
+          authorization: `Bearer ${token}`,
+          'content-type': spec.input.contentType,
+        },
+        body,
+        redirect: 'error',
+        signal: AbortSignal.timeout(30_000),
+      }
+    );
+    if (!res.ok) throw new Error(`storing the input failed (HTTP ${res.status})`);
+  }
+
+  private labels(run: Run): Record<string, string> {
+    return {
+      [LABEL_RUNNER]: this.id.runnerId,
+      [LABEL_RUN]: run.runId,
+      [LABEL_EPOCH]: String(run.epoch),
+    };
+  }
+
+  private async cleanup(run: Run): Promise<void> {
+    if (run.timeout) clearTimeout(run.timeout);
+    if (run.containerId)
+      await this.docker.removeContainer(run.containerId).catch((e: unknown) => {
+        this.log(`run ${run.runId}: could not remove the container: ${String(e)}`);
+      });
+    for (const v of run.volumes.splice(0))
+      await this.docker.removeVolume(v).catch((e: unknown) => {
+        this.log(`run ${run.runId}: could not remove volume ${v}: ${String(e)}`);
+      });
+  }
+
+  // ── reporting ──
+
+  private decline(runId: string, epoch: number, reason: string): void {
+    this.send({ type: 'decline', runId, epoch, reason });
+  }
+
+  /** Declines a run that already reserved a slot, before the accept. */
+  private refuse(run: Run, reason: string): void {
+    this.log(`declined run ${run.runId}: ${reason}`);
+    this.decline(run.runId, run.epoch, reason);
+    this.forget(run);
+  }
+
+  private report(run: Run, status: Status, message?: string): void {
+    run.seq += 1;
+    run.last = { status, ...(message ? { message } : {}) };
+    this.resend(run);
+  }
+
+  private resend(run: Run): void {
+    if (!run.last) return;
+    this.send({
+      type: 'run_status',
+      runId: run.runId,
+      epoch: run.epoch,
+      seq: run.seq,
+      status: run.last.status,
+      ...(run.last.message ? { statusMessage: run.last.message.slice(0, 1000) } : {}),
+    });
+  }
+
+  private finish(run: Run, status: Status, message?: string): void {
+    if (run.revoked) return this.forget(run);
+    run.active = false;
+    run.terminal = TERMINAL.has(status);
+    this.report(run, status, message);
+    this.notifyIdle();
+  }
+
+  private async finishFailed(run: Run, message: string): Promise<void> {
+    if (!run.active || run.terminal) return;
+    await this.flushLogs(run);
+    await this.cleanup(run);
+    this.finish(run, 'FAILED', message);
+  }
+
+  private forget(run: Run): void {
+    if (run.timeout) clearTimeout(run.timeout);
+    if (run.logTimer) clearTimeout(run.logTimer);
+    run.active = false;
+    this.runs.delete(run.runId);
+    this.notifyIdle();
+  }
+
+  private notifyIdle(): void {
+    if (this.activeCount > 0) return;
+    for (const r of this.idleWaiters.splice(0)) r();
+  }
+
+  private waitAck(run: Run, seq: number): Promise<boolean> {
+    if (run.acked >= seq) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const t = setTimeout(() => {
+        run.ackWaiters = run.ackWaiters.filter((w) => w.resolve !== done);
+        resolve(false);
+      }, this.timing.ackTimeoutMs);
+      const done = (ok: boolean) => {
+        clearTimeout(t);
+        resolve(ok);
+      };
+      run.ackWaiters.push({ seq, resolve: done });
+    });
+  }
+
+  // ── logs ──
+
+  private addLog(run: Run, text: string): void {
+    if (!text) return;
+    run.logBuf += text;
+    if (run.logBuf.length > MAX_LOG_BACKLOG) {
+      run.logBuf = `[runner: log output dropped]\n${run.logBuf.slice(-MAX_LOG_BACKLOG / 2)}`;
+    }
+    if (!run.logTimer)
+      run.logTimer = setTimeout(() => {
+        run.logTimer = null;
+        void this.flushLogs(run);
+      }, this.timing.logFlushMs);
+  }
+
+  private async flushLogs(run: Run): Promise<void> {
+    if (run.logTimer) {
+      clearTimeout(run.logTimer);
+      run.logTimer = null;
+    }
+    if (Date.now() < this.pausedUntil && run.active) {
+      run.logTimer = setTimeout(() => {
+        run.logTimer = null;
+        void this.flushLogs(run);
+      }, this.pausedUntil - Date.now());
+      return;
+    }
+    while (run.logBuf) {
+      const data = takeFrame(run.logBuf);
+      run.logBuf = run.logBuf.slice(data.length);
+      this.send({ type: 'log', runId: run.runId, epoch: run.epoch, data });
+    }
+  }
+}
+
+/** This run's volume names must start with this (see `checkJobSpec`). */
+export function volumePrefix(runId: string): string {
+  return `ccrun-${runId}-`;
+}
+
+/** The longest prefix of `s` whose frame stays under the size limit (JSON escapes can grow the text). */
+function takeFrame(s: string): string {
+  let n = Math.min(s.length, 16_000);
+  for (;;) {
+    const cut = s.slice(0, n);
+    if (Buffer.byteLength(JSON.stringify(cut)) <= MAX_FRAME_BYTES || n <= 1) return cut;
+    n = Math.floor(n / 2);
+  }
+}
