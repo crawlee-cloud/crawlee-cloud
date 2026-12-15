@@ -19,6 +19,8 @@ export interface ContainerRequest {
   labels: Record<string, string>;
   memoryMb: number;
   pidsLimit: number;
+  /** CPUs the container may use (fractions allowed); unset: no limit. */
+  cpus?: number;
   networkMode?: 'bridge' | 'none';
   pidMode?: '';
   ipcMode?: '' | 'private' | 'none';
@@ -38,6 +40,8 @@ export interface ContainerInfo {
   name: string;
   labels: Record<string, string>;
   running: boolean;
+  /** False for a container that was created and never started (it reports exit code 0 all the same). */
+  started: boolean;
   exitCode: number | null;
   oomKilled: boolean;
 }
@@ -51,6 +55,8 @@ export interface DockerEngine {
   /** True when a volume of this name already exists. */
   volumeExists(name: string): Promise<boolean>;
   createVolume(name: string, labels: Record<string, string>): Promise<void>;
+  /** Names of the volumes carrying every given label. */
+  listVolumes(labels: Record<string, string>): Promise<string[]>;
   removeVolume(name: string): Promise<void>;
   createContainer(req: ContainerRequest): Promise<string>;
   startContainer(id: string): Promise<void>;
@@ -213,6 +219,13 @@ export class SocketDocker implements DockerEngine {
     await this.ok('POST', '/volumes/create', { Name: name, Labels: labels });
   }
 
+  async listVolumes(labels: Record<string, string>): Promise<string[]> {
+    const filters = JSON.stringify({ label: Object.entries(labels).map(([k, v]) => `${k}=${v}`) });
+    const r = await this.ok('GET', `/volumes?filters=${encodeURIComponent(filters)}`);
+    const j = JSON.parse(r.body.toString()) as { Volumes?: Array<{ Name: string }> | null };
+    return (j.Volumes ?? []).map((v) => v.Name);
+  }
+
   async removeVolume(name: string): Promise<void> {
     await this.ok(
       'DELETE',
@@ -234,6 +247,9 @@ export class SocketDocker implements DockerEngine {
         // no swap beyond the memory limit: a run can't quietly use more than it was given
         MemorySwap: req.memoryMb * 1024 * 1024,
         PidsLimit: req.pidsLimit,
+        ...(req.cpus ? { NanoCpus: Math.round(req.cpus * 1e9) } : {}),
+        // the daemon keeps a container's output on disk: bound it, a chatty Actor must not fill the machine
+        LogConfig: { Type: 'json-file', Config: { 'max-size': '10m', 'max-file': '2' } },
         CapDrop: ['ALL'],
         // runner-owned: no-new-privileges is always set, whatever the spec lists (the root fs stays writable: Actors write outside their volumes)
         SecurityOpt: Array.from(new Set(['no-new-privileges', ...(req.securityOpt ?? [])])),
@@ -289,6 +305,8 @@ export class SocketDocker implements DockerEngine {
       name: j.Name.replace(/^\//, ''),
       labels: j.Config?.Labels ?? {},
       running: j.State.Running,
+      // a container that was created and never started reports exit code 0, which is not an outcome
+      started: !!j.State.StartedAt && !j.State.StartedAt.startsWith('0001-'),
       exitCode: j.State.Running ? null : j.State.ExitCode,
       oomKilled: !!j.State.OOMKilled,
     };
@@ -352,7 +370,7 @@ interface InspectJson {
   Id: string;
   Name: string;
   Config?: { Labels?: Record<string, string> };
-  State: { Running: boolean; ExitCode: number; OOMKilled?: boolean };
+  State: { Running: boolean; ExitCode: number; OOMKilled?: boolean; StartedAt?: string };
 }
 
 function errorText(r: Reply): string {

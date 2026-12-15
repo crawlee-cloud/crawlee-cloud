@@ -123,6 +123,56 @@ it('always sets no-new-privileges, even when the spec lists no security options'
   expect(body.HostConfig.Privileged).toBe(false);
 });
 
+it('caps the container log, and the cpu share when one is given', async () => {
+  answer = (_q, res) =>
+    res.writeHead(201, { 'content-type': 'application/json' }).end('{"Id":"abc"}');
+  const base = {
+    name: 'rv2-z',
+    image: 'repo@sha256:' + 'a'.repeat(64),
+    env: {},
+    labels: {},
+    memoryMb: 128,
+    pidsLimit: 50,
+    mounts: [],
+  };
+  await docker().createContainer({ ...base, cpus: 1.5 });
+  const withCpu = JSON.parse(seen[seen.length - 1].body);
+  expect(withCpu.HostConfig.LogConfig).toEqual({
+    Type: 'json-file',
+    Config: { 'max-size': '10m', 'max-file': '2' },
+  });
+  expect(withCpu.HostConfig.NanoCpus).toBe(1_500_000_000);
+  await docker().createContainer(base);
+  expect(JSON.parse(seen[seen.length - 1].body).HostConfig.NanoCpus).toBeUndefined();
+});
+
+it('tells a container that was created and never started from one that ran', async () => {
+  const j = (started: string) =>
+    JSON.stringify({
+      Id: 'abc',
+      Name: '/x',
+      Config: { Labels: {} },
+      State: { Running: false, ExitCode: 0, Status: 'created', StartedAt: started },
+    });
+  answer = (_q, res) => res.writeHead(200).end(j('0001-01-01T00:00:00Z'));
+  expect(await docker().inspectContainer('abc')).toMatchObject({
+    running: false,
+    started: false,
+    exitCode: 0,
+  });
+  answer = (_q, res) => res.writeHead(200).end(j('2026-12-01T10:00:00.5Z'));
+  expect((await docker().inspectContainer('abc'))?.started).toBe(true);
+});
+
+it('lists volumes by label', async () => {
+  answer = (_q, res) =>
+    res.writeHead(200).end(JSON.stringify({ Volumes: [{ Name: 'a' }, { Name: 'b' }] }));
+  expect(await docker().listVolumes({ x: '1' })).toEqual(['a', 'b']);
+  expect(decodeURIComponent(seen[0].url)).toBe('/volumes?filters={"label":["x=1"]}');
+  answer = (_q, res) => res.writeHead(200).end('{"Volumes":null}');
+  expect(await docker().listVolumes({ x: '1' })).toEqual([]);
+});
+
 it('splits the multiplexed log stream across chunk boundaries', () => {
   const out: string[] = [];
   const d = new LogDemux((s, b) => out.push(`${s}:${b.toString()}`));

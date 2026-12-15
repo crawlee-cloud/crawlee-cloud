@@ -23,6 +23,9 @@ import { retryAfterMs } from './retryAfter.js';
 
 export { retryAfterMs };
 
+/** Log frames wait while this much is queued on the socket. */
+const CONGESTED_BYTES = 256 * 1024;
+
 /**
  * `permanent`: the API's runner endpoint itself refused this runner over the WebSocket (4403 revoked, 4401 signature
  * refused). Plain HTTP answers before the upgrade (401/404) could come from a proxy in front, so they are never permanent.
@@ -75,6 +78,11 @@ export class RunnerConnection {
     // `resync` after the next welcome repeats the statuses
     deps.runs?.setSender((m) => {
       if (this.ws && this.connected) this.send(this.ws, m);
+    });
+    // log output waits while the socket is down or has a lot queued (the API closes a socket that floods it)
+    deps.runs?.setLink({
+      connected: () => this.connected && this.ws?.readyState === WebSocket.OPEN,
+      congested: () => (this.ws?.bufferedAmount ?? 0) > CONGESTED_BYTES,
     });
   }
 
@@ -239,12 +247,13 @@ export class RunnerConnection {
           }, this.deps.pingMs ?? PING_INTERVAL_MS)
         );
         this.timers.push(
-          setInterval(
-            () =>
-              this.send(ws, { type: 'metrics', capacity: this.capacity(), leases: this.leases() }),
-            this.deps.metricsMs ?? METRICS_INTERVAL_MS
-          )
+          setInterval(() => {
+            this.send(ws, { type: 'metrics', capacity: this.capacity(), leases: this.leases() });
+            // a metrics frame that went out renews the leases it lists (see the README: lease deadline)
+            if (ws.readyState === WebSocket.OPEN) this.deps.runs?.renewed();
+          }, this.deps.metricsMs ?? METRICS_INTERVAL_MS)
         );
+        this.deps.runs?.renewed(); // the API took the hello: it holds our leases
         this.deps.runs?.resync();
         return;
       case 'offer':

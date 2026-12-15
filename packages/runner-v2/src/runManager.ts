@@ -20,7 +20,7 @@ import {
   pinnedRepository,
   type JobSpecContainer,
 } from '@crawlee-cloud/runner-protocol';
-import { isAllowed } from './allowedImages.js';
+import { hasRegistryHost, isAllowed } from './allowedImages.js';
 import type { RunnerConfig } from './config.js';
 import type { ContainerInfo, ContainerRequest, DockerEngine } from './docker.js';
 import type { Identity } from './identity.js';
@@ -36,13 +36,24 @@ export interface RunTiming {
   ackTimeoutMs: number;
   /** Pause log frames this long after the API answered `backpressure`. */
   backpressureMs: number;
+  /** How often the lease deadline of every run is checked. */
+  watchdogMs: number;
+  /** Time past a run's lease TTL before the runner stops hearing-less runs. Defaults to the config's setting. */
+  leaseGraceMs: number;
+  /** The runner-wide log budget: this many frames at once, then one per `logRefillMs`. */
+  logBurst: number;
+  logRefillMs: number;
 }
 
-const DEFAULT_TIMING: RunTiming = {
+const DEFAULT_TIMING: Omit<RunTiming, 'leaseGraceMs'> = {
   secondMs: 1000,
   logFlushMs: 1000,
   ackTimeoutMs: 60_000,
   backpressureMs: 2_000,
+  watchdogMs: 30_000,
+  // the API allows 200 frames at once, then 50 a second, on a socket; stay well under it (hello, metrics, status)
+  logBurst: 40,
+  logRefillMs: 50,
 };
 
 export const LABEL_RUNNER = 'crawlee-cloud.runner';
@@ -56,6 +67,17 @@ const MAX_FRAME_BYTES = 60_000;
 const MAX_LOG_BACKLOG = 1_000_000;
 const STOP_GRACE_SECS = 10;
 const MAX_INPUT_BYTES = 256 * 1024;
+/** The longest delay a timer holds (2^31-1 ms); a longer run timeout re-arms for the rest. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+const DROP_MARK = '[runner: log output dropped]\n';
+/** The lease TTL assumed for a run found again after a restart (the API's default). */
+const DEFAULT_LEASE_TTL_MS = 180_000;
+
+/** What the runner knows of its socket: log output waits while it is down or backed up. */
+export interface Link {
+  connected: () => boolean;
+  congested: () => boolean;
+}
 
 type Status = 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'ABORTED' | 'TIMED_OUT';
 const TERMINAL = new Set<Status>(['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT']);
@@ -77,6 +99,10 @@ interface Run {
   timeout: NodeJS.Timeout | null;
   logBuf: string;
   logTimer: NodeJS.Timeout | null;
+  leaseTtlMs: number;
+  /** When the API last heard from this runner (a hello or metrics frame that went out). */
+  lastRenewal: number;
+  cleaning: Promise<void> | null;
   ackWaiters: Array<{ seq: number; resolve: (ok: boolean) => void }>;
 }
 
@@ -86,6 +112,10 @@ export class RunManager {
   private pausedUntil = 0;
   private idleWaiters: Array<() => void> = [];
   private readonly timing: RunTiming;
+  private link: Link = { connected: () => true, congested: () => false };
+  private tokens: number;
+  private tokensAt = Date.now();
+  private watchdog: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly cfg: RunnerConfig,
@@ -99,7 +129,12 @@ export class RunManager {
       timing?: Partial<RunTiming>;
     } = {}
   ) {
-    this.timing = { ...DEFAULT_TIMING, ...deps.timing };
+    this.timing = {
+      ...DEFAULT_TIMING,
+      leaseGraceMs: cfg.leaseGraceSecs * 1000,
+      ...deps.timing,
+    };
+    this.tokens = this.timing.logBurst;
   }
 
   private log(m: string) {
@@ -111,9 +146,29 @@ export class RunManager {
     this.send = send;
   }
 
+  /** The connection tells the manager when the socket is up and how backed up it is. */
+  setLink(link: Link): void {
+    this.link = link;
+  }
+
+  /** The API has just heard from this runner (a hello or metrics frame went out): every lease is renewed. */
+  renewed(): void {
+    const now = Date.now();
+    for (const r of this.runs.values()) r.lastRenewal = now;
+  }
+
   // ── what the connection reports ──
 
+  /**
+   * The runner's whole capacity, not what is free: the API counts the runs it has leased itself, and a number that
+   * also dropped for every run would be subtracted twice. 0 slots while draining.
+   */
   capacity(): { slots: number; memoryMb: number } {
+    return { slots: this.draining ? 0 : this.cfg.slots, memoryMb: this.cfg.memoryMb };
+  }
+
+  /** What is still free, checked locally against each offer. */
+  private free(): { slots: number; memoryMb: number } {
     let n = 0;
     let mem = 0;
     for (const r of this.runs.values())
@@ -122,7 +177,7 @@ export class RunManager {
         mem += r.memoryMb;
       }
     return {
-      slots: this.draining ? 0 : Math.max(0, this.cfg.slots - n),
+      slots: Math.max(0, this.cfg.slots - n),
       memoryMb: Math.max(0, this.cfg.memoryMb - mem),
     };
   }
@@ -158,7 +213,7 @@ export class RunManager {
         this.decline(m.runId, m.epoch, 'bad_offer');
       return;
     }
-    const { runId, epoch, jobSpec } = parsed.message;
+    const { runId, epoch, jobSpec, leaseTtlMs } = parsed.message;
     const have = this.runs.get(runId);
     if (have) {
       if (have.epoch === epoch)
@@ -207,8 +262,15 @@ export class RunManager {
       !isAllowed(repo, this.cfg.allowedImages)
     )
       return decline('image_not_allowed');
+    // an image that is pulled must name its registry: a host-less name would come from Docker Hub, whatever the
+    // owner's pattern for local images says
+    if (
+      spec.image.source === 'registry' &&
+      (!hasRegistryHost(spec.image.ref) || !hasRegistryHost(repo))
+    )
+      return decline('image_not_allowed', 'a pulled image must name its registry host');
 
-    const cap = this.capacity();
+    const cap = this.free();
     if (cap.slots < 1) return decline('no_slot');
     if (spec.memoryMb > cap.memoryMb) return decline('no_memory');
 
@@ -229,9 +291,13 @@ export class RunManager {
       timeout: null,
       logBuf: '',
       logTimer: null,
+      leaseTtlMs: leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
+      lastRenewal: Date.now(),
+      cleaning: null,
       ackWaiters: [],
     };
     this.runs.set(runId, run);
+    this.ensureWatchdog();
     void this.begin(run, spec, check.vetted).catch((e: unknown) => {
       this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`);
       void this.finishFailed(run, 'the runner hit an unexpected error');
@@ -247,7 +313,8 @@ export class RunManager {
       w.resolve(true);
       return false;
     });
-    if (run.terminal && run.acked >= run.seq) this.forget(run);
+    // the final status is in: now the container and volumes can go (they were kept so a restart could report it)
+    if (run.terminal && run.acked >= run.seq) void this.cleanup(run).then(() => this.forget(run));
   }
 
   onAbort(runId: string, epoch: number): void {
@@ -262,8 +329,9 @@ export class RunManager {
     if (!run || (epoch !== 0 && epoch !== run.epoch)) return;
     run.revoked = true;
     for (const w of run.ackWaiters.splice(0)) w.resolve(false);
-    if (!run.active || !run.containerId) return this.forget(run);
-    if (run.containerId) void this.docker.killContainer(run.containerId).catch(() => {});
+    // a forced removal stops a running container, and also takes one that was created but not started yet
+    if (!run.containerId && !run.volumes.length && run.active) return this.forget(run);
+    void this.cleanup(run).then(() => this.forget(run));
   }
 
   onBackpressure(): void {
@@ -277,6 +345,8 @@ export class RunManager {
 
   /** The API refused everything about this socket's runs, or the process is ending: nothing to do but let go. */
   dispose(): void {
+    if (this.watchdog) clearInterval(this.watchdog);
+    this.watchdog = null;
     for (const run of this.runs.values()) {
       if (run.timeout) clearTimeout(run.timeout);
       if (run.logTimer) clearTimeout(run.logTimer);
@@ -302,6 +372,10 @@ export class RunManager {
       await this.cleanup(run);
       this.forget(run);
     }
+    const left = await this.docker
+      .listVolumes({ [LABEL_RUNNER]: this.id.runnerId })
+      .catch(() => []);
+    for (const v of left) await this.docker.removeVolume(v).catch(() => {});
     return found.length;
   }
 
@@ -338,12 +412,23 @@ export class RunManager {
         timeout: null,
         logBuf: '',
         logTimer: null,
+        leaseTtlMs: DEFAULT_LEASE_TTL_MS,
+        lastRenewal: Date.now(),
+        cleaning: null,
         ackWaiters: [],
       };
       this.runs.set(runId, run);
-      this.log(`recovered run ${runId} (container ${c.running ? 'running' : 'finished'})`);
+      this.ensureWatchdog();
+      this.log(
+        `recovered run ${runId} (container ${!c.started ? 'never started' : c.running ? 'running' : 'finished'})`
+      );
       this.report(run, 'RUNNING');
-      void this.supervise(run, c).catch((e: unknown) =>
+      // created and never started: Docker reports exit code 0 for it, which is not an outcome
+      if (!c.started) {
+        void this.finishFailed(run, 'the container never started (the runner stopped first)');
+        continue;
+      }
+      void this.supervise(run, c, true).catch((e: unknown) =>
         this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`)
       );
     }
@@ -377,19 +462,33 @@ export class RunManager {
 
     this.send({ type: 'accept', runId, epoch });
     this.report(run, 'RUNNING');
-    if (!(await this.waitAck(run, 1))) {
+    // the timeout runs from the accept: time spent waiting for the ack or pulling counts against it
+    if (spec.timeoutSecs)
+      this.armTimeout(run, Date.now() + spec.timeoutSecs * this.timing.secondMs);
+    const acked = await this.waitAck(run, 1);
+
+    const fail = (m: string) => this.finishFailed(run, m);
+    // checked after every wait below: a lease revoked, or an abort or timeout, that came in meanwhile. Whatever
+    // exists by now is removed; a revoked run is forgotten without a word, a stopped one reports how it ended.
+    const gone = async (): Promise<boolean> => {
+      if (run.revoked) {
+        await this.cleanup(run);
+        this.forget(run);
+        return true;
+      }
+      if (run.stopReason) {
+        await this.cleanup(run);
+        if (run.stopReason === 'timeout') this.finish(run, 'TIMED_OUT', 'the run timed out');
+        else this.finish(run, 'ABORTED');
+        return true;
+      }
+      return false;
+    };
+    if (!acked && !run.revoked && !run.stopReason) {
       this.log(`run ${runId}: no acknowledgement of the lease; giving it up`);
       return this.forget(run);
     }
-
-    const fail = (m: string) => this.finishFailed(run, m);
-    // a lease revoked while the steps below run: whatever exists by now is removed and the run forgotten
-    const gone = async (): Promise<boolean> => {
-      if (!run.revoked) return false;
-      await this.cleanup(run);
-      this.forget(run);
-      return true;
-    };
+    if (await gone()) return;
     try {
       let image = imageId;
       if (!local) {
@@ -415,6 +514,7 @@ export class RunManager {
         env: spec.env,
         labels: this.labels(run),
         memoryMb: spec.memoryMb,
+        cpus: Math.max(0.05, (this.cfg.cpus * spec.memoryMb) / this.cfg.memoryMb),
         pidsLimit: this.cfg.pidsLimit,
         networkMode: vetted.networkMode,
         pidMode: vetted.pidMode,
@@ -425,42 +525,69 @@ export class RunManager {
       run.containerId = await this.docker.createContainer(req);
       if (await gone()) return;
       await this.docker.startContainer(run.containerId);
+      // revoked while it started: remove it. Stopped while it started: the stop found a container that was not
+      // running yet and did nothing, so stop it now.
+      if (run.revoked && (await gone())) return;
+      if (run.stopReason) await this.docker.killContainer(run.containerId).catch(() => {});
     } catch (e) {
       if (await gone()) return;
       return await fail(
         `could not start: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
       );
     }
-    if (spec.timeoutSecs) {
-      run.timeout = setTimeout(
-        () => void this.stopRun(run, 'timeout'),
-        spec.timeoutSecs * this.timing.secondMs
-      );
-    }
     const info = await this.docker.inspectContainer(run.containerId);
     await this.supervise(run, info);
   }
 
-  /** Follow the logs, wait for the exit, clean up, report the outcome. */
-  private async supervise(run: Run, info: ContainerInfo | null): Promise<void> {
+  /** Stop the run when `deadline` (epoch ms) comes; a timer holds at most 24.8 days, so a longer wait re-arms. */
+  private armTimeout(run: Run, deadline: number): void {
+    const left = deadline - Date.now();
+    if (left <= 0) return void this.stopRun(run, 'timeout');
+    run.timeout = setTimeout(() => this.armTimeout(run, deadline), Math.min(left, MAX_TIMER_MS));
+    run.timeout.unref?.();
+  }
+
+  /**
+   * Follow the logs, wait for the exit, report the outcome. The container and volumes stay until the API has
+   * acknowledged that final status (`onAck`): a restart before then finds the container and reports it again.
+   * `recovered`: logs are followed from now on only, and a container that already exited is not replayed.
+   */
+  private async supervise(run: Run, info: ContainerInfo | null, recovered = false): Promise<void> {
     const id = run.containerId;
     if (!id) return;
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
-    const logs = this.docker
-      .followLogs(id, (stream, data) => this.addLog(run, decoders[stream].write(data)))
-      .catch((e: unknown) => this.log(`run ${run.runId}: log stream ended: ${String(e)}`));
+    const since = recovered ? Math.floor((this.deps.now ?? Date.now)() / 1000) : undefined;
+    const logs =
+      recovered && info && !info.running
+        ? Promise.resolve()
+        : this.docker
+            .followLogs(id, (stream, data) => this.addLog(run, decoders[stream].write(data)), since)
+            .catch((e: unknown) => this.log(`run ${run.runId}: log stream ended: ${String(e)}`));
     let code: number;
-    try {
-      code = await this.docker.waitContainer(id);
-    } catch {
-      code = info?.exitCode ?? -1;
+    for (;;) {
+      try {
+        code = await this.docker.waitContainer(id);
+        break;
+      } catch {
+        // a failed wait says nothing about the run: look again, and wait again while it still runs
+        const now = await this.docker.inspectContainer(id).catch(() => null);
+        if (now?.running && !run.revoked) {
+          await sleep(this.timing.logFlushMs);
+          continue;
+        }
+        code = now?.exitCode ?? info?.exitCode ?? -1;
+        break;
+      }
     }
     await logs;
     this.addLog(run, decoders.stdout.end() + decoders.stderr.end());
-    await this.flushLogs(run);
+    await this.flushLogs(run, true);
     const after = await this.docker.inspectContainer(id).catch(() => null);
-    await this.cleanup(run);
-    if (run.revoked) return this.forget(run);
+    if (run.revoked) {
+      await this.cleanup(run);
+      return this.forget(run);
+    }
+    if (run.timeout) clearTimeout(run.timeout);
     if (run.stopReason === 'timeout') return this.finish(run, 'TIMED_OUT', 'the run timed out');
     if (run.stopReason === 'abort') return this.finish(run, 'ABORTED');
     if (code === 0) return this.finish(run, 'SUCCEEDED');
@@ -477,7 +604,11 @@ export class RunManager {
     if (run.stopReason || !run.active) return;
     run.stopReason = reason;
     if (run.timeout) clearTimeout(run.timeout);
-    if (!run.containerId) return; // not started: `begin` sees the flag at its next step
+    if (!run.containerId) {
+      // not created yet: let `begin` stop waiting for the ack and see the flag at once
+      for (const w of run.ackWaiters.splice(0)) w.resolve(true);
+      return;
+    }
     try {
       await this.docker.stopContainer(run.containerId, STOP_GRACE_SECS);
     } catch {
@@ -524,13 +655,27 @@ export class RunManager {
     };
   }
 
-  private async cleanup(run: Run): Promise<void> {
+  /** Remove the container and every volume of the run (once, however many callers ask). */
+  private cleanup(run: Run): Promise<void> {
+    run.cleaning ??= this.doCleanup(run);
+    return run.cleaning;
+  }
+
+  private async doCleanup(run: Run): Promise<void> {
     if (run.timeout) clearTimeout(run.timeout);
     if (run.containerId)
       await this.docker.removeContainer(run.containerId).catch((e: unknown) => {
         this.log(`run ${run.runId}: could not remove the container: ${String(e)}`);
       });
-    for (const v of run.volumes.splice(0))
+    // the volumes this process made, and any a run before a restart made (found by their labels)
+    const found = await this.docker
+      .listVolumes({
+        [LABEL_RUNNER]: this.id.runnerId,
+        [LABEL_RUN]: run.runId,
+        [LABEL_EPOCH]: String(run.epoch),
+      })
+      .catch(() => [] as string[]);
+    for (const v of new Set([...run.volumes.splice(0), ...found]))
       await this.docker.removeVolume(v).catch((e: unknown) => {
         this.log(`run ${run.runId}: could not remove volume ${v}: ${String(e)}`);
       });
@@ -577,7 +722,7 @@ export class RunManager {
 
   private async finishFailed(run: Run, message: string): Promise<void> {
     if (!run.active || run.terminal) return;
-    await this.flushLogs(run);
+    await this.flushLogs(run, true);
     await this.cleanup(run);
     this.finish(run, 'FAILED', message);
   }
@@ -587,7 +732,33 @@ export class RunManager {
     if (run.logTimer) clearTimeout(run.logTimer);
     run.active = false;
     if (this.runs.get(run.runId) === run) this.runs.delete(run.runId);
+    if (!this.runs.size && this.watchdog) {
+      clearInterval(this.watchdog);
+      this.watchdog = null;
+    }
     this.notifyIdle();
+  }
+
+  // ── the lease deadline ──
+
+  private ensureWatchdog(): void {
+    if (this.watchdog) return;
+    this.watchdog = setInterval(() => this.checkLeases(), this.timing.watchdogMs);
+    this.watchdog.unref?.();
+  }
+
+  /**
+   * A run the API has not heard about for its lease time plus a grace is one the API has by now given up on and
+   * may have handed to someone else (it revokes after a short grace). Stop it here too, and say nothing.
+   */
+  private checkLeases(): void {
+    const now = Date.now();
+    for (const run of [...this.runs.values()]) {
+      if (run.revoked || now - run.lastRenewal <= run.leaseTtlMs + this.timing.leaseGraceMs)
+        continue;
+      this.log(`run ${run.runId}: the API has not renewed the lease; stopping it`);
+      this.onRevoked(run.runId, 0);
+    }
   }
 
   private notifyIdle(): void {
@@ -616,34 +787,73 @@ export class RunManager {
     if (!text) return;
     run.logBuf += text;
     if (run.logBuf.length > MAX_LOG_BACKLOG) {
-      run.logBuf = `[runner: log output dropped]\n${run.logBuf.slice(-MAX_LOG_BACKLOG / 2)}`;
+      // keep the newest half, behind one marker (never two in a row)
+      const body = run.logBuf.startsWith(DROP_MARK)
+        ? run.logBuf.slice(DROP_MARK.length)
+        : run.logBuf;
+      run.logBuf = DROP_MARK + body.slice(-MAX_LOG_BACKLOG / 2);
     }
-    if (!run.logTimer)
-      run.logTimer = setTimeout(() => {
-        run.logTimer = null;
-        void this.flushLogs(run);
-      }, this.timing.logFlushMs);
+    if (run.logBuf.length >= MAX_FRAME_BYTES) return void this.flushLogs(run);
+    this.armLog(run, this.timing.logFlushMs);
   }
 
-  private async flushLogs(run: Run): Promise<void> {
+  private armLog(run: Run, ms: number): void {
+    if (run.logTimer) return;
+    run.logTimer = setTimeout(
+      () => {
+        run.logTimer = null;
+        void this.flushLogs(run);
+      },
+      Math.max(1, ms)
+    );
+  }
+
+  /** One token of the runner-wide log budget (the API closes a socket that sends too many frames). */
+  private takeToken(): boolean {
+    const now = Date.now();
+    const { logBurst, logRefillMs } = this.timing;
+    this.tokens = Math.min(logBurst, this.tokens + (now - this.tokensAt) / logRefillMs);
+    this.tokensAt = now;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+
+  /**
+   * Send what is buffered, a frame at a time, while the budget, the socket and the API allow. Otherwise the output
+   * waits (it is bounded: see `addLog`). `final`: the run has ended, so wait for the budget rather than leave, but
+   * give up the rest if the socket is down (its output cannot be sent; the API shows what arrived).
+   */
+  private async flushLogs(run: Run, final = false): Promise<void> {
     if (run.logTimer) {
       clearTimeout(run.logTimer);
       run.logTimer = null;
     }
-    if (Date.now() < this.pausedUntil && run.active) {
-      run.logTimer = setTimeout(() => {
-        run.logTimer = null;
-        void this.flushLogs(run);
-      }, this.pausedUntil - Date.now());
-      return;
-    }
     while (run.logBuf) {
+      if (final) {
+        if (!this.link.connected()) {
+          run.logBuf = '';
+          return;
+        }
+      } else if (Date.now() < this.pausedUntil) {
+        return this.armLog(run, this.pausedUntil - Date.now());
+      } else if (!this.link.connected() || this.link.congested()) {
+        return this.armLog(run, this.timing.logFlushMs);
+      }
+      if (!this.takeToken()) {
+        const wait = Math.ceil((1 - this.tokens) * this.timing.logRefillMs);
+        if (!final) return this.armLog(run, wait);
+        await sleep(wait);
+        continue;
+      }
       const data = takeFrame(run.logBuf);
       run.logBuf = run.logBuf.slice(data.length);
       this.send({ type: 'log', runId: run.runId, epoch: run.epoch, data });
     }
   }
 }
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** This run's volume names must start with this (see `checkJobSpec`). */
 export function volumePrefix(runId: string): string {
@@ -652,11 +862,14 @@ export function volumePrefix(runId: string): string {
 
 /** The longest prefix of `s` whose frame stays under the size limit (JSON escapes can grow the text). */
 function takeFrame(s: string): string {
-  let n = Math.min(s.length, 16_000);
+  let n = Math.min(s.length, 58_000);
   for (;;) {
-    const cut = s.slice(0, n);
+    let cut = s.slice(0, n);
+    // never cut a surrogate pair in two
+    const last = cut.charCodeAt(cut.length - 1);
+    if (cut.length > 1 && last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
     if (Buffer.byteLength(JSON.stringify(cut)) <= MAX_FRAME_BYTES || n <= 1) return cut;
-    n = Math.floor(n / 2);
+    n = Math.floor(n * 0.7);
   }
 }
 

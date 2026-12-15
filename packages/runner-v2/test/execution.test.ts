@@ -46,6 +46,12 @@ it('reports real capacity and leases, runs an offered run and reports it done', 
     log: () => {},
     timing: { logFlushMs: 10 },
   });
+  let renewals = 0;
+  const renewed = runs.renewed.bind(runs);
+  runs.renewed = () => {
+    renewals += 1;
+    renewed();
+  };
   const conn = new RunnerConnection(cfg, id, { log: () => {}, metricsMs: 40, runs });
   void conn.start();
   await until(() => api.frames.some((f) => f.type === 'hello'));
@@ -86,15 +92,16 @@ it('reports real capacity and leases, runs an offered run and reports it done', 
   expect(docker.calls).toEqual([]); // not before the ack
   sock.send(JSON.stringify({ type: 'ack', runId: 'run9', seq: 1 }));
   await until(() => docker.calls.some((c) => c.startsWith('startContainer')));
-  // metrics now list the lease and the reduced capacity
+  // metrics list the lease, and the total capacity (the API subtracts its own leases)
   await until(() =>
     api.frames.some(
       (f) =>
         f.type === 'metrics' &&
         JSON.stringify(f.leases) === '[{"runId":"run9","epoch":2}]' &&
-        JSON.stringify(f.capacity) === '{"slots":2,"memoryMb":1024}'
+        JSON.stringify(f.capacity) === '{"slots":3,"memoryMb":2048}'
     )
   );
+  expect(renewals).toBeGreaterThanOrEqual(2); // the welcome, then each metrics frame that went out
   docker.emit(docker.first, 'stdout', 'hi\n');
   await until(() => api.frames.some((f) => f.type === 'log' && f.data === 'hi\n'));
   docker.finish(docker.first, 0);

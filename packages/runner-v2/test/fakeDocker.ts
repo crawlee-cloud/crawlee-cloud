@@ -10,6 +10,8 @@ import type {
 interface FakeContainer {
   id: string;
   req: ContainerRequest;
+  /** False for a container that was created and never started. */
+  started: boolean;
   running: boolean;
   exitCode: number | null;
   oomKilled: boolean;
@@ -69,6 +71,7 @@ export class FakeDocker implements DockerEngine {
     this.containers.set(id, {
       id,
       req,
+      started: false,
       running: false,
       exitCode: null,
       oomKilled: false,
@@ -82,26 +85,32 @@ export class FakeDocker implements DockerEngine {
   startContainer(id: string): Promise<void> {
     this.log(`startContainer ${id}`);
     if (this.startFails) return Promise.reject(new Error(this.startFails));
-    const c = this.get(id);
+    const c = this.containers.get(id);
+    if (!c) return Promise.reject(new Error(`404 no such container ${id}`));
+    c.started = true;
     c.running = true;
     if (this.autoExit !== null) setTimeout(() => this.finish(id, this.autoExit), 1);
     return Promise.resolve();
   }
 
+  // as on the real daemon, stopping or killing a container that never started changes nothing (304 / 409)
   stopContainer(id: string, graceSecs: number): Promise<void> {
     this.log(`stopContainer ${id} ${graceSecs}`);
-    this.finish(id, 143);
+    if (this.containers.get(id)?.started) this.finish(id, 143);
     return Promise.resolve();
   }
   killContainer(id: string): Promise<void> {
     this.log(`killContainer ${id}`);
-    this.finish(id, 137);
+    if (this.containers.get(id)?.started) this.finish(id, 137);
     return Promise.resolve();
   }
 
   waitContainer(id: string): Promise<number> {
-    const c = this.get(id);
+    const c = this.containers.get(id);
+    if (!c) return Promise.reject(new Error(`404 no such container ${id}`));
     if (c.exitCode !== null) return Promise.resolve(c.exitCode);
+    // the real daemon answers a wait on a created container at once, with 0
+    if (!c.started) return Promise.resolve(0);
     return new Promise((r) => c.waiters.push(r));
   }
 
@@ -112,11 +121,19 @@ export class FakeDocker implements DockerEngine {
 
   removeContainer(id: string): Promise<void> {
     this.log(`removeContainer ${id}`);
+    if (this.containers.get(id)?.running) this.finish(id, 137); // a forced removal kills it
     this.containers.delete(id);
     return Promise.resolve();
   }
 
-  followLogs(id: string, onChunk: (s: LogStream, d: Buffer) => void): Promise<void> {
+  /** The `since` of every followLogs call. */
+  sinces: Array<number | undefined> = [];
+  followLogs(
+    id: string,
+    onChunk: (s: LogStream, d: Buffer) => void,
+    since?: number
+  ): Promise<void> {
+    this.sinces.push(since);
     const c = this.get(id);
     for (const [s, d] of c.backlog) onChunk(s, d);
     c.backlog = [];
@@ -129,6 +146,14 @@ export class FakeDocker implements DockerEngine {
       [...this.containers.values()]
         .filter((c) => Object.entries(labels).every(([k, v]) => c.req.labels[k] === v))
         .map((c) => this.info(c))
+    );
+  }
+
+  listVolumes(labels: Record<string, string>): Promise<string[]> {
+    return Promise.resolve(
+      [...this.volumes.entries()]
+        .filter(([, l]) => Object.entries(labels).every(([k, v]) => l[k] === v))
+        .map(([n]) => n)
     );
   }
 
@@ -169,7 +194,9 @@ export class FakeDocker implements DockerEngine {
       name: c.req.name,
       labels: c.req.labels,
       running: c.running,
-      exitCode: c.exitCode,
+      started: c.started,
+      // a created container reports exit code 0, as the daemon does
+      exitCode: c.exitCode ?? (c.running ? null : 0),
       oomKilled: c.oomKilled,
     };
   }

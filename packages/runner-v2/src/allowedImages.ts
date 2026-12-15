@@ -3,6 +3,11 @@
  * pattern is matched against the image's repository, without its tag or digest, so `ghcr.io/acme/*` allows
  * `ghcr.io/acme/scraper:1.0` and `ghcr.io/acme/scraper@sha256:...`. `*` matches any characters, `/` included.
  * Registry paths and local names (`crawlee-cloud/actor-*`, images built on this machine) work the same way.
+ *
+ * A pattern does not decide where an image comes from, the spec's `image.source` does, and the two must agree: an
+ * image to be pulled (`registry`) must name a registry host (its first path component has a `.` or a `:`, or is
+ * `localhost`). A host-less name such as `crawlee-cloud/actor-x` is a local image only; it would otherwise be
+ * pulled from Docker Hub, which the owner never listed.
  */
 export interface ImagePattern {
   source: string;
@@ -41,3 +46,12 @@ export function isAllowed(ref: string, patterns: ImagePattern[]): boolean {
 }
 
 const escape = (s: string) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+
+/** True when the first path component of the repository is a registry host (`ghcr.io`, `reg:5000`, `localhost`). */
+export function hasRegistryHost(ref: string): boolean {
+  const repo = repositoryOf(ref);
+  const slash = repo.indexOf('/');
+  if (slash < 1) return false;
+  const first = repo.slice(0, slash);
+  return first === 'localhost' || first.includes('.') || first.includes(':');
+}

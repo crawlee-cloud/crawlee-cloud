@@ -4,6 +4,20 @@ import { ConfigError, loadConfig } from '../src/config.js';
 
 const base = { RUNNER_API_URL: 'https://api.example.com', RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*' };
 
+describe('config: limits', () => {
+  it('has a lease grace of 15 minutes and a cpu count of this machine, both settable', () => {
+    const c = loadConfig(base);
+    expect(c.leaseGraceSecs).toBe(900);
+    expect(c.cpus).toBeGreaterThan(0);
+    const d = loadConfig({ ...base, RUNNER_LEASE_GRACE_SECS: '60', RUNNER_CPUS: '2.5' });
+    expect(d).toMatchObject({ leaseGraceSecs: 60, cpus: 2.5 });
+    expect(() => loadConfig({ ...base, RUNNER_CPUS: '0' })).toThrow(/RUNNER_CPUS/);
+    expect(() => loadConfig({ ...base, RUNNER_LEASE_GRACE_SECS: '-1' })).toThrow(
+      /RUNNER_LEASE_GRACE_SECS/
+    );
+  });
+});
+
 describe('config', () => {
   it('needs an API URL, defaults to /data and needs no Access headers', () => {
     expect(() => loadConfig({ RUNNER_ALLOWED_IMAGES: 'x/*' })).toThrow(
