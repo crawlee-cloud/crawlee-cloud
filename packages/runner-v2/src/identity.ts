@@ -76,11 +76,19 @@ export async function loadOrEnroll(
         `${path} belongs to ${stored.apiUrl}, not ${cfg.apiUrl}. Use another data volume, or remove it to enroll again.`,
         true
       );
+    // every field present but a key that doesn't load (or isn't Ed25519) is damaged too, not a raw stack trace
+    let signingKey: KeyObject;
+    try {
+      signingKey = createPrivateKey(stored.signingKeyPem);
+    } catch {
+      throw damagedError(path);
+    }
+    if (signingKey.asymmetricKeyType !== 'ed25519') throw damagedError(path);
     return {
       apiUrl: stored.apiUrl,
       workspaceId: stored.workspaceId,
       runnerId: stored.runnerId,
-      signingKey: createPrivateKey(stored.signingKeyPem),
+      signingKey,
       enrolledAt: stored.enrolledAt,
     };
   }
@@ -158,6 +166,9 @@ export async function loadOrEnroll(
   };
 }
 
+const damagedError = (path: string) =>
+  new EnrollError(`${path} is damaged. Remove it and enroll again with a new token.`, true);
+
 async function readStored(path: string): Promise<Stored | null> {
   let text: string;
   try {
@@ -183,7 +194,7 @@ async function readStored(path: string): Promise<Stored | null> {
     !s.encryptionKeyPem ||
     !s.enrolledAt
   )
-    throw new EnrollError(`${path} is damaged. Remove it and enroll again with a new token.`, true);
+    throw damagedError(path);
   return s as Stored;
 }
 

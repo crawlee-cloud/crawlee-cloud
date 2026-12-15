@@ -96,6 +96,15 @@ describe('enrollment', () => {
     await expect(loadOrEnroll({ ...cfg(), apiUrl: 'https://api.example.com' })).rejects.toThrow(
       /belongs to/
     );
+    // every field present but a key that doesn't load, or isn't Ed25519: the same "damaged" error, no stack trace
+    const good = JSON.parse(await readFile(identityPath(dir), 'utf8')) as Record<string, string>;
+    for (const signingKeyPem of ['not a key', good.encryptionKeyPem]) {
+      await writeFile(identityPath(dir), JSON.stringify({ ...good, signingKeyPem }));
+      await expect(loadOrEnroll(cfg())).rejects.toMatchObject({
+        fatal: true,
+        message: expect.stringContaining('is damaged'),
+      });
+    }
     await writeFile(identityPath(dir), '{"v":1}');
     await expect(loadOrEnroll(cfg())).rejects.toBeInstanceOf(EnrollError);
   });
