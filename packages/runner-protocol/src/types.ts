@@ -376,9 +376,20 @@ export interface Observations {
 
 // ── Effects (output) ───────────────────────────────────────────────────────
 
+/** A job spec sealed to one runner (see the runner-v2 README, "Job spec envelope"). All fields base64. */
+export interface SealedJobSpec {
+  v: 1;
+  /** Ephemeral X25519 public key (32 bytes). */
+  epk: string;
+  /** AES-GCM nonce (12 bytes). */
+  iv: string;
+  /** Ciphertext with the 16-byte tag appended. */
+  ct: string;
+}
+
 /** Messages the control plane sends to a runner. */
 export type ServerMessage =
-  | { type: 'offer'; runId: string; epoch: number; leaseTtlMs: number }
+  | { type: 'offer'; runId: string; epoch: number; leaseTtlMs: number; jobSpec?: SealedJobSpec }
   | { type: 'lease_revoked'; runId: string; epoch: number; reason: string }
   | { type: 'abort'; runId: string; epoch: number; reason: 'user' | 'timeout' }
   | { type: 'ack'; runId: string; seq: number }

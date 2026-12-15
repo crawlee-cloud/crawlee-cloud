@@ -4,7 +4,7 @@
  * and the runner agree on them, and so they can be tested without Docker.
  */
 import { UPDATE_HEALTH_DEADLINE_MS } from './constants.js';
-import type { ServerMessage } from './types.js';
+import type { SealedJobSpec, ServerMessage } from './types.js';
 import { MAX_ID_LENGTH } from './validate.js';
 
 // ── Job spec hard refusals ─────────────────────────────────────────────────
@@ -275,6 +275,22 @@ const positive: FieldCheck = (v) => typeof v === 'number' && Number.isSafeIntege
 /** `lease_revoked` echoes the epoch a runner claimed, which may be 0. */
 const nonNegative: FieldCheck = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
+/** Longest sealed job spec the runner will look at (base64 chars). */
+export const MAX_JOB_SPEC_CT_LENGTH = 1_000_000;
+const b64 =
+  (max: number): FieldCheck =>
+  (v) =>
+    typeof v === 'string' && v.length > 0 && v.length <= max && /^[A-Za-z0-9+/_-]+={0,2}$/.test(v);
+
+/** The sealed job spec on an offer; only the four known fields are copied. */
+function parseJobSpecEnvelope(v: unknown): SealedJobSpec | null {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  if (o.v !== 1) return null;
+  if (!b64(64)(o.epk) || !b64(32)(o.iv) || !b64(MAX_JOB_SPEC_CT_LENGTH)(o.ct)) return null;
+  return { v: 1, epk: o.epk as string, iv: o.iv as string, ct: o.ct as string };
+}
+
 const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, FieldCheck>> = {
   offer: { runId: id, epoch: positive, leaseTtlMs: positive },
   lease_revoked: { runId: id, epoch: nonNegative, reason: text },
@@ -316,6 +332,11 @@ export function parseServerMessage(
   for (const [field, check] of Object.entries(fields)) {
     if (!check(o[field])) return { ok: false, error: `${type}: invalid field "${field}"` };
     out[field] = o[field];
+  }
+  if (type === 'offer' && o.jobSpec !== undefined) {
+    const env = parseJobSpecEnvelope(o.jobSpec);
+    if (!env) return { ok: false, error: 'offer: invalid field "jobSpec"' };
+    out.jobSpec = env;
   }
   // Only the known fields are copied: extra fields never reach the runner.
   return { ok: true, message: out as unknown as ServerMessage };
