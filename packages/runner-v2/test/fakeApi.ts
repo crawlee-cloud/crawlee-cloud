@@ -19,11 +19,16 @@ export interface FakeApi {
   enrollRetryAfter: string | null;
   /** Stop answering pings, like a half-open connection whose replies never arrive. */
   mute: boolean;
+  /** Tokens work once, as on the real API; a spent one sent again with the same keys gets the same runner. */
+  spendTokens: boolean;
+  /** How many more enrollments to commit and then answer by dropping the connection (a lost 201). */
+  dropAnswers: number;
   close(): Promise<void>;
 }
 
 export async function startFakeApi(): Promise<FakeApi> {
   const keys = new Map<string, Buffer>();
+  const spent = new Map<string, { runnerId: string; signingKey: string; encryptionKey: string }>();
   const api: FakeApi = {
     url: '',
     enrolls: [],
@@ -35,6 +40,8 @@ export async function startFakeApi(): Promise<FakeApi> {
     enrollError: { message: 'token used' },
     enrollRetryAfter: null,
     mute: false,
+    spendTokens: false,
+    dropAnswers: 0,
     close: async () => {},
   };
   const server: Server = createServer((req, res) => {
@@ -53,8 +60,33 @@ export async function startFakeApi(): Promise<FakeApi> {
             .end(JSON.stringify({ error: api.enrollError }));
           return;
         }
+        const used = api.spendTokens ? spent.get(body.token) : undefined;
+        if (used) {
+          const same =
+            used.signingKey === body.signingKey && used.encryptionKey === body.encryptionKey;
+          if (same)
+            res
+              .writeHead(201, { 'content-type': 'application/json' })
+              .end(JSON.stringify({ data: { workspaceId: 'ws_test', runnerId: used.runnerId } }));
+          else
+            res
+              .writeHead(401, { 'content-type': 'application/json' })
+              .end(JSON.stringify({ error: { message: 'token used' } }));
+          return;
+        }
         const runnerId = `r${api.enrolls.length}`;
         keys.set(runnerId, Buffer.from(body.signingKey, 'base64'));
+        if (api.spendTokens)
+          spent.set(body.token, {
+            runnerId,
+            signingKey: body.signingKey,
+            encryptionKey: body.encryptionKey,
+          });
+        if (api.dropAnswers > 0) {
+          api.dropAnswers -= 1;
+          req.socket.destroy(); // committed, but the 201 never reaches the runner
+          return;
+        }
         res
           .writeHead(201, { 'content-type': 'application/json' })
           .end(JSON.stringify({ data: { workspaceId: 'ws_test', runnerId } }));
