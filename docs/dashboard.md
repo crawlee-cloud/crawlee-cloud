@@ -8,7 +8,7 @@ The Crawlee Cloud Dashboard provides a web interface for managing Actors and mon
 http://localhost:3001
 ```
 
-In the Docker Compose stack the dashboard listens on port 3001 (set via `PORT=3001` in `docker-compose.yml`). When run locally with `npm run dev` it uses Next.js's default port 3000.
+The dashboard listens on port 3001 both locally (`npm run dev`) and in the Docker Compose stack.
 
 ## Features
 
