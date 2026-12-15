@@ -23,7 +23,10 @@ export function retryAfterMs(value: string | undefined, now = Date.now()): numbe
   return Number.isNaN(at) ? null : Math.max(0, at - now);
 }
 
-/** `permanent`: the API refused this runner itself (revoked, removed, key mismatch); a restart can't help. */
+/**
+ * `permanent`: the API's runner endpoint itself refused this runner over the WebSocket (4403 revoked, 4401 signature
+ * refused). Plain HTTP answers before the upgrade (401/404) could come from a proxy in front, so they are never permanent.
+ */
 export type Stop = { fatal: true; reason: string; permanent: boolean };
 
 export interface ConnectionDeps {
@@ -104,7 +107,6 @@ export class RunnerConnection {
     this.ws = ws;
     let retryMs: number | null = null;
     let fatal: string | null = null;
-    let permanent = false;
 
     // ws's handshakeTimeout ends at the upgrade: a server that then never sends a challenge or a welcome would leave
     // the runner waiting forever, so the whole sign-in gets its own deadline (cleared on welcome)
@@ -120,12 +122,13 @@ export class RunnerConnection {
       const ra = retryAfterMs(res.headers['retry-after']);
       if (s >= 300 && s < 400)
         fatal = `the API redirected the connection (${s}). Behind Cloudflare Access, set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.`;
-      else if (s === 401 || s === 404) {
+      else if (s === 401 || s === 404)
         fatal = `the API doesn't know this runner (${s}); it may have been removed. Enroll again with a new token.`;
-        permanent = true;
-      } else if (s === 403)
+      else if (s === 403)
         retryMs = this.backoffCfg.slowMs; // account frozen, closed or suspended
-      else if (ra !== null) retryMs = ra;
+      // honoured, but never below the normal first delay (no hot loop) nor above the slow retry (no stall)
+      else if (ra !== null && ra > 0)
+        retryMs = Math.min(Math.max(ra, this.backoffCfg.baseMs), this.backoffCfg.slowMs);
       this.log(`connection refused: HTTP ${s}`);
       res.resume();
       ws.terminate();
@@ -146,7 +149,7 @@ export class RunnerConnection {
         return this.done({
           fatal: true,
           reason: why,
-          permanent: permanent || FATAL_CLOSES.has(code),
+          permanent: fatal === null && FATAL_CLOSES.has(code),
         });
       }
       if (this.stopped) return this.done(null);

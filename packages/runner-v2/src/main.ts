@@ -11,7 +11,7 @@ async function main(): Promise<number> {
   log(
     `runner starting: API ${cfg.apiUrl}, ${cfg.allowedImages.length} allowed image pattern(s), ${cfg.memoryMb} MB`
   );
-  const stopped = await readStopped(cfg.dataDir);
+  const stopped = await readStopped(cfg.dataDir, log);
   if (stopped) {
     // exiting would only make Docker restart it in a loop: wait quietly until the container is stopped
     log(
@@ -32,7 +32,7 @@ async function main(): Promise<number> {
       const conn = new RunnerConnection(cfg, id, { log });
       for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => conn.stop());
       const end = await conn.start();
-      if (end?.permanent) await markStopped(cfg.dataDir, end.reason);
+      if (end?.permanent) await markStopped(cfg.dataDir, id, end.reason);
       return end ? 1 : 0;
     } catch (err) {
       if (err instanceof EnrollError && !err.fatal) {
