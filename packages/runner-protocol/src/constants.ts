@@ -49,3 +49,10 @@ export const KEY_SWAP_WINDOW_MS = 10 * 60_000;
 
 /** Runner-side: a new runner image must be healthy within this time or it is rolled back. */
 export const UPDATE_HEALTH_DEADLINE_MS = 5 * 60_000;
+
+/**
+ * Signing context of the connection challenge: a runner signs
+ * `${CHALLENGE_CONTEXT}\n${workspaceId}\n${runnerId}\n${nonce}` with its Ed25519 key, and the server verifies it.
+ * The context keeps a signature made for this protocol from being valid anywhere else.
+ */
+export const CHALLENGE_CONTEXT = 'crawlee-cloud-runner-v2';

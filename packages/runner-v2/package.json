@@ -1,0 +1,40 @@
+{
+  "name": "@crawlee-cloud/runner-v2",
+  "private": true,
+  "version": "1.7.0",
+  "description": "Runner for the runner protocol v2: enrolls with a one-time token, keeps one signed outbound WebSocket. This first version takes no runs.",
+  "type": "module",
+  "main": "./dist/main.js",
+  "bin": {
+    "crawlee-cloud-runner": "./dist/main.js"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist coverage",
+    "lint": "eslint src test",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "start": "node dist/main.js",
+    "prepack": "npm run clean && npm run build"
+  },
+  "dependencies": {
+    "@crawlee-cloud/runner-protocol": "*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.12",
+    "@vitest/coverage-v8": "^4.1.12"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+/** Entry point: read the settings, enroll once (or load the saved identity), then stay connected until stopped. */
+import { ConfigError, loadConfig } from './config.js';
+import { RunnerConnection } from './connection.js';
+import { EnrollError, loadOrEnroll, markStopped, readStopped, stoppedPath } from './identity.js';
+
+const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
+
+async function main(): Promise<number> {
+  const cfg = loadConfig();
+  log(
+    `runner starting: API ${cfg.apiUrl}, ${cfg.allowedImages.length} allowed image pattern(s), ${cfg.memoryMb} MB`
+  );
+  const stopped = await readStopped(cfg.dataDir);
+  if (stopped) {
+    // exiting would only make Docker restart it in a loop: wait quietly until the container is stopped
+    log(
+      `not connecting: stopped for good on ${stopped.at}: ${stopped.reason}. To use this machine again, remove ${stoppedPath(cfg.dataDir)} and the identity next to it (or the whole volume), then enroll with a new token.`
+    );
+    // a pending promise alone doesn't keep Node alive: without the timer the process would exit 0 at once
+    const keepAlive = setInterval(() => {}, 60 * 60_000);
+    await new Promise<void>((r) => {
+      for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => r());
+    });
+    clearInterval(keepAlive);
+    return 0;
+  }
+  let delay = 5_000;
+  for (;;) {
+    try {
+      const id = await loadOrEnroll(cfg, fetch, log);
+      const conn = new RunnerConnection(cfg, id, { log });
+      for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => conn.stop());
+      const end = await conn.start();
+      if (end?.permanent) await markStopped(cfg.dataDir, end.reason);
+      return end ? 1 : 0;
+    } catch (err) {
+      if (err instanceof EnrollError && !err.fatal) {
+        log(`${err.message}; retrying in ${delay / 1000} s`);
+        await new Promise((r) => setTimeout(r, delay));
+        delay = Math.min(delay * 2, 60_000);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+main().then(
+  (code) => process.exit(code),
+  (err: unknown) => {
+    log(
+      err instanceof ConfigError || err instanceof EnrollError
+        ? err.message
+        : `fatal: ${(err as Error).stack ?? String(err)}`
+    );
+    process.exit(1);
+  }
+);
