@@ -4,8 +4,9 @@
  * then `ping` every PING_INTERVAL_MS and `metrics` every METRICS_INTERVAL_MS. The API spreads queued runs over every
  * connected runner with free slots and memory (one VPS or many), so each machine reports its own capacity.
  *
- * This first version runs nothing: it reports `slots: 0`, so the scheduler never offers it a run, and it declines any
- * offer that arrives anyway. A socket with no frame from the API (pongs included) for three ping intervals is dropped
+ * Without a run manager (`RUNNER_SLOTS` 0, the default) this runs nothing: it reports `slots: 0`, so the scheduler
+ * never offers it a run, and it declines any offer that arrives anyway. With one, capacity and leases are the run
+ * manager's, offers go to it, and so do acks, aborts, revoked leases and drains. A socket with no frame from the API (pongs included) for three ping intervals is dropped
  * and reconnected, since a half-open connection would otherwise look alive. Reconnects back off with jitter; 429/503
  * honour Retry-After; a revoked runner or a bad key
  * (4401, 4403) stops it for good, since retrying can't help. HTTP 401/404 before the upgrade is retried slowly in the
@@ -16,6 +17,7 @@ import { METRICS_INTERVAL_MS, PING_INTERVAL_MS } from '@crawlee-cloud/runner-pro
 import WebSocket from 'ws';
 import type { RunnerConfig } from './config.js';
 import { signChallenge, type Identity } from './identity.js';
+import type { RunManager } from './runManager.js';
 
 import { retryAfterMs } from './retryAfter.js';
 
@@ -38,6 +40,8 @@ export interface ConnectionDeps {
   silenceMs?: number;
   pingMs?: number;
   metricsMs?: number;
+  /** Executes runs; absent when this runner takes none. */
+  runs?: RunManager;
 }
 
 const FATAL_CLOSES = new Map([
@@ -67,6 +71,11 @@ export class RunnerConnection {
     private readonly deps: ConnectionDeps = {}
   ) {
     this.finished = new Promise((r) => (this.done = r));
+    // frames from runs go out on whichever socket is signed in now; while there is none they are dropped, and
+    // `resync` after the next welcome repeats the statuses
+    deps.runs?.setSender((m) => {
+      if (this.ws && this.connected) this.send(this.ws, m);
+    });
   }
 
   private get log() {
@@ -95,7 +104,11 @@ export class RunnerConnection {
   }
 
   private capacity() {
-    return { slots: 0, memoryMb: this.cfg.memoryMb };
+    return this.deps.runs?.capacity() ?? { slots: 0, memoryMb: this.cfg.memoryMb };
+  }
+
+  private leases() {
+    return this.deps.runs?.leases() ?? [];
   }
 
   private open(): void {
@@ -203,7 +216,7 @@ export class RunnerConnection {
           signature: signChallenge(this.id, m.nonce),
           instanceId: this.instanceId,
           capacity: this.capacity(),
-          leases: [],
+          leases: this.leases(),
         });
         return;
       case 'welcome':
@@ -227,26 +240,52 @@ export class RunnerConnection {
         );
         this.timers.push(
           setInterval(
-            () => this.send(ws, { type: 'metrics', capacity: this.capacity(), leases: [] }),
+            () =>
+              this.send(ws, { type: 'metrics', capacity: this.capacity(), leases: this.leases() }),
             this.deps.metricsMs ?? METRICS_INTERVAL_MS
           )
         );
+        this.deps.runs?.resync();
         return;
       case 'offer':
+        if (this.deps.runs) return this.deps.runs.onOffer(m);
         // never expected (slots: 0); answer at once so the run goes to another runner without waiting out the offer
         if (typeof m.runId === 'string' && typeof m.epoch === 'number')
           this.send(ws, { type: 'decline', runId: m.runId, epoch: m.epoch });
         return;
-      case 'drain':
-        this.send(ws, { type: 'drained' }); // no runs to finish
+      case 'ack':
+        if (typeof m.runId === 'string' && typeof m.seq === 'number')
+          this.deps.runs?.onAck(m.runId, m.seq);
         return;
+      case 'abort':
+        if (typeof m.runId === 'string' && typeof m.epoch === 'number')
+          this.deps.runs?.onAbort(m.runId, m.epoch);
+        return;
+      case 'lease_revoked':
+        if (typeof m.runId === 'string' && typeof m.epoch === 'number')
+          this.deps.runs?.onRevoked(m.runId, m.epoch);
+        return;
+      case 'resume':
+        this.deps.runs?.setDraining(false);
+        return;
+      case 'drain': {
+        // `drained` once every run has finished; with none, at once
+        const runs = this.deps.runs;
+        if (!runs) return this.send(ws, { type: 'drained' });
+        runs.setDraining(true);
+        void runs.idle().then(() => {
+          if (this.ws === ws) this.send(ws, { type: 'drained' });
+        });
+        return;
+      }
       case 'error':
+        if (m.code === 'backpressure') this.deps.runs?.onBackpressure();
         this.log(
           `API error: ${typeof m.code === 'string' ? m.code : ''} ${typeof m.message === 'string' ? m.message : ''}`.trim()
         );
         return;
       default:
-        return; // pong, ack, resume, lease_revoked, abort: nothing to do without runs
+        return; // pong, queue_opened: nothing to do
     }
   }
 
