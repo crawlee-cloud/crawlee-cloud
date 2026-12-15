@@ -200,20 +200,73 @@ async function prepareDataDir(dataDir: string): Promise<void> {
  */
 export const stoppedPath = (dataDir: string) => join(dataDir, 'stopped.json');
 
-export async function markStopped(dataDir: string, reason: string): Promise<void> {
-  await writeFile(stoppedPath(dataDir), JSON.stringify({ reason, at: new Date().toISOString() }), {
-    mode: 0o600,
-  });
+export interface StoppedRecord {
+  reason: string;
+  at: string;
+  apiUrl: string;
+  runnerId: string;
 }
 
-export async function readStopped(dataDir: string): Promise<{ reason: string; at: string } | null> {
+/** Written like identity.json: stale file or link removed, created exclusively, 0600. */
+export async function markStopped(
+  dataDir: string,
+  id: Pick<Identity, 'apiUrl' | 'runnerId'>,
+  reason: string
+): Promise<void> {
+  const p = stoppedPath(dataDir);
+  const rec: StoppedRecord = {
+    reason,
+    at: new Date().toISOString(),
+    apiUrl: id.apiUrl,
+    runnerId: id.runnerId,
+  };
+  await rm(p, { force: true });
+  await writeFile(p, JSON.stringify(rec), { mode: 0o600, flag: 'wx' });
+  await chmod(p, 0o600);
+}
+
+/**
+ * The stop record, honoured only if it is well formed and names the runner saved in identity.json; anything else
+ * (damaged, another runner's, no identity) is ignored and reported through `log`, so a stray file can't park a runner.
+ */
+export async function readStopped(
+  dataDir: string,
+  log: (m: string) => void = () => {}
+): Promise<StoppedRecord | null> {
+  let text: string;
   try {
-    return JSON.parse(await readFile(stoppedPath(dataDir), 'utf8')) as {
-      reason: string;
-      at: string;
-    };
+    text = await readFile(stoppedPath(dataDir), 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw err;
   }
+  let rec: Partial<StoppedRecord> | null = null;
+  try {
+    const v: unknown = JSON.parse(text);
+    if (typeof v === 'object' && v !== null && !Array.isArray(v)) rec = v;
+  } catch {
+    rec = null;
+  }
+  let stored: Stored | null = null;
+  try {
+    stored = await readStored(identityPath(dataDir));
+  } catch {
+    stored = null;
+  }
+  const valid =
+    rec !== null &&
+    typeof rec.reason === 'string' &&
+    typeof rec.at === 'string' &&
+    typeof rec.apiUrl === 'string' &&
+    typeof rec.runnerId === 'string' &&
+    stored !== null &&
+    rec.runnerId === stored.runnerId &&
+    rec.apiUrl === stored.apiUrl;
+  if (!valid) {
+    log(
+      `ignoring ${stoppedPath(dataDir)}: damaged, or not about the runner saved in ${identityPath(dataDir)}`
+    );
+    return null;
+  }
+  return rec as StoppedRecord;
 }
