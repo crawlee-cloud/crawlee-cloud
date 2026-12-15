@@ -318,4 +318,30 @@ describe('review fixes', () => {
     expect(await readStopped(parked)).toBeNull();
     expect(await readStopped(await mkdtemp(join(tmpdir(), 'none-')))).toBeNull();
   });
+
+  it("never parks a runner on an earlier runner's stop record once its identity is damaged", async () => {
+    // runner A is revoked; the operator removes only identity.json and enrolls B on the same volume
+    const a = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }));
+    await markStopped(dir, a, 'runner revoked');
+    await rm(identityPath(dir));
+    expect(await readStopped(dir, () => {}, api.url)).toBeNull(); // no identity: record ignored
+    await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-b' }));
+    await expect(stat(join(dir, 'stopped.json'))).rejects.toMatchObject({ code: 'ENOENT' }); // enrolling cleared it
+    // B's identity is damaged later: nothing parks it, so it exits on the damaged file
+    await writeFile(identityPath(dir), '{broken');
+    expect(await readStopped(dir, () => {}, api.url)).toBeNull();
+
+    // a record left for another API (an older RUNNER_API_URL) is ignored with a damaged identity
+    await markStopped(
+      dir,
+      { apiUrl: 'https://old.example', runnerId: a.runnerId },
+      'runner revoked'
+    );
+    const logs: string[] = [];
+    expect(await readStopped(dir, (m) => logs.push(m), api.url)).toBeNull();
+    expect(logs.some((l) => l.includes('ignoring'))).toBe(true);
+    // one for this API is still honoured
+    await markStopped(dir, a, 'runner revoked');
+    expect(await readStopped(dir, () => {}, api.url)).toMatchObject({ reason: 'runner revoked' });
+  });
 });

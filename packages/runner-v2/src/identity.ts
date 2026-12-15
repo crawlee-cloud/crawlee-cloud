@@ -146,6 +146,8 @@ export async function loadOrEnroll(
   await writeFile(tmp, JSON.stringify(s), { mode: 0o600, flag: 'wx' });
   await chmod(tmp, 0o600);
   await rename(tmp, path); // atomic: a crash never leaves half a file
+  // a stop record left by an earlier runner on this volume must never park this one
+  await rm(stoppedPath(cfg.dataDir), { force: true });
   log(`enrolled as runner ${s.runnerId} in workspace ${s.workspaceId}`);
   return {
     apiUrl: s.apiUrl,
@@ -237,11 +239,14 @@ export async function markStopped(
  * (damaged, another runner's, no identity) is ignored and reported through `log`, so a stray file can't park a runner.
  * A well-formed record is still honoured when identity.json is damaged (its content, not an I/O error, which is
  * thrown): the runner couldn't start anyway, and exiting would only make Docker restart it in a loop. That record
- * can't be checked against the runner; writing it takes write access to the 0700 data folder, which could do worse.
+ * can't be checked against the runner, only against `apiUrl`; writing it takes write access to the 0700 data folder,
+ * which could do worse. Enrolling removes any old record, so one left by an earlier runner never applies.
  */
 export async function readStopped(
   dataDir: string,
-  log: (m: string) => void = () => {}
+  log: (m: string) => void = () => {},
+  /** The configured API: with a damaged identity, only a record for this API is honoured. */
+  apiUrl?: string
 ): Promise<StoppedRecord | null> {
   let text: string;
   try {
@@ -273,7 +278,7 @@ export async function readStopped(
     typeof rec.at === 'string' &&
     typeof rec.apiUrl === 'string' &&
     typeof rec.runnerId === 'string' &&
-    (damaged ||
+    ((damaged && (apiUrl === undefined || rec.apiUrl === apiUrl)) ||
       (stored !== null && rec.runnerId === stored.runnerId && rec.apiUrl === stored.apiUrl));
   if (valid && damaged)
     log(`${identityPath(dataDir)} is damaged; honouring ${stoppedPath(dataDir)} anyway`);
