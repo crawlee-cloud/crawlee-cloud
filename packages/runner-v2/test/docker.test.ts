@@ -105,6 +105,25 @@ it("sends this machine's docker login with a pull, for the matching registry onl
   expect(seen[1].auth).toBeUndefined();
 });
 
+it('sends the login as padded base64url, which the daemon can decode', async () => {
+  const { writeFile } = await import('node:fs/promises');
+  // '{"username":"bot","password":"pw"}' is 34 bytes: unpadded, the daemon drops the last group and pulls anonymously
+  await writeFile(
+    join(dir, 'config.json'),
+    JSON.stringify({ auths: { 'ghcr.io': { auth: Buffer.from('bot:pw').toString('base64') } } })
+  );
+  answer = (_q, res) => res.writeHead(200).end('{"status":"ok"}\n');
+  await docker().pullImage('ghcr.io/acme/x@sha256:' + 'a'.repeat(64));
+  const auth = seen[0].auth ?? '';
+  expect(auth).toMatch(/^[A-Za-z0-9_-]+={0,2}$/);
+  expect(auth.length % 4).toBe(0);
+  expect(auth.endsWith('=')).toBe(true);
+  expect(JSON.parse(Buffer.from(auth, 'base64url').toString())).toEqual({
+    username: 'bot',
+    password: 'pw',
+  });
+});
+
 it('always sets no-new-privileges, even when the spec lists no security options', async () => {
   answer = (_q, res) =>
     res.writeHead(201, { 'content-type': 'application/json' }).end('{"Id":"abc"}');

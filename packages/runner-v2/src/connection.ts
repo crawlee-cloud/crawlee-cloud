@@ -64,6 +64,8 @@ export class RunnerConnection {
   private connectedAt = 0;
   /** When the current socket last delivered a frame; the API answers every ping with a pong. */
   private lastFrameAt = 0;
+  /** Bumped by every `drain` and `resume`: only the latest drain's wait may answer `drained`. */
+  private drainGen = 0;
   private done!: (s: Stop | null) => void;
   readonly finished: Promise<Stop | null>;
   connected = false;
@@ -277,15 +279,18 @@ export class RunnerConnection {
           this.deps.runs?.onRevoked(m.runId, m.epoch);
         return;
       case 'resume':
+        this.drainGen += 1; // a drain still waiting for its runs to end is called off
         this.deps.runs?.setDraining(false);
         return;
       case 'drain': {
-        // `drained` once every run has finished; with none, at once
+        // `drained` once every run has finished; with none, at once. A repeated drain replaces the earlier wait, so
+        // one `drained` goes out, and none after a `resume`.
         const runs = this.deps.runs;
         if (!runs) return this.send(ws, { type: 'drained' });
+        const gen = ++this.drainGen;
         runs.setDraining(true);
         void runs.idle().then(() => {
-          if (this.ws === ws) this.send(ws, { type: 'drained' });
+          if (this.ws === ws && this.drainGen === gen) this.send(ws, { type: 'drained' });
         });
         return;
       }

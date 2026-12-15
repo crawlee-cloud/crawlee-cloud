@@ -241,9 +241,12 @@ export class SocketDocker implements DockerEngine {
     if (!entry?.auth) return null;
     const [username, ...rest] = Buffer.from(entry.auth, 'base64').toString().split(':');
     if (!username || !rest.length) return null;
-    return Buffer.from(JSON.stringify({ username, password: rest.join(':') })).toString(
-      'base64url'
-    );
+    // base64url WITH its `=` padding, as the Docker CLI sends it: the daemon decodes with Go's padded URL decoder,
+    // which drops an unpadded last group, so the JSON breaks and the pull silently goes out without credentials
+    return Buffer.from(JSON.stringify({ username, password: rest.join(':') }))
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_');
   }
 
   async volumeExists(name: string): Promise<boolean> {

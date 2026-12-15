@@ -319,6 +319,8 @@ export class RunManager {
     this.ensureWatchdog();
     void this.begin(run, spec, check.vetted).catch((e: unknown) => {
       this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`);
+      // a revoked run reports nothing, but must still let go of what it made and of its name
+      if (run.revoked) return void this.cleanup(run).then(() => this.forget(run));
       void this.finishFailed(run, 'the runner hit an unexpected error');
     });
   }
@@ -482,7 +484,36 @@ export class RunManager {
         this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`)
       );
     }
+    await this.removeOrphanVolumes();
     return n;
+  }
+
+  /**
+   * Volumes are made before the container: a runner that stopped in between left volumes no container points to.
+   * Their run is not taken back (no lease in `hello`), so nothing else would ever remove them, and a later offer of
+   * the same run naming them again would be declined `volume_exists`. Keep only those of a run taken back, at its epoch.
+   */
+  private async removeOrphanVolumes(): Promise<void> {
+    try {
+      const keep = new Set<string>();
+      for (const run of this.runs.values())
+        for (const v of await this.docker.listVolumes({
+          [LABEL_RUNNER]: this.id.runnerId,
+          [LABEL_RUN]: run.runId,
+          [LABEL_EPOCH]: String(run.epoch),
+        }))
+          keep.add(v);
+      for (const v of await this.docker.listVolumes({ [LABEL_RUNNER]: this.id.runnerId })) {
+        if (keep.has(v)) continue;
+        this.log(`removing volume ${v}: no run of this runner uses it`);
+        await this.docker.removeVolume(v).catch((e: unknown) => {
+          this.log(`could not remove volume ${v}: ${String(e)}`);
+        });
+      }
+    } catch (e) {
+      // not fatal: the volumes stay until the next start, and an offer naming one is declined `volume_exists`
+      this.log(`could not look for leftover volumes: ${String(e)}`);
+    }
   }
 
   // ── the run itself ──
@@ -494,21 +525,36 @@ export class RunManager {
     const mounts = vetted.mounts ?? [];
     const names = mounts.flatMap((m) => (m.type === 'volume' && m.source ? [m.source] : []));
 
-    // checks that can still turn the offer down: nothing has been created yet
-    if (local) {
-      const have = await this.docker.inspectImage(imageId);
-      if (!have || have.id !== imageId) return this.refuse(run, 'image_not_present');
-      // the ID alone says nothing about which image it is: the machine must carry it under the repository the spec
-      // names, and that repository must be one the owner allowed
-      const tagged = have.repoTags.some((t) => {
-        const r = tagRepository(t);
-        return r === pinnedRepository(spec.container.image) && isAllowed(r, this.cfg.allowedImages);
-      });
-      if (!tagged) return this.refuse(run, 'image_not_allowed');
+    // checks that can still turn the offer down: nothing has been created yet. A Docker call that fails or times out
+    // here is a decline too: the offer was never accepted, so a status for it would be one the API cannot take.
+    let refusal: string | null = null;
+    try {
+      if (local) {
+        const have = await this.docker.inspectImage(imageId);
+        if (!have || have.id !== imageId) refusal = 'image_not_present';
+        // the ID alone says nothing about which image it is: the machine must carry it under the repository the
+        // spec names, and that repository must be one the owner allowed
+        else if (
+          !have.repoTags.some((t) => {
+            const r = tagRepository(t);
+            return (
+              r === pinnedRepository(spec.container.image) && isAllowed(r, this.cfg.allowedImages)
+            );
+          })
+        )
+          refusal = 'image_not_allowed';
+      }
+      for (const v of names) {
+        if (refusal) break;
+        if (await this.docker.volumeExists(v)) refusal = 'volume_exists';
+      }
+    } catch (e) {
+      this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`);
+      refusal = 'docker_error';
     }
-    for (const v of names)
-      if (await this.docker.volumeExists(v)) return this.refuse(run, 'volume_exists');
+    // revoked meanwhile: the API has let go of the offer, so there is no one to decline to
     if (run.revoked) return this.forget(run);
+    if (refusal) return this.refuse(run, refusal);
 
     this.send({ type: 'accept', runId, epoch });
     this.report(run, 'RUNNING');

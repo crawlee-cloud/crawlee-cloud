@@ -1250,3 +1250,95 @@ describe('fix round 3: a create that timed out here but succeeded on the daemon'
     expect(docker.containers.size).toBe(0);
   });
 });
+
+describe('fix round 4: docker errors before the accept, leftover volumes', () => {
+  const withVol = (over: Partial<JobSpec> = {}) =>
+    spec({
+      container: {
+        image: `ghcr.io/acme/actor@${DIGEST}`,
+        networkMode: 'bridge',
+        mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+      },
+      ...over,
+    });
+  const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+
+  it('a docker call that fails before the accept is a decline, never a status', async () => {
+    docker.volumeExists = () => Promise.reject(new Error('docker GET /volumes timed out'));
+    const rm = make();
+    rm.onOffer(offer(withVol()));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('docker_error');
+    expect(types()).not.toContain('accept');
+    expect(statuses()).toEqual([]);
+    expect(rm.leases()).toEqual([]); // forgotten: the same run can be offered again
+    docker.volumeExists = () => Promise.resolve(false);
+    sent = [];
+    rm.onOffer(offer(withVol({ epoch: 2 })));
+    await until(() => types().includes('accept'));
+  });
+
+  it('a local image that cannot be inspected is declined too', async () => {
+    docker.inspectImage = () => Promise.reject(new Error('daemon error'));
+    const rm = make();
+    rm.onOffer(
+      offer(
+        spec({
+          image: { ref: 'ghcr.io/acme/actor', digest: DIGEST, source: 'local' },
+        })
+      )
+    );
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('docker_error');
+    expect(statuses()).toEqual([]);
+  });
+
+  it('revoked while a pre-accept check hangs, then the check fails: the run is forgotten, silently', async () => {
+    let fail!: (e: Error) => void;
+    docker.volumeExists = () => new Promise((_, rej) => (fail = rej));
+    const rm = make();
+    rm.onOffer(offer(withVol()));
+    await until(() => !!fail);
+    rm.onRevoked('run1', 1);
+    fail(new Error('daemon error'));
+    await settle();
+    expect(sent).toEqual([]);
+    docker.volumeExists = () => Promise.resolve(false);
+    rm.onOffer(offer(withVol({ epoch: 2 })));
+    await until(() => types().includes('accept'));
+    expect(declined()).toBeUndefined(); // not `busy`
+  });
+
+  it('removes volumes a runner left behind when it stopped before creating the container', async () => {
+    docker.volumes.set('ccrun-run1-data', {
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'run1',
+      [LABEL_EPOCH]: '1',
+    });
+    // another runner's volume, and one with no labels: not ours to touch
+    docker.volumes.set('ccrun-run7-data', { [LABEL_RUNNER]: 'other' });
+    docker.volumes.set('unrelated', {});
+    const rm = make();
+    expect(await rm.recover()).toBe(0);
+    expect([...docker.volumes.keys()].sort()).toEqual(['ccrun-run7-data', 'unrelated']);
+    rm.onOffer(offer(withVol({ epoch: 2 })));
+    await until(() => types().includes('accept'));
+  });
+
+  it('keeps the volumes of a run it takes back, and removes those of a stale epoch', async () => {
+    const rm1 = make();
+    await startRun(rm1, withVol({ runId: 'run1' }));
+    // a leftover of an older epoch of the same run, under another name
+    docker.volumes.set('ccrun-run1-old', {
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'run1',
+      [LABEL_EPOCH]: '0',
+    });
+    rm1.dispose();
+    const rm2 = make();
+    expect(await rm2.recover()).toBe(1);
+    expect(docker.volumes.has('ccrun-run1-data')).toBe(true);
+    expect(docker.volumes.has('ccrun-run1-old')).toBe(false);
+    rm2.dispose();
+  });
+});
