@@ -18,6 +18,7 @@
     "lint": "eslint src test",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "start": "node dist/main.js",
     "prepack": "npm run clean && npm run build"
   },
@@ -29,7 +30,8 @@
     "@types/node": "^20.10.0",
     "@types/ws": "^8.18.1",
     "typescript": "^5.7.2",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "@vitest/coverage-v8": "^4.1.12"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -1,10 +1,16 @@
-import { mkdtemp, readFile, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
-import { RunnerConnection } from '../src/connection.js';
-import { EnrollError, identityPath, loadOrEnroll } from '../src/identity.js';
+import { RunnerConnection, retryAfterMs } from '../src/connection.js';
+import {
+  EnrollError,
+  identityPath,
+  loadOrEnroll,
+  markStopped,
+  readStopped,
+} from '../src/identity.js';
 import { startFakeApi, type FakeApi } from './fakeApi.js';
 
 let api: FakeApi;
@@ -175,5 +181,72 @@ describe('connection', () => {
     expect(new RunnerConnection(cfg(), id).instanceId).not.toBe(
       new RunnerConnection(cfg(), id).instanceId
     );
+  });
+});
+
+describe('review fixes', () => {
+  it('reads Retry-After as seconds or an HTTP-date', () => {
+    const now = Date.parse('2026-12-15T12:00:00Z');
+    expect(retryAfterMs('30', now)).toBe(30_000);
+    expect(retryAfterMs('Tue, 15 Dec 2026 12:05:00 GMT', now)).toBe(300_000);
+    expect(retryAfterMs('Tue, 15 Dec 2026 11:00:00 GMT', now)).toBe(0);
+    expect(retryAfterMs('soon', now)).toBeNull();
+    expect(retryAfterMs(undefined, now)).toBeNull();
+  });
+
+  it('gives up on a server that accepts the socket but never signs it in, and reconnects', async () => {
+    const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    api.silent = true;
+    const c = new RunnerConnection(cfg(), id, { ...fast, signInMs: 100 });
+    const done = c.start();
+    await until(() => api.sockets.length >= 2);
+    api.silent = false;
+    await until(() => c.connected);
+    c.stop();
+    await done;
+  });
+
+  it('ignores frames that are JSON but not messages', async () => {
+    const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    const c = new RunnerConnection(cfg(), id, fast);
+    const done = c.start();
+    await until(() => c.connected);
+    for (const f of ['null', '5', '[1]', '"x"', '{']) api.sockets[0].send(f);
+    api.sockets[0].send(JSON.stringify({ type: 'offer', runId: 'r', epoch: 1 }));
+    await until(() => api.frames.some((f) => f.type === 'decline'));
+    expect(c.connected).toBe(true);
+    c.stop();
+    await done;
+  });
+
+  it('checks the data folder is writable before spending the token', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'ro-'));
+    await chmod(parent, 0o500);
+    try {
+      await expect(
+        loadOrEnroll({ ...cfg({ RUNNER_ENROLL_TOKEN: 't' }), dataDir: join(parent, 'data') })
+      ).rejects.toMatchObject({
+        fatal: true,
+        message: expect.stringContaining('token was not used'),
+      });
+      expect(api.enrolls).toHaveLength(0);
+    } finally {
+      await chmod(parent, 0o700);
+    }
+  });
+
+  it('marks a revoke as permanent and records it; an Access redirect is not permanent', async () => {
+    const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    const c = new RunnerConnection(cfg(), id, fast);
+    const done = c.start();
+    await until(() => c.connected);
+    api.sockets[0].close(4403, 'runner revoked');
+    const end = await done;
+    expect(end).toMatchObject({ permanent: true });
+    await markStopped(dir, end.reason);
+    expect(await readStopped(dir)).toMatchObject({ reason: expect.stringContaining('revoked') });
+    api.upgradeStatus = 302;
+    expect(await new RunnerConnection(cfg(), id, fast).start()).toMatchObject({ permanent: false });
+    expect(await readStopped(await mkdtemp(join(tmpdir(), 'none-')))).toBeNull();
   });
 });

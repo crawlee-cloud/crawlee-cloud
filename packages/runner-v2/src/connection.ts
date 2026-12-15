@@ -14,13 +14,25 @@ import WebSocket from 'ws';
 import type { RunnerConfig } from './config.js';
 import { signChallenge, type Identity } from './identity.js';
 
-export type Stop = { fatal: true; reason: string };
+/** Seconds or an HTTP-date (RFC 9110, 10.2.3), as milliseconds from `now`; null when absent or unreadable. */
+export function retryAfterMs(value: string | undefined, now = Date.now()): number | null {
+  if (!value) return null;
+  const v = value.trim();
+  if (/^\d+$/.test(v)) return Number(v) * 1000;
+  const at = Date.parse(v);
+  return Number.isNaN(at) ? null : Math.max(0, at - now);
+}
+
+/** `permanent`: the API refused this runner itself (revoked, removed, key mismatch); a restart can't help. */
+export type Stop = { fatal: true; reason: string; permanent: boolean };
 
 export interface ConnectionDeps {
   WebSocketImpl?: typeof WebSocket;
   log?: (m: string) => void;
   /** Delays, injectable for tests. */
   backoff?: { baseMs: number; maxMs: number; slowMs: number };
+  /** From the upgrade to `welcome`; the server's own limit for the hello is 10 s. */
+  signInMs?: number;
   pingMs?: number;
   metricsMs?: number;
 }
@@ -36,6 +48,7 @@ export class RunnerConnection {
   private ws: WebSocket | null = null;
   private timers: NodeJS.Timeout[] = [];
   private retry: NodeJS.Timeout | null = null;
+  private signIn: NodeJS.Timeout | null = null;
   private attempt = 0;
   private stopped = false;
   private connectedAt = 0;
@@ -89,19 +102,30 @@ export class RunnerConnection {
       handshakeTimeout: 15_000,
     });
     this.ws = ws;
-    let retryAfterMs: number | null = null;
+    let retryMs: number | null = null;
     let fatal: string | null = null;
+    let permanent = false;
+
+    // ws's handshakeTimeout ends at the upgrade: a server that then never sends a challenge or a welcome would leave
+    // the runner waiting forever, so the whole sign-in gets its own deadline (cleared on welcome)
+    ws.on('open', () => {
+      this.signIn = setTimeout(() => {
+        this.log('no welcome from the API in time; reconnecting');
+        ws.terminate();
+      }, this.deps.signInMs ?? 30_000);
+    });
 
     ws.on('unexpected-response', (_req, res) => {
       const s = res.statusCode ?? 0;
-      const ra = Number(res.headers['retry-after']);
+      const ra = retryAfterMs(res.headers['retry-after']);
       if (s >= 300 && s < 400)
         fatal = `the API redirected the connection (${s}). Behind Cloudflare Access, set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.`;
-      else if (s === 401 || s === 404)
+      else if (s === 401 || s === 404) {
         fatal = `the API doesn't know this runner (${s}); it may have been removed. Enroll again with a new token.`;
-      else if (s === 403)
-        retryAfterMs = this.backoffCfg.slowMs; // account frozen, closed or suspended
-      else if (Number.isFinite(ra) && ra > 0) retryAfterMs = ra * 1000;
+        permanent = true;
+      } else if (s === 403)
+        retryMs = this.backoffCfg.slowMs; // account frozen, closed or suspended
+      else if (ra !== null) retryMs = ra;
       this.log(`connection refused: HTTP ${s}`);
       res.resume();
       ws.terminate();
@@ -109,6 +133,7 @@ export class RunnerConnection {
     ws.on('error', (err) => this.log(`connection error: ${err.message}`));
     ws.on('message', (data: Buffer) => this.onMessage(ws, data.toString('utf8'))); // ws hands text frames over as a Buffer
     ws.on('close', (code, reason) => {
+      this.clearSignIn();
       this.clearTimers();
       const was = this.connected;
       this.connected = false;
@@ -118,12 +143,16 @@ export class RunnerConnection {
       if (why) {
         this.stopped = true;
         this.log(`stopping: ${why}`);
-        return this.done({ fatal: true, reason: why });
+        return this.done({
+          fatal: true,
+          reason: why,
+          permanent: permanent || FATAL_CLOSES.has(code),
+        });
       }
       if (this.stopped) return this.done(null);
       // a connection that held a while resets the backoff
       if (was && Date.now() - this.connectedAt > 60_000) this.attempt = 0;
-      this.schedule(SLOW_CLOSES.has(code) ? this.backoffCfg.slowMs : retryAfterMs);
+      this.schedule(SLOW_CLOSES.has(code) ? this.backoffCfg.slowMs : retryMs);
     });
   }
 
@@ -145,12 +174,15 @@ export class RunnerConnection {
   }
 
   private onMessage(ws: WebSocket, text: string): void {
-    let m: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      m = JSON.parse(text) as Record<string, unknown>;
+      parsed = JSON.parse(text);
     } catch {
       return;
     }
+    // `null`, numbers and arrays are valid JSON but not messages
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return;
+    const m = parsed as Record<string, unknown>;
     switch (m.type) {
       case 'challenge':
         if (typeof m.nonce !== 'string') return;
@@ -163,6 +195,7 @@ export class RunnerConnection {
         });
         return;
       case 'welcome':
+        this.clearSignIn();
         this.connected = true;
         this.connectedAt = Date.now();
         this.log(`connected as runner ${this.id.runnerId}`);
@@ -192,6 +225,11 @@ export class RunnerConnection {
       default:
         return; // pong, ack, resume, lease_revoked, abort: nothing to do without runs
     }
+  }
+
+  private clearSignIn(): void {
+    if (this.signIn) clearTimeout(this.signIn);
+    this.signIn = null;
   }
 
   private clearTimers(): void {

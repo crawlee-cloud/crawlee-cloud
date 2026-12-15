@@ -11,6 +11,8 @@ export interface FakeApi {
   sockets: WebSocket[];
   frames: Array<Record<string, unknown>>;
   upgradeStatus: number | null;
+  /** Accept the upgrade but never send the challenge. */
+  silent: boolean;
   enrollStatus: number;
   close(): Promise<void>;
 }
@@ -23,6 +25,7 @@ export async function startFakeApi(): Promise<FakeApi> {
     sockets: [],
     frames: [],
     upgradeStatus: null,
+    silent: false,
     enrollStatus: 201,
     close: async () => {},
   };
@@ -63,7 +66,7 @@ export async function startFakeApi(): Promise<FakeApi> {
     wss.handleUpgrade(req, socket, head, (sock) => {
       api.sockets.push(sock);
       const nonce = `n${api.sockets.length}`;
-      sock.send(JSON.stringify({ type: 'challenge', nonce }));
+      if (!api.silent) sock.send(JSON.stringify({ type: 'challenge', nonce }));
       sock.on('message', (d) => {
         const m = JSON.parse(String(d)) as Record<string, unknown>;
         api.frames.push(m);

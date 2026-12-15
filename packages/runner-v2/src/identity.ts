@@ -90,6 +90,9 @@ export async function loadOrEnroll(
       true
     );
 
+  // ready the folder first, and prove it is writable, so a token is never spent on keys that can't be saved
+  await prepareDataDir(cfg.dataDir);
+
   const ed = generateKeyPairSync('ed25519');
   const x = generateKeyPairSync('x25519');
   // built outside the try: only a failed request is a network error worth retrying
@@ -136,8 +139,6 @@ export async function loadOrEnroll(
     encryptionKeyPem: x.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
     enrolledAt: new Date().toISOString(),
   };
-  await mkdir(cfg.dataDir, { recursive: true, mode: 0o700 });
-  await chmod(cfg.dataDir, 0o700); // mkdir's mode is masked by the umask and ignored for an existing folder
   const tmp = `${path}.tmp`;
   // a leftover (or planted) tmp file or symlink is removed, then created exclusively: 'wx' never follows a link,
   // and `mode` applies only to a file this call creates, so the chmod makes 0600 certain
@@ -175,4 +176,44 @@ async function readStored(path: string): Promise<Stored | null> {
   )
     throw new EnrollError(`${path} is damaged. Remove it and enroll again with a new token.`, true);
   return s as Stored;
+}
+
+async function prepareDataDir(dataDir: string): Promise<void> {
+  try {
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    await chmod(dataDir, 0o700); // mkdir's mode is masked by the umask and ignored for an existing folder
+    const probe = join(dataDir, '.write-test');
+    await rm(probe, { force: true });
+    await writeFile(probe, '', { flag: 'wx', mode: 0o600 });
+    await rm(probe, { force: true });
+  } catch (err) {
+    throw new EnrollError(
+      `Can't write to ${dataDir} (${(err as Error).message}). Mount a writable volume there; the token was not used.`,
+      true
+    );
+  }
+}
+
+/**
+ * A runner the API refused for good (revoked, removed, or its key no longer matches) records why in
+ * `dataDir/stopped.json`. A restart (Docker's `unless-stopped`) then reads it and waits instead of reconnecting.
+ */
+export const stoppedPath = (dataDir: string) => join(dataDir, 'stopped.json');
+
+export async function markStopped(dataDir: string, reason: string): Promise<void> {
+  await writeFile(stoppedPath(dataDir), JSON.stringify({ reason, at: new Date().toISOString() }), {
+    mode: 0o600,
+  });
+}
+
+export async function readStopped(dataDir: string): Promise<{ reason: string; at: string } | null> {
+  try {
+    return JSON.parse(await readFile(stoppedPath(dataDir), 'utf8')) as {
+      reason: string;
+      at: string;
+    };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
 }
