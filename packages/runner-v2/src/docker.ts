@@ -23,7 +23,7 @@ export interface ContainerRequest {
   pidMode?: '';
   ipcMode?: '' | 'private' | 'none';
   mounts: JobSpecMount[];
-  securityOpt: string[];
+  securityOpt?: string[];
 }
 
 export interface ImageInfo {
@@ -229,7 +229,8 @@ export class SocketDocker implements DockerEngine {
         MemorySwap: req.memoryMb * 1024 * 1024,
         PidsLimit: req.pidsLimit,
         CapDrop: ['ALL'],
-        SecurityOpt: req.securityOpt,
+        // runner-owned: no-new-privileges is always set, whatever the spec lists (the root fs stays writable: Actors write outside their volumes)
+        SecurityOpt: Array.from(new Set(['no-new-privileges', ...(req.securityOpt ?? [])])),
         Privileged: false,
         AutoRemove: false,
         ...(req.networkMode ? { NetworkMode: req.networkMode } : {}),

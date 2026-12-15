@@ -104,6 +104,24 @@ it("sends this machine's docker login with a pull, for the matching registry onl
   expect(seen[1].auth).toBeUndefined();
 });
 
+it('always sets no-new-privileges, even when the spec lists no security options', async () => {
+  answer = (_q, res) =>
+    res.writeHead(201, { 'content-type': 'application/json' }).end('{"Id":"abc"}');
+  await docker().createContainer({
+    name: 'rv2-y',
+    image: 'repo@sha256:' + 'a'.repeat(64),
+    env: {},
+    labels: {},
+    memoryMb: 128,
+    pidsLimit: 50,
+    mounts: [],
+  });
+  const body = JSON.parse(seen[seen.length - 1].body);
+  expect(body.HostConfig.SecurityOpt).toEqual(['no-new-privileges']);
+  expect(body.HostConfig.CapDrop).toEqual(['ALL']);
+  expect(body.HostConfig.Privileged).toBe(false);
+});
+
 it('splits the multiplexed log stream across chunk boundaries', () => {
   const out: string[] = [];
   const d = new LogDemux((s, b) => out.push(`${s}:${b.toString()}`));
