@@ -11,7 +11,7 @@ async function main(): Promise<number> {
   log(
     `runner starting: API ${cfg.apiUrl}, ${cfg.allowedImages.length} allowed image pattern(s), ${cfg.memoryMb} MB`
   );
-  const stopped = await readStopped(cfg.dataDir, log);
+  const stopped = await readStopped(cfg.dataDir, log, cfg.apiUrl);
   if (stopped) {
     // exiting would only make Docker restart it in a loop: wait quietly until the container is stopped
     log(

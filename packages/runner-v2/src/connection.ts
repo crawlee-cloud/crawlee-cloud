@@ -6,7 +6,8 @@
  *
  * This first version runs nothing: it reports `slots: 0`, so the scheduler never offers it a run, and it declines any
  * offer that arrives anyway. Reconnects back off with jitter; 429/503 honour Retry-After; a revoked runner or a bad key
- * (4401, 4403, HTTP 401/404) stops it for good, since retrying can't help.
+ * (4401, 4403) stops it for good, since retrying can't help. HTTP 401/404 before the upgrade is retried slowly in the
+ * process: it could be a proxy's, and exiting would only make Docker restart the runner in a loop.
  */
 import { randomUUID } from 'node:crypto';
 import { METRICS_INTERVAL_MS, PING_INTERVAL_MS } from '@crawlee-cloud/runner-protocol';
@@ -122,9 +123,13 @@ export class RunnerConnection {
       const ra = retryAfterMs(res.headers['retry-after']);
       if (s >= 300 && s < 400)
         fatal = `the API redirected the connection (${s}). Behind Cloudflare Access, set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.`;
-      else if (s === 401 || s === 404)
-        fatal = `the API doesn't know this runner (${s}); it may have been removed. Enroll again with a new token.`;
-      else if (s === 403)
+      else if (s === 401 || s === 404) {
+        // could be a proxy's answer, so not permanent; exiting would only loop under Docker's restart policy
+        this.log(
+          `the API doesn't know this runner (${s}); it may have been removed. If so, stop this container and enroll again with a new token.`
+        );
+        retryMs = this.backoffCfg.slowMs;
+      } else if (s === 403)
         retryMs = this.backoffCfg.slowMs; // account frozen, closed or suspended
       // honoured, but never below the normal first delay (no hot loop) nor above the slow retry (no stall)
       else if (ra !== null && ra > 0)

@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -96,6 +96,15 @@ describe('enrollment', () => {
     await expect(loadOrEnroll({ ...cfg(), apiUrl: 'https://api.example.com' })).rejects.toThrow(
       /belongs to/
     );
+    // every field present but a key that doesn't load, or isn't Ed25519: the same "damaged" error, no stack trace
+    const good = JSON.parse(await readFile(identityPath(dir), 'utf8')) as Record<string, string>;
+    for (const signingKeyPem of ['not a key', good.encryptionKeyPem]) {
+      await writeFile(identityPath(dir), JSON.stringify({ ...good, signingKeyPem }));
+      await expect(loadOrEnroll(cfg())).rejects.toMatchObject({
+        fatal: true,
+        message: expect.stringContaining('is damaged'),
+      });
+    }
     await writeFile(identityPath(dir), '{"v":1}');
     await expect(loadOrEnroll(cfg())).rejects.toBeInstanceOf(EnrollError);
   });
@@ -280,12 +289,68 @@ describe('review fixes', () => {
     expect(await readFile(target, 'utf8')).toBe('keep');
     api.upgradeStatus = 302;
     expect(await new RunnerConnection(cfg(), id, fast).start()).toMatchObject({ permanent: false });
-    api.upgradeStatus = 404; // a plain HTTP answer could be a proxy's: fatal, never permanent
-    expect(await new RunnerConnection(cfg(), id, fast).start()).toMatchObject({
-      fatal: true,
-      permanent: false,
-    });
-    api.upgradeStatus = null;
+    // a plain HTTP 401/404 could be a proxy's: retried slowly in the process, never an exit (Docker would loop it)
+    for (const status of [401, 404]) {
+      api.upgradeStatus = status;
+      const logs: string[] = [];
+      const c404 = new RunnerConnection(cfg(), id, {
+        ...fast,
+        backoff: { baseMs: 20, maxMs: 50, slowMs: 1500 },
+        log: (m) => logs.push(m),
+      });
+      const done404 = c404.start();
+      await until(() => logs.some((l) => l.includes('reconnecting in 2 s'))); // slowMs, not the 20 ms backoff
+      expect(logs.some((l) => l.includes(`doesn't know this runner (${status})`))).toBe(true);
+      api.upgradeStatus = null;
+      await until(() => c404.connected, 4000);
+      c404.stop();
+      expect(await done404).toBeNull();
+    }
+    // a well-formed record still parks the runner when identity.json is there but damaged
+    const parked = await mkdtemp(join(tmpdir(), 'parked-'));
+    await markStopped(parked, id, 'runner revoked');
+    await writeFile(join(parked, 'identity.json'), '{broken');
+    expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
+    for (const content of [JSON.stringify({ v: 1 }), 'null', '42', '[]']) {
+      await writeFile(join(parked, 'identity.json'), content);
+      expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
+    }
+    // an I/O error reading the identity is thrown, never taken as damage (it may pass)
+    await rm(join(parked, 'identity.json'));
+    await mkdir(join(parked, 'identity.json')); // EISDIR
+    await expect(readStopped(parked)).rejects.toThrow();
+    await rm(join(parked, 'identity.json'), { recursive: true });
+    // but not when there is no identity at all, or when the record itself is damaged
+    expect(await readStopped(parked)).toBeNull();
+    await writeFile(join(parked, 'identity.json'), '{broken');
+    await writeFile(join(parked, 'stopped.json'), '{"reason":1}');
+    expect(await readStopped(parked)).toBeNull();
     expect(await readStopped(await mkdtemp(join(tmpdir(), 'none-')))).toBeNull();
+  });
+
+  it("never parks a runner on an earlier runner's stop record once its identity is damaged", async () => {
+    // runner A is revoked; the operator removes only identity.json and enrolls B on the same volume
+    const a = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }));
+    await markStopped(dir, a, 'runner revoked');
+    await rm(identityPath(dir));
+    expect(await readStopped(dir, () => {}, api.url)).toBeNull(); // no identity: record ignored
+    await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-b' }));
+    await expect(stat(join(dir, 'stopped.json'))).rejects.toMatchObject({ code: 'ENOENT' }); // enrolling cleared it
+    // B's identity is damaged later: nothing parks it, so it exits on the damaged file
+    await writeFile(identityPath(dir), '{broken');
+    expect(await readStopped(dir, () => {}, api.url)).toBeNull();
+
+    // a record left for another API (an older RUNNER_API_URL) is ignored with a damaged identity
+    await markStopped(
+      dir,
+      { apiUrl: 'https://old.example', runnerId: a.runnerId },
+      'runner revoked'
+    );
+    const logs: string[] = [];
+    expect(await readStopped(dir, (m) => logs.push(m), api.url)).toBeNull();
+    expect(logs.some((l) => l.includes('ignoring'))).toBe(true);
+    // one for this API is still honoured
+    await markStopped(dir, a, 'runner revoked');
+    expect(await readStopped(dir, () => {}, api.url)).toMatchObject({ reason: 'runner revoked' });
   });
 });

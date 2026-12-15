@@ -76,11 +76,19 @@ export async function loadOrEnroll(
         `${path} belongs to ${stored.apiUrl}, not ${cfg.apiUrl}. Use another data volume, or remove it to enroll again.`,
         true
       );
+    // every field present but a key that doesn't load (or isn't Ed25519) is damaged too, not a raw stack trace
+    let signingKey: KeyObject;
+    try {
+      signingKey = createPrivateKey(stored.signingKeyPem);
+    } catch {
+      throw damagedError(path);
+    }
+    if (signingKey.asymmetricKeyType !== 'ed25519') throw damagedError(path);
     return {
       apiUrl: stored.apiUrl,
       workspaceId: stored.workspaceId,
       runnerId: stored.runnerId,
-      signingKey: createPrivateKey(stored.signingKeyPem),
+      signingKey,
       enrolledAt: stored.enrolledAt,
     };
   }
@@ -146,6 +154,8 @@ export async function loadOrEnroll(
   await writeFile(tmp, JSON.stringify(s), { mode: 0o600, flag: 'wx' });
   await chmod(tmp, 0o600);
   await rename(tmp, path); // atomic: a crash never leaves half a file
+  // a stop record left by an earlier runner on this volume must never park this one
+  await rm(stoppedPath(cfg.dataDir), { force: true });
   log(`enrolled as runner ${s.runnerId} in workspace ${s.workspaceId}`);
   return {
     apiUrl: s.apiUrl,
@@ -156,6 +166,9 @@ export async function loadOrEnroll(
   };
 }
 
+const damagedError = (path: string) =>
+  new EnrollError(`${path} is damaged. Remove it and enroll again with a new token.`, true);
+
 async function readStored(path: string): Promise<Stored | null> {
   let text: string;
   try {
@@ -164,7 +177,14 @@ async function readStored(path: string): Promise<Stored | null> {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw err;
   }
-  const s = JSON.parse(text) as Partial<Stored>;
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    v = null;
+  }
+  // anything but an object (bad JSON, null, a number, an array) is damaged content, like a missing field
+  const s = (typeof v === 'object' && v !== null && !Array.isArray(v) ? v : {}) as Partial<Stored>;
   if (
     s.v !== 1 ||
     !s.apiUrl ||
@@ -174,7 +194,7 @@ async function readStored(path: string): Promise<Stored | null> {
     !s.encryptionKeyPem ||
     !s.enrolledAt
   )
-    throw new EnrollError(`${path} is damaged. Remove it and enroll again with a new token.`, true);
+    throw damagedError(path);
   return s as Stored;
 }
 
@@ -228,10 +248,16 @@ export async function markStopped(
 /**
  * The stop record, honoured only if it is well formed and names the runner saved in identity.json; anything else
  * (damaged, another runner's, no identity) is ignored and reported through `log`, so a stray file can't park a runner.
+ * A well-formed record is still honoured when identity.json is damaged (its content, not an I/O error, which is
+ * thrown): the runner couldn't start anyway, and exiting would only make Docker restart it in a loop. That record
+ * can't be checked against the runner, only against `apiUrl`; writing it takes write access to the 0700 data folder,
+ * which could do worse. Enrolling removes any old record, so one left by an earlier runner never applies.
  */
 export async function readStopped(
   dataDir: string,
-  log: (m: string) => void = () => {}
+  log: (m: string) => void = () => {},
+  /** The configured API: with a damaged identity, only a record for this API is honoured. */
+  apiUrl?: string
 ): Promise<StoppedRecord | null> {
   let text: string;
   try {
@@ -248,10 +274,14 @@ export async function readStopped(
     rec = null;
   }
   let stored: Stored | null = null;
+  let damaged = false;
   try {
     stored = await readStored(identityPath(dataDir));
-  } catch {
-    stored = null;
+  } catch (err) {
+    // only damaged content counts (a missing file reads as null); an I/O error such as EACCES or EIO may pass, so it
+    // is thrown rather than parking the runner on a record that can't be checked against the identity
+    if (!(err instanceof EnrollError)) throw err;
+    damaged = true;
   }
   const valid =
     rec !== null &&
@@ -259,9 +289,10 @@ export async function readStopped(
     typeof rec.at === 'string' &&
     typeof rec.apiUrl === 'string' &&
     typeof rec.runnerId === 'string' &&
-    stored !== null &&
-    rec.runnerId === stored.runnerId &&
-    rec.apiUrl === stored.apiUrl;
+    ((damaged && (apiUrl === undefined || rec.apiUrl === apiUrl)) ||
+      (stored !== null && rec.runnerId === stored.runnerId && rec.apiUrl === stored.apiUrl));
+  if (valid && damaged)
+    log(`${identityPath(dataDir)} is damaged; honouring ${stoppedPath(dataDir)} anyway`);
   if (!valid) {
     log(
       `ignoring ${stoppedPath(dataDir)}: damaged, or not about the runner saved in ${identityPath(dataDir)}`
