@@ -35,7 +35,15 @@ async function main(): Promise<number> {
       if (cfg.slots > 0) {
         // runs are opt-in (RUNNER_SLOTS). Containers started before a restart are taken back first, so `hello` lists
         // them as leases. Stopping this process leaves running containers running: the next start recovers them.
-        runs = new RunManager(cfg, id, new SocketDocker(cfg.dockerSocket), () => {}, { log });
+        runs = new RunManager(
+          cfg,
+          id,
+          new SocketDocker(cfg.dockerSocket, undefined, {
+            pullTimeoutMs: cfg.pullTimeoutSecs * 1000,
+          }),
+          () => {},
+          { log }
+        );
         const n = await runs.recover().catch((e: unknown) => {
           throw new ConfigError(
             `RUNNER_SLOTS is above 0 but Docker is not reachable at ${cfg.dockerSocket} (mount the socket): ${e instanceof Error ? e.message : String(e)}`

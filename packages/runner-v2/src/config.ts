@@ -28,6 +28,8 @@ export interface RunnerConfig {
   cpus: number;
   /** Extra time past the lease before a run the API has not renewed is killed (see the README). */
   leaseGraceSecs: number;
+  /** The longest a single image pull may take before the runner gives up on it. */
+  pullTimeoutSecs: number;
   /** Raw base64 Ed25519 key that overrides the one pinned at enrollment (rarely needed). */
   jobSpecSigningKey: string | null;
 }
@@ -84,6 +86,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
   const grace = env.RUNNER_LEASE_GRACE_SECS?.trim() ? Number(env.RUNNER_LEASE_GRACE_SECS) : 900;
   if (!Number.isInteger(grace) || grace < 0 || grace > 86_400)
     throw new ConfigError('RUNNER_LEASE_GRACE_SECS must be a whole number of seconds, 0 to 86400.');
+  const pull = env.RUNNER_PULL_TIMEOUT_SECS?.trim() ? Number(env.RUNNER_PULL_TIMEOUT_SECS) : 1800;
+  if (!Number.isInteger(pull) || pull < 10 || pull > 86_400)
+    throw new ConfigError(
+      'RUNNER_PULL_TIMEOUT_SECS must be a whole number of seconds, 10 to 86400.'
+    );
   const specKey = env.RUNNER_JOBSPEC_SIGNING_KEY?.trim() || null;
   if (specKey !== null && !isRawKey(specKey))
     throw new ConfigError(
@@ -104,6 +111,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     pidsLimit: pids,
     cpus,
     leaseGraceSecs: grace,
+    pullTimeoutSecs: pull,
     jobSpecSigningKey: specKey,
   };
 }

@@ -188,3 +188,22 @@ it('splits the multiplexed log stream across chunk boundaries', () => {
   d.push(all.subarray(20));
   expect(out).toEqual(['stdout:hello\n', 'stderr:oops\n']);
 });
+
+it('gives up on a call the daemon never answers, and a pull gets its own, longer limit', async () => {
+  answer = () => {}; // never responds
+  const d = new SocketDocker(join(dir, 's.sock'), dir, { callTimeoutMs: 60, pullTimeoutMs: 250 });
+  const t0 = Date.now();
+  await expect(d.createVolume('v', {})).rejects.toThrow(/timed out/);
+  expect(Date.now() - t0).toBeLessThan(200);
+  const t1 = Date.now();
+  await expect(d.pullImage('repo@sha256:' + 'a'.repeat(64))).rejects.toThrow(/timed out/);
+  expect(Date.now() - t1).toBeGreaterThanOrEqual(200);
+});
+
+it('does not time out a wait for a container exit', async () => {
+  answer = (_q, res) => {
+    setTimeout(() => res.writeHead(200).end('{"StatusCode":3}'), 150);
+  };
+  const d = new SocketDocker(join(dir, 's.sock'), dir, { callTimeoutMs: 60, pullTimeoutMs: 250 });
+  expect(await d.waitContainer('abc')).toBe(3);
+});

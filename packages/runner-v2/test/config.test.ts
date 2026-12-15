@@ -8,6 +8,7 @@ describe('config: limits', () => {
   it('has a lease grace of 15 minutes and a cpu count of this machine, both settable', () => {
     const c = loadConfig(base);
     expect(c.leaseGraceSecs).toBe(900);
+    expect(c.pullTimeoutSecs).toBe(1800);
     expect(c.cpus).toBeGreaterThan(0);
     const d = loadConfig({ ...base, RUNNER_LEASE_GRACE_SECS: '60', RUNNER_CPUS: '2.5' });
     expect(d).toMatchObject({ leaseGraceSecs: 60, cpus: 2.5 });
@@ -98,5 +99,14 @@ describe('config: execution settings', () => {
       /RUNNER_JOBSPEC_SIGNING_KEY/
     );
     expect(() => loadConfig({ ...base, RUNNER_PIDS_LIMIT: '0' })).toThrow(/RUNNER_PIDS_LIMIT/);
+  });
+});
+
+describe('config: pull timeout', () => {
+  it('is settable and validated, naming the variable', () => {
+    expect(loadConfig({ ...base, RUNNER_PULL_TIMEOUT_SECS: '60' }).pullTimeoutSecs).toBe(60);
+    expect(() => loadConfig({ ...base, RUNNER_PULL_TIMEOUT_SECS: '1' })).toThrow(
+      /RUNNER_PULL_TIMEOUT_SECS/
+    );
   });
 });

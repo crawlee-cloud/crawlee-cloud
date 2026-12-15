@@ -92,18 +92,34 @@ interface Reply {
 }
 
 /** The Docker Engine API over a unix socket. */
+export interface DockerTimeouts {
+  /** An ordinary call (create, start, stop, remove, inspect, list): the daemon should answer within this. */
+  callTimeoutMs?: number;
+  /** A pull streams a whole image, so it gets its own, much longer limit. */
+  pullTimeoutMs?: number;
+}
+
 export class SocketDocker implements DockerEngine {
+  private readonly callTimeoutMs: number;
+  private readonly pullTimeoutMs: number;
+
   constructor(
     private readonly socketPath: string,
     private readonly dockerConfigDir: string = process.env.DOCKER_CONFIG ??
-      join(homedir(), '.docker')
-  ) {}
+      join(homedir(), '.docker'),
+    timeouts: DockerTimeouts = {}
+  ) {
+    this.callTimeoutMs = timeouts.callTimeoutMs ?? 120_000;
+    this.pullTimeoutMs = timeouts.pullTimeoutMs ?? 30 * 60_000;
+  }
 
   private request(
     method: string,
     path: string,
     body?: unknown,
-    headers: Record<string, string> = {}
+    headers: Record<string, string> = {},
+    /** 0: no limit (a wait for a container to exit lasts as long as the run). */
+    timeoutMs: number = this.callTimeoutMs
   ): Promise<Reply> {
     return new Promise((resolve, reject) => {
       const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
@@ -122,13 +138,30 @@ export class SocketDocker implements DockerEngine {
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (c: Buffer) => chunks.push(c));
-          res.on('end', () =>
-            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) })
-          );
+          res.on('end', () => {
+            if (timer) clearTimeout(timer);
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) });
+          });
           res.on('error', reject);
         }
       );
-      req.on('error', reject);
+      // a daemon that stops answering must not hold the caller for ever: abort the socket
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(
+              () =>
+                req.destroy(
+                  new Error(
+                    `docker ${method} ${path.split('?')[0]} timed out after ${timeoutMs} ms`
+                  )
+                ),
+              timeoutMs
+            )
+          : null;
+      req.on('error', (e) => {
+        if (timer) clearTimeout(timer);
+        reject(e);
+      });
       req.end(payload);
     });
   }
@@ -137,9 +170,10 @@ export class SocketDocker implements DockerEngine {
     method: string,
     path: string,
     body?: unknown,
-    accept: number[] = [200, 201, 204]
+    accept: number[] = [200, 201, 204],
+    timeoutMs?: number
   ): Promise<Reply> {
-    const r = await this.request(method, path, body);
+    const r = await this.request(method, path, body, {}, timeoutMs);
     if (!accept.includes(r.status))
       throw new DockerError(`${method} ${path.split('?')[0]}: ${errorText(r)}`, r.status);
     return r;
@@ -167,7 +201,8 @@ export class SocketDocker implements DockerEngine {
       'POST',
       `/images/create?fromImage=${encodeURIComponent(ref)}`,
       undefined,
-      auth ? { 'x-registry-auth': auth } : {}
+      auth ? { 'x-registry-auth': auth } : {},
+      this.pullTimeoutMs
     );
     if (r.status !== 200) throw new DockerError(`pull ${ref}: ${errorText(r)}`, r.status);
     // the pull streams progress as JSON lines; a failure after the 200 comes as an `error` line
@@ -292,7 +327,13 @@ export class SocketDocker implements DockerEngine {
   }
 
   async waitContainer(id: string): Promise<number> {
-    const r = await this.ok('POST', `/containers/${id}/wait?condition=not-running`);
+    const r = await this.ok(
+      'POST',
+      `/containers/${id}/wait?condition=not-running`,
+      undefined,
+      [200, 201, 204],
+      0
+    );
     return (JSON.parse(r.body.toString()) as { StatusCode: number }).StatusCode;
   }
 

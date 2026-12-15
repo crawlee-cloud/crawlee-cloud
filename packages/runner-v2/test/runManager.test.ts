@@ -1030,7 +1030,9 @@ describe('fix round 2: a revoke while something is being created (N1, M8)', () =
     await new Promise((r) => setTimeout(r, 30));
     expect(sent.some((m) => m.type === 'decline' && m.reason === 'busy')).toBe(true);
     release();
-    await until(() => rm.leases().length === 0);
+    // (the lease is no longer listed since the revoke; the removal is what shows begin has stopped)
+    await until(() => docker.calls.some((c) => c.startsWith('removeContainer')));
+    await new Promise((r) => setTimeout(r, 30));
     expect(docker.volumes.size).toBe(0);
     expect(docker.containers.size).toBe(0);
   });
@@ -1121,5 +1123,108 @@ describe('fix round 2: recovery (M1), wait errors (M3), keep ceiling (N2), dropp
     rm.resync();
     const logs = sent.filter((m) => m.type === 'log');
     expect(logs.map((m) => m.data).join('')).toContain('[runner: log output dropped]');
+  });
+});
+
+describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared (P2), highest epoch (P3, P4)', () => {
+  it('a revoke during a pull that never ends frees the slot and the lease at once, and cleans up later', async () => {
+    const rm = make(cfg({ RUNNER_SLOTS: '1' }));
+    let release: () => void = () => {};
+    docker.pullImage = (ref) =>
+      new Promise<void>((r) => {
+        release = () => {
+          docker.images.set(ref, { id: 'i', repoDigests: [ref], repoTags: [] });
+          r();
+        };
+      });
+    await acked(rm, withVolume());
+    await until(() => !!rm.leases().length);
+    await new Promise((r) => setTimeout(r, 30));
+    rm.onRevoked('run1', 0);
+    // no longer listed (so no longer renewed), and the slot and memory are free for another run
+    expect(rm.leases()).toEqual([]);
+    rm.onOffer(offer(spec({ runId: 'run2' }), { runId: 'run2' }));
+    await until(() => sent.some((m) => m.type === 'accept' && m.runId === 'run2'));
+    // the same run at epoch 2 is still refused while begin may create something
+    rm.onOffer(offer(withVolume({ epoch: 2 }), { epoch: 2 }));
+    await until(() => sent.some((m) => m.type === 'decline' && m.reason === 'busy'));
+    // the pull finally returns: what begin makes afterwards is removed
+    release();
+    await until(
+      () => docker.volumes.size === 0 && ![...docker.containers.values()].some(() => false)
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    expect(
+      [...docker.containers.values()].filter((c) => c.req.labels[LABEL_RUN] === 'run1')
+    ).toHaveLength(0);
+    expect(docker.volumes.has('ccrun-run1-data')).toBe(false);
+  });
+
+  it('a revoke after a failed start still cleans up (starting is cleared on the fail path)', async () => {
+    const rm = make();
+    docker.startFails = 'boom';
+    await acked(rm);
+    await until(() => statuses().includes('FAILED'));
+    docker.startFails = null;
+    rm.onRevoked('run1', 0);
+    await until(() => rm.leases().length === 0);
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('a revoke after an abort during the pull still cleans up (starting is cleared on the stop path)', async () => {
+    const rm = make();
+    docker.pullResult = (ref) => {
+      rm.onAbort('run1', 1);
+      return { id: 'i', repoDigests: [ref], repoTags: [] };
+    };
+    await acked(rm);
+    await until(() => statuses().includes('ABORTED'));
+    rm.onRevoked('run1', 0);
+    await until(() => rm.leases().length === 0);
+  });
+
+  it.each([
+    ['higher epoch listed last', [1, 2]],
+    ['higher epoch listed first', [2, 1]],
+  ])('recovery keeps the highest epoch and removes the others (%s)', async (_n, order) => {
+    const old = make();
+    await startRun(old);
+    const base = docker.containers.get(docker.first).req.labels;
+    const ids = new Map<number, string>();
+    for (const e of order) {
+      const cid = await docker.createContainer({
+        name: `ccrun-run1-e${e}`,
+        image: 'x',
+        env: {},
+        labels: { ...base, [LABEL_EPOCH]: String(e) },
+        memoryMb: 1,
+        pidsLimit: 1,
+        mounts: [],
+      });
+      await docker.startContainer(cid);
+      ids.set(e, cid);
+    }
+    // the container made by startRun carries epoch 1 too: drop it so exactly epochs 1 and 2 remain
+    await docker.removeContainer(docker.first);
+    const rm = make();
+    await rm.recover();
+    await until(() => docker.containers.size === 1);
+    expect(docker.containers.has(ids.get(2))).toBe(true);
+    expect(rm.leases()).toEqual([{ runId: 'run1', epoch: 2 }]);
+  });
+
+  it('a cleanup that throws still forgets the run and does not poison later ones', async () => {
+    const rm = make();
+    await startRun(rm);
+    const list = docker.listVolumes.bind(docker);
+    let n = 0;
+    docker.listVolumes = (l) => {
+      n += 1;
+      if (n === 1) throw new Error('daemon went away');
+      return list(l);
+    };
+    rm.onRevoked('run1', 0);
+    await until(() => rm.leases().length === 0);
+    expect(docker.containers.size).toBe(0);
   });
 });

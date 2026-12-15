@@ -196,7 +196,10 @@ export class RunManager {
 
   /** Every run this machine still answers for, including one whose final status is not acknowledged yet. */
   leases(): Array<{ runId: string; epoch: number }> {
-    return [...this.runs.values()].map((r) => ({ runId: r.runId, epoch: r.epoch }));
+    // a revoked run kept only so `begin` can clean up after itself is no lease any more: never listed, never renewed
+    return [...this.runs.values()]
+      .filter((r) => !r.revoked)
+      .map((r) => ({ runId: r.runId, epoch: r.epoch }));
   }
 
   get activeCount(): number {
@@ -346,8 +349,13 @@ export class RunManager {
     run.revoked = true;
     for (const w of run.ackWaiters.splice(0)) w.resolve(false);
     // `begin` is still creating things: it sees the flag after its next await, removes what it made, and forgets the
-    // run. Forgetting it here would free its volume names while a create is in flight.
-    if (run.starting) return;
+    // run. Forgetting it here would free its volume names while a create is in flight. But a docker call that hangs
+    // must not hold the slot and the memory meanwhile: free them now, and keep only the names (and a `busy` answer).
+    if (run.starting) {
+      run.active = false;
+      this.notifyIdle();
+      return;
+    }
     // a forced removal stops a running container, and also takes one that was created but not started yet
     void this.cleanup(run).then(() => this.forget(run));
   }
@@ -412,7 +420,10 @@ export class RunManager {
    * The memory they hold comes from the container's label (a container without one counts as 0).
    */
   async recover(): Promise<number> {
-    const found = await this.docker.listContainers({ [LABEL_RUNNER]: this.id.runnerId });
+    // the highest epoch of a run is the one the API can still hold; the others are strays, removed below
+    const found = (await this.docker.listContainers({ [LABEL_RUNNER]: this.id.runnerId })).sort(
+      (a, b) => Number(b.labels[LABEL_EPOCH]) - Number(a.labels[LABEL_EPOCH])
+    );
     let n = 0;
     for (const c of found) {
       const runId = c.labels[LABEL_RUN];
@@ -716,7 +727,12 @@ export class RunManager {
   /** Remove the container and every volume of the run (once, however many callers ask). */
   private cleanup(run: Run): Promise<void> {
     // not memoised: `begin` may create something after an earlier cleanup ran; a repeat is cheap and idempotent
-    const next = (run.cleaning ?? Promise.resolve()).then(() => this.doCleanup(run));
+    // the link never rejects: one failed cleanup must neither poison the next nor leave a run that is never forgotten
+    const next = (run.cleaning ?? Promise.resolve()).then(() =>
+      this.doCleanup(run).catch((e: unknown) => {
+        this.log(`run ${run.runId}: cleanup failed: ${String(e)}`);
+      })
+    );
     run.cleaning = next;
     return next;
   }
@@ -789,6 +805,7 @@ export class RunManager {
 
   private finish(run: Run, status: Status, message?: string): void {
     if (run.revoked) return this.forget(run);
+    run.starting = false;
     run.active = false;
     run.terminal = TERMINAL.has(status);
     this.report(run, status, message);
