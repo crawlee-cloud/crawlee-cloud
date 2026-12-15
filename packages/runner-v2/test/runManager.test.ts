@@ -968,3 +968,158 @@ describe('fix round 1: capacity, logs, limits', () => {
     await until(() => sent.some((m) => m.type === 'log'));
   });
 });
+
+const withVolume = (extra: Partial<JobSpec> = {}) =>
+  spec({
+    container: {
+      image: spec().container.image,
+      mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+    },
+    ...extra,
+  });
+
+describe('fix round 2: a revoke while something is being created (N1, M8)', () => {
+  it('a revoke while a volume is being created leaves no volume', async () => {
+    const rm = make();
+    const create = docker.createVolume.bind(docker);
+    docker.createVolume = async (n, l) => {
+      rm.onRevoked('run1', 0);
+      await new Promise((r) => setTimeout(r, 20));
+      return create(n, l);
+    };
+    await acked(rm, withVolume());
+    await new Promise((r) => setTimeout(r, 150));
+    expect(docker.volumes.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(rm.leases()).toEqual([]);
+  });
+
+  it('a revoke while the container is being created, with a volume already made, leaves nothing', async () => {
+    const rm = make();
+    const create = docker.createContainer.bind(docker);
+    docker.createContainer = async (req) => {
+      rm.onRevoked('run1', 0);
+      await new Promise((r) => setTimeout(r, 20));
+      return create(req);
+    };
+    await acked(rm, withVolume());
+    await new Promise((r) => setTimeout(r, 150));
+    expect(docker.volumes.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(docker.calls.some((c) => c.startsWith('startContainer'))).toBe(false);
+    expect(rm.leases()).toEqual([]);
+  });
+
+  it('the revoked run keeps its slot (and its volume names) until begin has stopped', async () => {
+    const rm = make();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const create = docker.createContainer.bind(docker);
+    docker.createContainer = async (req) => {
+      await gate;
+      return create(req);
+    };
+    await acked(rm, withVolume());
+    await until(() => docker.calls.some((c) => c.startsWith('createVolume')));
+    await new Promise((r) => setTimeout(r, 20));
+    rm.onRevoked('run1', 0);
+    await new Promise((r) => setTimeout(r, 30));
+    // begin is still creating: epoch 2 must not be taken on yet
+    expect(rm.capacity().slots).toBe(2);
+    rm.onOffer(offer(withVolume({ epoch: 2 }), { epoch: 2 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sent.some((m) => m.type === 'decline' && m.reason === 'busy')).toBe(true);
+    release();
+    await until(() => rm.leases().length === 0);
+    expect(docker.volumes.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+  });
+});
+
+describe('fix round 2: recovery (M1), wait errors (M3), keep ceiling (N2), dropped output', () => {
+  it('a second container of the same run with another epoch is removed on recovery', async () => {
+    const old = make();
+    await startRun(old);
+    const first = docker.first;
+    const other = await docker.createContainer({
+      name: 'ccrun-run1-2',
+      image: 'x',
+      env: {},
+      labels: { ...docker.containers.get(first).req.labels, 'crawlee-cloud.epoch': '2' },
+      memoryMb: 1,
+      pidsLimit: 1,
+      mounts: [],
+    });
+    await docker.startContainer(other);
+    const rm = make();
+    await rm.recover();
+    await until(() => !docker.containers.has(other) || !docker.containers.has(first));
+    expect(docker.containers.size).toBe(1);
+    expect(rm.leases()).toHaveLength(1);
+  });
+
+  it('a recovered running container gets its timeout back from a label', async () => {
+    const old = make();
+    await startRun(old, spec({ timeoutSecs: 5 }));
+    const cid = docker.first;
+    expect(Number(docker.containers.get(cid).req.labels['crawlee-cloud.deadline'])).toBeGreaterThan(
+      0
+    );
+    docker.containers.get(cid).req.labels['crawlee-cloud.deadline'] = String(Date.now() + 30);
+    sent = [];
+    const rm = make();
+    await rm.recover();
+    await until(() => statuses().includes('TIMED_OUT'), 2000);
+  });
+
+  it('when the inspect after a failed wait fails too, the run is not reported FAILED', async () => {
+    const old = make();
+    await startRun(old);
+    const cid = docker.first;
+    const wait = docker.waitContainer.bind(docker);
+    const inspect = docker.inspectContainer.bind(docker);
+    let down = true;
+    let n = 0;
+    docker.waitContainer = (c) => (n++ === 0 ? Promise.reject(new Error('hang up')) : wait(c));
+    sent = [];
+    docker.inspectContainer = (c) => (down ? Promise.reject(new Error('daemon down')) : inspect(c));
+    docker.followLogs = () => Promise.resolve(); // the stream ends with the connection
+    const rm = make();
+    await rm.recover();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(statuses()).not.toContain('FAILED');
+    down = false;
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+  });
+
+  it('removes a finished run that the API never acknowledges, after the keep ceiling', async () => {
+    const rm = new RunManager(cfg(), id, docker, (m) => sent.push(m), {
+      log: () => {},
+      timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, keepMs: 80 },
+    });
+    await startRun(rm);
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(docker.containers.size).toBe(1);
+    await until(() => docker.containers.size === 0, 1000);
+    expect(rm.leases()).toEqual([]);
+  });
+
+  it('says so, once the socket is back, that output was dropped at the end of a run', async () => {
+    const rm = make();
+    let up = true;
+    rm.setLink({ connected: () => up, congested: () => false });
+    await startRun(rm);
+    const cid = docker.first;
+    up = false;
+    docker.emit(cid, 'stdout', 'lost');
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(sent.filter((m) => m.type === 'log')).toHaveLength(0);
+    up = true;
+    rm.resync();
+    const logs = sent.filter((m) => m.type === 'log');
+    expect(logs.map((m) => m.data).join('')).toContain('[runner: log output dropped]');
+  });
+});

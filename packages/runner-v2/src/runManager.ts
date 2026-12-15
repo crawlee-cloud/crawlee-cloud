@@ -43,6 +43,8 @@ export interface RunTiming {
   /** The runner-wide log budget: this many frames at once, then one per `logRefillMs`. */
   logBurst: number;
   logRefillMs: number;
+  /** A finished run's container is kept at most this long for the final ack; then it is removed. */
+  keepMs: number;
 }
 
 const DEFAULT_TIMING: Omit<RunTiming, 'leaseGraceMs'> = {
@@ -54,10 +56,13 @@ const DEFAULT_TIMING: Omit<RunTiming, 'leaseGraceMs'> = {
   // the API allows 200 frames at once, then 50 a second, on a socket; stay well under it (hello, metrics, status)
   logBurst: 40,
   logRefillMs: 50,
+  keepMs: 15 * 60_000,
 };
 
 export const LABEL_RUNNER = 'crawlee-cloud.runner';
 export const LABEL_RUN = 'crawlee-cloud.run';
+/** Epoch ms at which the run's timeout fires; lets a restarted runner keep enforcing it. */
+export const LABEL_DEADLINE = 'crawlee-cloud.deadline';
 export const LABEL_EPOCH = 'crawlee-cloud.epoch';
 export const LABEL_MEMORY = 'crawlee-cloud.memory-mb';
 
@@ -103,6 +108,13 @@ interface Run {
   /** When the API last heard from this runner (a hello or metrics frame that went out). */
   lastRenewal: number;
   cleaning: Promise<void> | null;
+  /** `begin` has not yet handed the run to `supervise`: it still creates things, so a revoke is left to it. */
+  starting: boolean;
+  /** Epoch ms of the timeout, put on the container as a label. */
+  deadline: number | null;
+  keepTimer: NodeJS.Timeout | null;
+  /** Output was dropped when the socket was down at the end: say so after the reconnect. */
+  dropped: boolean;
   ackWaiters: Array<{ seq: number; resolve: (ok: boolean) => void }>;
 }
 
@@ -294,6 +306,10 @@ export class RunManager {
       leaseTtlMs: leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
       lastRenewal: Date.now(),
       cleaning: null,
+      starting: true,
+      deadline: null,
+      keepTimer: null,
+      dropped: false,
       ackWaiters: [],
     };
     this.runs.set(runId, run);
@@ -329,8 +345,10 @@ export class RunManager {
     if (!run || (epoch !== 0 && epoch !== run.epoch)) return;
     run.revoked = true;
     for (const w of run.ackWaiters.splice(0)) w.resolve(false);
+    // `begin` is still creating things: it sees the flag after its next await, removes what it made, and forgets the
+    // run. Forgetting it here would free its volume names while a create is in flight.
+    if (run.starting) return;
     // a forced removal stops a running container, and also takes one that was created but not started yet
-    if (!run.containerId && !run.volumes.length && run.active) return this.forget(run);
     void this.cleanup(run).then(() => this.forget(run));
   }
 
@@ -340,7 +358,13 @@ export class RunManager {
 
   /** After a reconnect: say again where every run stands (the API ignores a seq it has already seen). */
   resync(): void {
-    for (const run of this.runs.values()) this.resend(run);
+    for (const run of this.runs.values()) {
+      this.resend(run);
+      if (run.dropped) {
+        run.dropped = false;
+        this.send({ type: 'log', runId: run.runId, epoch: run.epoch, data: DROP_MARK });
+      }
+    }
   }
 
   /** The API refused everything about this socket's runs, or the process is ending: nothing to do but let go. */
@@ -393,7 +417,13 @@ export class RunManager {
     for (const c of found) {
       const runId = c.labels[LABEL_RUN];
       const epoch = Number(c.labels[LABEL_EPOCH]);
-      if (!runId || !Number.isInteger(epoch) || this.runs.has(runId)) continue;
+      if (!runId || !Number.isInteger(epoch)) continue;
+      const have = this.runs.get(runId);
+      if (have) {
+        // another epoch of a run already taken back: only one can be the lease, the other must not keep running
+        if (have.epoch !== epoch) void this.removeStray(c.id, runId, epoch);
+        continue;
+      }
       n += 1;
       // an earlier seq may already be acknowledged: continue above any the earlier process can have used
       const run: Run = {
@@ -415,6 +445,10 @@ export class RunManager {
         leaseTtlMs: DEFAULT_LEASE_TTL_MS,
         lastRenewal: Date.now(),
         cleaning: null,
+        starting: false,
+        deadline: null,
+        keepTimer: null,
+        dropped: false,
         ackWaiters: [],
       };
       this.runs.set(runId, run);
@@ -423,6 +457,11 @@ export class RunManager {
         `recovered run ${runId} (container ${!c.started ? 'never started' : c.running ? 'running' : 'finished'})`
       );
       this.report(run, 'RUNNING');
+      const deadline = Number(c.labels[LABEL_DEADLINE]);
+      if (c.running && Number.isFinite(deadline) && deadline > 0) {
+        run.deadline = deadline;
+        this.armTimeout(run, deadline);
+      }
       // created and never started: Docker reports exit code 0 for it, which is not an outcome
       if (!c.started) {
         void this.finishFailed(run, 'the container never started (the runner stopped first)');
@@ -463,8 +502,10 @@ export class RunManager {
     this.send({ type: 'accept', runId, epoch });
     this.report(run, 'RUNNING');
     // the timeout runs from the accept: time spent waiting for the ack or pulling counts against it
-    if (spec.timeoutSecs)
-      this.armTimeout(run, Date.now() + spec.timeoutSecs * this.timing.secondMs);
+    if (spec.timeoutSecs) {
+      run.deadline = Date.now() + spec.timeoutSecs * this.timing.secondMs;
+      this.armTimeout(run, run.deadline);
+    }
     const acked = await this.waitAck(run, 1);
 
     const fail = (m: string) => this.finishFailed(run, m);
@@ -512,7 +553,10 @@ export class RunManager {
         name: `ccrun-${runId}-${epoch}`,
         image,
         env: spec.env,
-        labels: this.labels(run),
+        labels: {
+          ...this.labels(run),
+          ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
+        },
         memoryMb: spec.memoryMb,
         cpus: Math.max(0.05, (this.cfg.cpus * spec.memoryMb) / this.cfg.memoryMb),
         pidsLimit: this.cfg.pidsLimit,
@@ -529,13 +573,15 @@ export class RunManager {
       // running yet and did nothing, so stop it now.
       if (run.revoked && (await gone())) return;
       if (run.stopReason) await this.docker.killContainer(run.containerId).catch(() => {});
+      run.starting = false;
+      if (run.revoked && (await gone())) return;
     } catch (e) {
       if (await gone()) return;
       return await fail(
         `could not start: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
       );
     }
-    const info = await this.docker.inspectContainer(run.containerId);
+    const info = await this.docker.inspectContainer(run.containerId).catch(() => null);
     await this.supervise(run, info);
   }
 
@@ -570,7 +616,19 @@ export class RunManager {
         break;
       } catch {
         // a failed wait says nothing about the run: look again, and wait again while it still runs
-        const now = await this.docker.inspectContainer(id).catch(() => null);
+        let now: ContainerInfo | null;
+        try {
+          now = await this.docker.inspectContainer(id);
+        } catch {
+          // the daemon does not answer: the container may well be running, so the outcome is not known. Keep trying
+          // (a revoke, or the lease deadline, ends this).
+          if (run.revoked) {
+            code = -1;
+            break;
+          }
+          await sleep(this.timing.logFlushMs);
+          continue;
+        }
         if (now?.running && !run.revoked) {
           await sleep(this.timing.logFlushMs);
           continue;
@@ -657,12 +715,29 @@ export class RunManager {
 
   /** Remove the container and every volume of the run (once, however many callers ask). */
   private cleanup(run: Run): Promise<void> {
-    run.cleaning ??= this.doCleanup(run);
-    return run.cleaning;
+    // not memoised: `begin` may create something after an earlier cleanup ran; a repeat is cheap and idempotent
+    const next = (run.cleaning ?? Promise.resolve()).then(() => this.doCleanup(run));
+    run.cleaning = next;
+    return next;
+  }
+
+  /** A container of another epoch of a run that is already taken back: remove it, with its volumes. */
+  private async removeStray(id: string, runId: string, epoch: number): Promise<void> {
+    this.log(`run ${runId}: removing a container of epoch ${epoch}`);
+    await this.docker.removeContainer(id).catch(() => {});
+    const found = await this.docker
+      .listVolumes({
+        [LABEL_RUNNER]: this.id.runnerId,
+        [LABEL_RUN]: runId,
+        [LABEL_EPOCH]: String(epoch),
+      })
+      .catch(() => [] as string[]);
+    for (const v of found) await this.docker.removeVolume(v).catch(() => {});
   }
 
   private async doCleanup(run: Run): Promise<void> {
     if (run.timeout) clearTimeout(run.timeout);
+    if (run.keepTimer) clearTimeout(run.keepTimer);
     if (run.containerId)
       await this.docker.removeContainer(run.containerId).catch((e: unknown) => {
         this.log(`run ${run.runId}: could not remove the container: ${String(e)}`);
@@ -717,6 +792,16 @@ export class RunManager {
     run.active = false;
     run.terminal = TERMINAL.has(status);
     this.report(run, status, message);
+    if (run.terminal && !run.keepTimer) {
+      // the container waits for the final ack, but not for ever: a status the API never answers must not pin disk
+      run.keepTimer = setTimeout(() => {
+        this.log(
+          `run ${run.runId}: no acknowledgement of the final status; removing what was kept`
+        );
+        void this.cleanup(run).then(() => this.forget(run));
+      }, this.timing.keepMs);
+      run.keepTimer.unref?.();
+    }
     this.notifyIdle();
   }
 
@@ -730,6 +815,7 @@ export class RunManager {
   private forget(run: Run): void {
     if (run.timeout) clearTimeout(run.timeout);
     if (run.logTimer) clearTimeout(run.logTimer);
+    if (run.keepTimer) clearTimeout(run.keepTimer);
     run.active = false;
     if (this.runs.get(run.runId) === run) this.runs.delete(run.runId);
     if (!this.runs.size && this.watchdog) {
@@ -833,6 +919,7 @@ export class RunManager {
       if (final) {
         if (!this.link.connected()) {
           run.logBuf = '';
+          run.dropped = true;
           return;
         }
       } else if (Date.now() < this.pausedUntil) {
