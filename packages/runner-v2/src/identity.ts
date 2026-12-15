@@ -228,8 +228,9 @@ export async function markStopped(
 /**
  * The stop record, honoured only if it is well formed and names the runner saved in identity.json; anything else
  * (damaged, another runner's, no identity) is ignored and reported through `log`, so a stray file can't park a runner.
- * A well-formed record is still honoured when identity.json exists but can't be read: the runner couldn't start
- * anyway, and exiting would only make Docker restart it in a loop.
+ * A well-formed record is still honoured when identity.json is damaged (its content, not an I/O error, which is
+ * thrown): the runner couldn't start anyway, and exiting would only make Docker restart it in a loop. That record
+ * can't be checked against the runner; writing it takes write access to the 0700 data folder, which could do worse.
  */
 export async function readStopped(
   dataDir: string,
@@ -250,11 +251,14 @@ export async function readStopped(
     rec = null;
   }
   let stored: Stored | null = null;
-  let unreadable = false;
+  let damaged = false;
   try {
     stored = await readStored(identityPath(dataDir));
-  } catch {
-    unreadable = true; // there but damaged or unreadable (a missing one reads as null)
+  } catch (err) {
+    // only damaged content counts (a missing file reads as null); an I/O error such as EACCES or EIO may pass, so it
+    // is thrown rather than parking the runner on a record that can't be checked against the identity
+    if (!(err instanceof EnrollError || err instanceof SyntaxError)) throw err;
+    damaged = true;
   }
   const valid =
     rec !== null &&
@@ -262,10 +266,10 @@ export async function readStopped(
     typeof rec.at === 'string' &&
     typeof rec.apiUrl === 'string' &&
     typeof rec.runnerId === 'string' &&
-    (unreadable ||
+    (damaged ||
       (stored !== null && rec.runnerId === stored.runnerId && rec.apiUrl === stored.apiUrl));
-  if (valid && unreadable)
-    log(`${identityPath(dataDir)} can't be read; honouring ${stoppedPath(dataDir)} anyway`);
+  if (valid && damaged)
+    log(`${identityPath(dataDir)} is damaged; honouring ${stoppedPath(dataDir)} anyway`);
   if (!valid) {
     log(
       `ignoring ${stoppedPath(dataDir)}: damaged, or not about the runner saved in ${identityPath(dataDir)}`

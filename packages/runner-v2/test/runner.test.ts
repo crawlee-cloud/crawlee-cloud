@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -304,8 +304,12 @@ describe('review fixes', () => {
     expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
     await writeFile(join(parked, 'identity.json'), JSON.stringify({ v: 1 }));
     expect(await readStopped(parked)).toMatchObject({ reason: 'runner revoked' });
-    // but not when there is no identity at all, or when the record itself is damaged
+    // an I/O error reading the identity is thrown, never taken as damage (it may pass)
     await rm(join(parked, 'identity.json'));
+    await mkdir(join(parked, 'identity.json')); // EISDIR
+    await expect(readStopped(parked)).rejects.toThrow();
+    await rm(join(parked, 'identity.json'), { recursive: true });
+    // but not when there is no identity at all, or when the record itself is damaged
     expect(await readStopped(parked)).toBeNull();
     await writeFile(join(parked, 'identity.json'), '{broken');
     await writeFile(join(parked, 'stopped.json'), '{"reason":1}');
