@@ -1,0 +1,121 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { LogDemux, SocketDocker } from '../src/docker.js';
+
+let dir: string;
+let server: http.Server;
+let seen: Array<{ method: string; url: string; body: string; auth?: string }>;
+let answer: (req: http.IncomingMessage, res: http.ServerResponse) => void;
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'rv2-sock-'));
+  seen = [];
+  server = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => (b += d));
+    req.on('end', () => {
+      seen.push({
+        method: req.method ?? '',
+        url: req.url ?? '',
+        body: b,
+        auth: req.headers['x-registry-auth'] as string | undefined,
+      });
+      answer(req, res);
+    });
+  });
+  await new Promise<void>((r) => server.listen(join(dir, 's.sock'), r));
+});
+afterEach(async () => {
+  await new Promise<void>((r) => server.close(() => r()));
+  await rm(dir, { recursive: true, force: true });
+});
+const docker = () => new SocketDocker(join(dir, 's.sock'), dir);
+
+it('creates a container from a fixed, hardened request', async () => {
+  answer = (_q, res) =>
+    res.writeHead(201, { 'content-type': 'application/json' }).end('{"Id":"abc"}');
+  const id = await docker().createContainer({
+    name: 'rv2-x',
+    image: 'repo@sha256:' + 'a'.repeat(64),
+    env: { A: 'b' },
+    labels: { l: '1' },
+    memoryMb: 256,
+    pidsLimit: 100,
+    networkMode: 'bridge',
+    mounts: [
+      { type: 'volume', source: 'ccrun-r-abc', target: '/data' },
+      { type: 'tmpfs', target: '/tmp' },
+    ],
+    securityOpt: ['no-new-privileges'],
+  });
+  expect(id).toBe('abc');
+  const body = JSON.parse(seen[0].body);
+  expect(seen[0].url).toBe('/containers/create?name=rv2-x');
+  expect(body.Env).toEqual(['A=b']);
+  expect(body.HostConfig).toMatchObject({
+    Memory: 256 * 1024 * 1024,
+    MemorySwap: 256 * 1024 * 1024,
+    PidsLimit: 100,
+    CapDrop: ['ALL'],
+    Privileged: false,
+    AutoRemove: false,
+    NetworkMode: 'bridge',
+    SecurityOpt: ['no-new-privileges'],
+  });
+  expect(body.HostConfig.Binds).toBeUndefined();
+  expect(body.HostConfig.Devices).toBeUndefined();
+  expect(body.HostConfig.Mounts).toEqual([
+    { Type: 'volume', Source: 'ccrun-r-abc', Target: '/data', VolumeOptions: { NoCopy: false } },
+    { Type: 'tmpfs', Target: '/tmp' },
+  ]);
+});
+
+it('reads images, tells a missing one from an error, and fails a pull that errors after the 200', async () => {
+  answer = (q, res) => {
+    if (q.url?.startsWith('/images/create'))
+      return void res.writeHead(200).end('{"status":"pulling"}\n{"error":"denied"}\n');
+    if (q.url?.includes('missing')) return void res.writeHead(404).end('{"message":"no"}');
+    res.writeHead(200).end('{"Id":"sha256:1","RepoDigests":["r@sha256:2"]}');
+  };
+  expect(await docker().inspectImage('here')).toEqual({
+    id: 'sha256:1',
+    repoDigests: ['r@sha256:2'],
+  });
+  expect(await docker().inspectImage('missing')).toBeNull();
+  await expect(docker().pullImage('r@sha256:2')).rejects.toThrow(/denied/);
+});
+
+it("sends this machine's docker login with a pull, for the matching registry only", async () => {
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(
+    join(dir, 'config.json'),
+    JSON.stringify({ auths: { 'ghcr.io': { auth: Buffer.from('u:p:w').toString('base64') } } })
+  );
+  answer = (_q, res) => res.writeHead(200).end('{"status":"ok"}\n');
+  await docker().pullImage('ghcr.io/acme/x@sha256:' + 'a'.repeat(64));
+  await docker().pullImage('quay.io/acme/x@sha256:' + 'a'.repeat(64));
+  expect(JSON.parse(Buffer.from(seen[0].auth ?? '', 'base64url').toString())).toEqual({
+    username: 'u',
+    password: 'p:w',
+  });
+  expect(seen[1].auth).toBeUndefined();
+});
+
+it('splits the multiplexed log stream across chunk boundaries', () => {
+  const out: string[] = [];
+  const d = new LogDemux((s, b) => out.push(`${s}:${b.toString()}`));
+  const frame = (k: number, t: string) => {
+    const h = Buffer.alloc(8);
+    h[0] = k;
+    h.writeUInt32BE(Buffer.byteLength(t), 4);
+    return Buffer.concat([h, Buffer.from(t)]);
+  };
+  const all = Buffer.concat([frame(1, 'hello\n'), frame(2, 'oops\n'), frame(0, 'stdin')]);
+  d.push(all.subarray(0, 5));
+  d.push(all.subarray(5, 20));
+  d.push(all.subarray(20));
+  expect(out).toEqual(['stdout:hello\n', 'stderr:oops\n']);
+});
