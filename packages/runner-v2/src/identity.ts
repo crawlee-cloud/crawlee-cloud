@@ -17,6 +17,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path';
 import { CHALLENGE_CONTEXT } from '@crawlee-cloud/runner-protocol';
 import type { RunnerConfig } from './config.js';
+import { isRawKey } from './rawKey.js';
 import { retryAfterMs } from './retryAfter.js';
 
 export interface Identity {
@@ -44,10 +45,6 @@ interface Stored {
   jobSpecSigningKey?: string;
   enrolledAt: string;
 }
-
-/** A raw 32-byte key as standard base64. */
-export const isRawKey = (v: unknown): v is string =>
-  typeof v === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(v) && Buffer.from(v, 'base64').length === 32;
 
 export class EnrollError extends Error {
   constructor(

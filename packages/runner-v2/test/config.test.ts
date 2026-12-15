@@ -57,3 +57,32 @@ describe('allowed images', () => {
     expect(() => parseAllowedImages(' , ')).toThrow(/no images/);
   });
 });
+
+describe('config: execution settings', () => {
+  it('runs nothing unless RUNNER_SLOTS is above 0', () => {
+    expect(loadConfig(base)).toMatchObject({ slots: 0, dockerSocket: '/var/run/docker.sock' });
+    expect(loadConfig(base).jobSpecSigningKey).toBeNull();
+    expect(loadConfig({ ...base, RUNNER_SLOTS: '4' }).slots).toBe(4);
+    for (const bad of ['-1', '1.5', 'x', '1000'])
+      expect(() => loadConfig({ ...base, RUNNER_SLOTS: bad })).toThrow(/RUNNER_SLOTS/);
+  });
+  it('takes a socket path, a pids limit and an optional signing-key override', () => {
+    const key = Buffer.alloc(32, 1).toString('base64');
+    const c = loadConfig({
+      ...base,
+      RUNNER_DOCKER_SOCKET: '/run/user/1000/docker.sock',
+      RUNNER_PIDS_LIMIT: '512',
+      RUNNER_JOBSPEC_SIGNING_KEY: key,
+    });
+    expect(c).toMatchObject({
+      dockerSocket: '/run/user/1000/docker.sock',
+      pidsLimit: 512,
+      jobSpecSigningKey: key,
+    });
+    expect(loadConfig(base).pidsLimit).toBe(1024);
+    expect(() => loadConfig({ ...base, RUNNER_JOBSPEC_SIGNING_KEY: 'abc' })).toThrow(
+      /RUNNER_JOBSPEC_SIGNING_KEY/
+    );
+    expect(() => loadConfig({ ...base, RUNNER_PIDS_LIMIT: '0' })).toThrow(/RUNNER_PIDS_LIMIT/);
+  });
+});
