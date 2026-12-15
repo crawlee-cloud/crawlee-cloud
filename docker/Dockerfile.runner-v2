@@ -1,0 +1,26 @@
+# Runner for the runner protocol v2 (packages/runner-v2).
+# Build from the repo root: docker build -f docker/Dockerfile.runner-v2 -t runner-v2 .
+FROM node:22-slim AS builder
+WORKDIR /app
+COPY package*.json tsconfig.base.json ./
+COPY packages/runner-protocol/package.json ./packages/runner-protocol/
+COPY packages/runner-v2/package.json ./packages/runner-v2/
+RUN npm ci --ignore-scripts --workspace=@crawlee-cloud/runner-protocol --workspace=@crawlee-cloud/runner-v2 --include-workspace-root=false
+COPY packages/runner-protocol ./packages/runner-protocol
+COPY packages/runner-v2 ./packages/runner-v2
+RUN npm run build --workspace=@crawlee-cloud/runner-protocol && npm run build --workspace=@crawlee-cloud/runner-v2 \
+  && npm prune --omit=dev --workspace=@crawlee-cloud/runner-v2 --include-workspace-root=false
+
+FROM node:22-slim
+ENV NODE_ENV=production RUNNER_DATA_DIR=/data
+WORKDIR /app
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages/runner-protocol/package.json ./node_modules/@crawlee-cloud/runner-protocol/package.json
+COPY --from=builder /app/packages/runner-protocol/dist ./node_modules/@crawlee-cloud/runner-protocol/dist
+COPY --from=builder /app/packages/runner-v2/package.json ./
+COPY --from=builder /app/packages/runner-v2/dist ./dist
+VOLUME ["/data"]
+LABEL org.opencontainers.image.title="Crawlee Cloud runner (protocol v2)" \
+      org.opencontainers.image.source="https://github.com/crawlee-cloud/crawlee-platform" \
+      org.opencontainers.image.licenses="MIT"
+CMD ["node", "dist/main.js"]

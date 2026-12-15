@@ -1,0 +1,201 @@
+/**
+ * One outbound WebSocket to the API, signed in on every connection (runner protocol v2):
+ *   server `challenge {nonce}` -> runner `hello {signature, instanceId, capacity, leases}` -> server `welcome`,
+ * then `ping` every PING_INTERVAL_MS and `metrics` every METRICS_INTERVAL_MS. The API spreads queued runs over every
+ * connected runner with free slots and memory (one VPS or many), so each machine reports its own capacity.
+ *
+ * This first version runs nothing: it reports `slots: 0`, so the scheduler never offers it a run, and it declines any
+ * offer that arrives anyway. Reconnects back off with jitter; 429/503 honour Retry-After; a revoked runner or a bad key
+ * (4401, 4403, HTTP 401/404) stops it for good, since retrying can't help.
+ */
+import { randomUUID } from 'node:crypto';
+import { METRICS_INTERVAL_MS, PING_INTERVAL_MS } from '@crawlee-cloud/runner-protocol';
+import WebSocket from 'ws';
+import type { RunnerConfig } from './config.js';
+import { signChallenge, type Identity } from './identity.js';
+
+export type Stop = { fatal: true; reason: string };
+
+export interface ConnectionDeps {
+  WebSocketImpl?: typeof WebSocket;
+  log?: (m: string) => void;
+  /** Delays, injectable for tests. */
+  backoff?: { baseMs: number; maxMs: number; slowMs: number };
+  pingMs?: number;
+  metricsMs?: number;
+}
+
+const FATAL_CLOSES = new Map([
+  [4401, "the API refused this runner's signature (key changed or runner removed)"],
+  [4403, 'this runner was revoked in the dashboard'],
+]);
+const SLOW_CLOSES = new Set([4423]); // account frozen: wait, an unfreeze lets it back in
+
+export class RunnerConnection {
+  readonly instanceId = randomUUID();
+  private ws: WebSocket | null = null;
+  private timers: NodeJS.Timeout[] = [];
+  private retry: NodeJS.Timeout | null = null;
+  private attempt = 0;
+  private stopped = false;
+  private connectedAt = 0;
+  private done!: (s: Stop | null) => void;
+  readonly finished: Promise<Stop | null>;
+  connected = false;
+
+  constructor(
+    private readonly cfg: RunnerConfig,
+    private readonly id: Identity,
+    private readonly deps: ConnectionDeps = {}
+  ) {
+    this.finished = new Promise((r) => (this.done = r));
+  }
+
+  private get log() {
+    return this.deps.log ?? ((m: string) => console.log(`${new Date().toISOString()} ${m}`));
+  }
+
+  get url(): string {
+    const u = new URL('/runners/connect', this.cfg.apiUrl.replace(/^http/, 'ws'));
+    u.searchParams.set('workspace', this.id.workspaceId);
+    u.searchParams.set('runner', this.id.runnerId);
+    return u.toString();
+  }
+
+  start(): Promise<Stop | null> {
+    this.open();
+    return this.finished;
+  }
+
+  /** Graceful stop (SIGTERM): close the socket and don't reconnect. */
+  stop(): void {
+    this.stopped = true;
+    if (this.retry) clearTimeout(this.retry);
+    this.clearTimers();
+    this.ws?.close(1000, 'runner stopping');
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED) this.done(null);
+  }
+
+  private capacity() {
+    return { slots: 0, memoryMb: this.cfg.memoryMb };
+  }
+
+  private open(): void {
+    if (this.stopped) return;
+    const Impl = this.deps.WebSocketImpl ?? WebSocket;
+    const ws = new Impl(this.url, {
+      headers: this.cfg.accessHeaders,
+      followRedirects: false,
+      handshakeTimeout: 15_000,
+    });
+    this.ws = ws;
+    let retryAfterMs: number | null = null;
+    let fatal: string | null = null;
+
+    ws.on('unexpected-response', (_req, res) => {
+      const s = res.statusCode ?? 0;
+      const ra = Number(res.headers['retry-after']);
+      if (s >= 300 && s < 400)
+        fatal = `the API redirected the connection (${s}). Behind Cloudflare Access, set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.`;
+      else if (s === 401 || s === 404)
+        fatal = `the API doesn't know this runner (${s}); it may have been removed. Enroll again with a new token.`;
+      else if (s === 403)
+        retryAfterMs = this.backoffCfg.slowMs; // account frozen, closed or suspended
+      else if (Number.isFinite(ra) && ra > 0) retryAfterMs = ra * 1000;
+      this.log(`connection refused: HTTP ${s}`);
+      res.resume();
+      ws.terminate();
+    });
+    ws.on('error', (err) => this.log(`connection error: ${err.message}`));
+    ws.on('message', (data: Buffer) => this.onMessage(ws, data.toString('utf8'))); // ws hands text frames over as a Buffer
+    ws.on('close', (code, reason) => {
+      this.clearTimers();
+      const was = this.connected;
+      this.connected = false;
+      if (this.ws === ws) this.ws = null;
+      if (was) this.log(`disconnected (${code}${reason.length ? ` ${String(reason)}` : ''})`);
+      const why = fatal ?? FATAL_CLOSES.get(code);
+      if (why) {
+        this.stopped = true;
+        this.log(`stopping: ${why}`);
+        return this.done({ fatal: true, reason: why });
+      }
+      if (this.stopped) return this.done(null);
+      // a connection that held a while resets the backoff
+      if (was && Date.now() - this.connectedAt > 60_000) this.attempt = 0;
+      this.schedule(SLOW_CLOSES.has(code) ? this.backoffCfg.slowMs : retryAfterMs);
+    });
+  }
+
+  private get backoffCfg() {
+    return this.deps.backoff ?? { baseMs: 1_000, maxMs: 60_000, slowMs: 5 * 60_000 };
+  }
+
+  private schedule(fixedMs: number | null): void {
+    const { baseMs, maxMs } = this.backoffCfg;
+    const exp = Math.min(maxMs, baseMs * 2 ** this.attempt);
+    const ms = fixedMs ?? Math.round(exp * (0.8 + Math.random() * 0.4)); // ±20% so many runners don't reconnect in step
+    this.attempt += 1;
+    this.log(`reconnecting in ${Math.round(ms / 1000)} s`);
+    this.retry = setTimeout(() => this.open(), ms);
+  }
+
+  private send(ws: WebSocket, m: Record<string, unknown>): void {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
+  }
+
+  private onMessage(ws: WebSocket, text: string): void {
+    let m: Record<string, unknown>;
+    try {
+      m = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    switch (m.type) {
+      case 'challenge':
+        if (typeof m.nonce !== 'string') return;
+        this.send(ws, {
+          type: 'hello',
+          signature: signChallenge(this.id, m.nonce),
+          instanceId: this.instanceId,
+          capacity: this.capacity(),
+          leases: [],
+        });
+        return;
+      case 'welcome':
+        this.connected = true;
+        this.connectedAt = Date.now();
+        this.log(`connected as runner ${this.id.runnerId}`);
+        this.timers.push(
+          setInterval(() => this.send(ws, { type: 'ping' }), this.deps.pingMs ?? PING_INTERVAL_MS)
+        );
+        this.timers.push(
+          setInterval(
+            () => this.send(ws, { type: 'metrics', capacity: this.capacity(), leases: [] }),
+            this.deps.metricsMs ?? METRICS_INTERVAL_MS
+          )
+        );
+        return;
+      case 'offer':
+        // never expected (slots: 0); answer at once so the run goes to another runner without waiting out the offer
+        if (typeof m.runId === 'string' && typeof m.epoch === 'number')
+          this.send(ws, { type: 'decline', runId: m.runId, epoch: m.epoch });
+        return;
+      case 'drain':
+        this.send(ws, { type: 'drained' }); // no runs to finish
+        return;
+      case 'error':
+        this.log(
+          `API error: ${typeof m.code === 'string' ? m.code : ''} ${typeof m.message === 'string' ? m.message : ''}`.trim()
+        );
+        return;
+      default:
+        return; // pong, ack, resume, lease_revoked, abort: nothing to do without runs
+    }
+  }
+
+  private clearTimers(): void {
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+  }
+}
