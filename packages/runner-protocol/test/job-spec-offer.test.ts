@@ -15,12 +15,18 @@ describe('offer with a job spec envelope', () => {
     const r = parseServerMessage({ ...base, jobSpec: { ...env, extra: 1 } });
     expect(r.ok && r.message).toEqual({ ...base, jobSpec: env });
   });
+  it('takes the largest sealed spec the sender produces (3 MiB of ciphertext chars: a 256 KB spec that escapes heavily seals to about 1.4 M)', () => {
+    for (const n of [1_400_000, 3 * 1024 * 1024, 4 * 1024 * 1024]) {
+      const r = parseServerMessage({ ...base, jobSpec: { ...env, ct: 'A'.repeat(n) } });
+      expect(r.ok, String(n)).toBe(true);
+    }
+  });
   it('rejects a malformed envelope', () => {
     for (const bad of [
       { ...env, v: 2 },
       { ...env, epk: 5 },
       { ...env, iv: '' },
-      { ...env, ct: 'x'.repeat(1_100_000) },
+      { ...env, ct: 'x'.repeat(4 * 1024 * 1024 + 1) },
       'str',
       null,
       [],

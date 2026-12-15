@@ -275,8 +275,12 @@ const positive: FieldCheck = (v) => typeof v === 'number' && Number.isSafeIntege
 /** `lease_revoked` echoes the epoch a runner claimed, which may be 0. */
 const nonNegative: FieldCheck = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
-/** Longest sealed job spec the runner will look at (base64 chars). */
-export const MAX_JOB_SPEC_CT_LENGTH = 1_000_000;
+/**
+ * Longest sealed job spec the runner will look at (base64 chars of the ciphertext). The control plane seals at most
+ * 3 MiB of those, so this leaves headroom; a spec that escapes heavily (a 256 KB input can seal to about 1.4 M
+ * chars) must still get through.
+ */
+export const MAX_JOB_SPEC_CT_LENGTH = 4 * 1024 * 1024;
 const b64 =
   (max: number): FieldCheck =>
   (v) =>
