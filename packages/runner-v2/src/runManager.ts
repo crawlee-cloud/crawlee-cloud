@@ -261,7 +261,7 @@ export class RunManager {
     if (!run || (epoch !== 0 && epoch !== run.epoch)) return;
     run.revoked = true;
     for (const w of run.ackWaiters.splice(0)) w.resolve(false);
-    if (!run.active) return this.forget(run);
+    if (!run.active || !run.containerId) return this.forget(run);
     if (run.containerId) void this.docker.killContainer(run.containerId).catch(() => {});
   }
 
@@ -340,6 +340,13 @@ export class RunManager {
     if (local) {
       const have = await this.docker.inspectImage(imageId);
       if (!have || have.id !== imageId) return this.refuse(run, 'image_not_present');
+      // the ID alone says nothing about which image it is: the machine must carry it under the repository the spec
+      // names, and that repository must be one the owner allowed
+      const tagged = have.repoTags.some((t) => {
+        const r = tagRepository(t);
+        return r === pinnedRepository(spec.container.image) && isAllowed(r, this.cfg.allowedImages);
+      });
+      if (!tagged) return this.refuse(run, 'image_not_allowed');
     }
     for (const v of names)
       if (await this.docker.volumeExists(v)) return this.refuse(run, 'volume_exists');
@@ -382,7 +389,10 @@ export class RunManager {
         securityOpt: vetted.securityOpt ?? ['no-new-privileges'],
       };
       run.containerId = await this.docker.createContainer(req);
-      if (run.revoked) return await this.cleanup(run);
+      if (run.revoked) {
+        await this.cleanup(run);
+        return this.forget(run);
+      }
       await this.docker.startContainer(run.containerId);
     } catch (e) {
       return await fail(
@@ -447,7 +457,9 @@ export class RunManager {
     if (!spec.input) return;
     const store = spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID;
     const token = spec.env.APIFY_TOKEN;
-    const base = spec.env.APIFY_API_BASE_URL?.replace(/\/+$/, '') ?? this.cfg.apiUrl;
+    // the runner's own call goes to the API it enrolled with, never to an address the spec names: the token and the
+    // access headers must not leave for a host the spec chose
+    const base = this.cfg.apiUrl.replace(/\/+$/, '');
     if (!store || !token) throw new Error('the spec has an input but no key-value store or token');
     const body =
       spec.input.encoding === 'base64'
@@ -541,7 +553,7 @@ export class RunManager {
     if (run.timeout) clearTimeout(run.timeout);
     if (run.logTimer) clearTimeout(run.logTimer);
     run.active = false;
-    this.runs.delete(run.runId);
+    if (this.runs.get(run.runId) === run) this.runs.delete(run.runId);
     this.notifyIdle();
   }
 
@@ -613,4 +625,11 @@ function takeFrame(s: string): string {
     if (Buffer.byteLength(JSON.stringify(cut)) <= MAX_FRAME_BYTES || n <= 1) return cut;
     n = Math.floor(n / 2);
   }
+}
+
+/** `ghcr.io:443/acme/app:1.2` -> `ghcr.io:443/acme/app` (a colon after the last slash is a tag). */
+function tagRepository(tag: string): string {
+  const slash = tag.lastIndexOf('/');
+  const colon = tag.indexOf(':', slash + 1);
+  return colon === -1 ? tag : tag.slice(0, colon);
 }

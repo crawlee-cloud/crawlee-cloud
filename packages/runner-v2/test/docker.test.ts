@@ -83,6 +83,7 @@ it('reads images, tells a missing one from an error, and fails a pull that error
   expect(await docker().inspectImage('here')).toEqual({
     id: 'sha256:1',
     repoDigests: ['r@sha256:2'],
+    repoTags: [],
   });
   expect(await docker().inspectImage('missing')).toBeNull();
   await expect(docker().pullImage('r@sha256:2')).rejects.toThrow(/denied/);

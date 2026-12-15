@@ -29,6 +29,8 @@ export interface ContainerRequest {
 export interface ImageInfo {
   id: string;
   repoDigests: string[];
+  /** `repo:tag` names the machine holds the image under. */
+  repoTags: string[];
 }
 
 export interface ContainerInfo {
@@ -145,8 +147,12 @@ export class SocketDocker implements DockerEngine {
       [200, 404]
     );
     if (r.status === 404) return null;
-    const j = JSON.parse(r.body.toString()) as { Id: string; RepoDigests?: string[] | null };
-    return { id: j.Id, repoDigests: j.RepoDigests ?? [] };
+    const j = JSON.parse(r.body.toString()) as {
+      Id: string;
+      RepoDigests?: string[] | null;
+      RepoTags?: string[] | null;
+    };
+    return { id: j.Id, repoDigests: j.RepoDigests ?? [], repoTags: j.RepoTags ?? [] };
   }
 
   async pullImage(ref: string): Promise<void> {

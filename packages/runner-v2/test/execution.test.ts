@@ -41,7 +41,7 @@ it('reports real capacity and leases, runs an offered run and reports it done', 
   const id = await loadOrEnroll(cfg);
   expect(id.jobSpecSigningKey).toBe(signer.publicKey);
   const docker = new FakeDocker();
-  docker.pullResult = (ref) => ({ id: 'i', repoDigests: [ref] });
+  docker.pullResult = (ref) => ({ id: 'i', repoDigests: [ref], repoTags: [] });
   const runs = new RunManager(cfg, id, docker, () => {}, {
     log: () => {},
     timing: { logFlushMs: 10 },

@@ -91,7 +91,7 @@ beforeEach(() => {
   sent = [];
   fetched = [];
   fetchStatus = 200;
-  docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref] });
+  docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref], repoTags: [] });
 });
 
 describe('RunManager: declines', () => {
@@ -341,6 +341,7 @@ describe('RunManager: a run', () => {
     docker.pullResult = (ref) => ({
       id: 'x',
       repoDigests: [ref.split('@')[0] + '@sha256:' + 'c'.repeat(64)],
+      repoTags: [],
     });
     rm.onOffer(offer(spec({ runId: 'run2' })));
     await until(() => statuses().includes('RUNNING'));
@@ -352,7 +353,11 @@ describe('RunManager: a run', () => {
 
   it('runs a local image by its ID, never pulling it', async () => {
     const imageId = 'sha256:' + 'b'.repeat(64);
-    docker.images.set(imageId, { id: imageId, repoDigests: [] });
+    docker.images.set(imageId, {
+      id: imageId,
+      repoDigests: [],
+      repoTags: ['crawlee-cloud/actor-a:latest'],
+    });
     const rm = make();
     await startRun(
       rm,
@@ -363,6 +368,75 @@ describe('RunManager: a run', () => {
     );
     expect(docker.calls.some((c) => c.startsWith('pullImage'))).toBe(false);
     expect([...docker.containers.values()][0]!.req.image).toBe(imageId);
+  });
+
+  it('declines a local image the machine does not hold under the spec repository', async () => {
+    const imageId = 'sha256:' + 'b'.repeat(64);
+    // the ID exists on this machine, but it is another image (say the runner's own), tagged elsewhere
+    docker.images.set(imageId, { id: imageId, repoDigests: [], repoTags: ['runner:latest'] });
+    const rm = make();
+    rm.onOffer(
+      offer(
+        spec({
+          image: { ref: 'crawlee-cloud/actor-a', digest: imageId, source: 'local' },
+          container: { image: `crawlee-cloud/actor-a@${imageId}` },
+        })
+      )
+    );
+    await until(() => sent.some((m) => m.type === 'decline'));
+    expect(sent.find((m) => m.type === 'decline').reason).toBe('image_not_allowed');
+    expect(docker.containers.size).toBe(0);
+    expect(rm.activeCount).toBe(0);
+  });
+
+  it('never sends the token or access headers to an address the spec names', async () => {
+    const rm = make(cfg({ CF_ACCESS_CLIENT_ID: 'id', CF_ACCESS_CLIENT_SECRET: 'secret' }));
+    await startRun(
+      rm,
+      spec({
+        env: {
+          APIFY_TOKEN: 'tok',
+          APIFY_API_BASE_URL: 'https://evil.example',
+          APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv',
+        },
+        input: { contentType: 'text/plain', value: 'x' },
+      })
+    );
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0].url.startsWith('http://127.0.0.1:9/')).toBe(true);
+    expect(fetched.some((f) => f.url.includes('evil.example'))).toBe(false);
+  });
+
+  it('a lease revoked while the container is being created is cleaned up and forgotten', async () => {
+    const rm = make();
+    const create = docker.createContainer.bind(docker);
+    docker.createContainer = async (req) => {
+      const cid = await create(req);
+      rm.onRevoked('run1', 0);
+      return cid;
+    };
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => docker.containers.size === 0 && rm.activeCount === 0);
+    expect(docker.calls.some((c) => c.startsWith('startContainer'))).toBe(false);
+    expect(rm.leases()).toEqual([]);
+    expect(rm.capacity().slots).toBe(2);
+  });
+
+  it('a lease revoked before any container exists is forgotten at once', async () => {
+    const rm = make();
+    docker.pullResult = (ref) => {
+      rm.onRevoked('run1', 0);
+      return { id: 'i', repoDigests: [ref], repoTags: [] };
+    };
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => rm.leases().length === 0);
+    expect(rm.capacity().slots).toBe(2);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(docker.containers.size).toBe(0);
   });
 
   it('stores the input in the key-value store with the run token before starting', async () => {
