@@ -1,6 +1,6 @@
 /**
  * The runner's identity: an Ed25519 signing key (signs every connection's challenge) and an X25519 encryption key
- * (job specs will be sealed to it), made on this machine at first start. The public halves are registered with the
+ * (job specs are sealed to it), made on this machine at first start. The public halves are registered with the
  * one-time enroll token; the private keys never leave `dataDir/identity.json` (mode 0600). Later starts reuse it,
  * so a restart needs no new token. Until the API answers, the keys wait in `dataDir/enroll-pending.json` (0600, bound
  * to the API and the token's hash), so a retry after a lost answer sends the same keys and gets the same runner.
@@ -24,6 +24,13 @@ export interface Identity {
   workspaceId: string;
   runnerId: string;
   signingKey: KeyObject;
+  /** The X25519 private key job specs are sealed to. */
+  encryptionKey: KeyObject;
+  /**
+   * The control plane's job-spec signing key (raw Ed25519, base64), pinned when this runner enrolled. Absent for a
+   * runner enrolled before job specs existed: it can't run jobs until it enrolls again.
+   */
+  jobSpecSigningKey?: string;
   enrolledAt: string;
 }
 
@@ -34,8 +41,13 @@ interface Stored {
   runnerId: string;
   signingKeyPem: string;
   encryptionKeyPem: string;
+  jobSpecSigningKey?: string;
   enrolledAt: string;
 }
+
+/** A raw 32-byte key as standard base64. */
+export const isRawKey = (v: unknown): v is string =>
+  typeof v === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(v) && Buffer.from(v, 'base64').length === 32;
 
 export class EnrollError extends Error {
   constructor(
@@ -92,11 +104,22 @@ export async function loadOrEnroll(
       throw damagedError(path);
     }
     if (signingKey.asymmetricKeyType !== 'ed25519') throw damagedError(path);
+    let encryptionKey: KeyObject;
+    try {
+      encryptionKey = createPrivateKey(stored.encryptionKeyPem);
+    } catch {
+      throw damagedError(path);
+    }
+    if (encryptionKey.asymmetricKeyType !== 'x25519') throw damagedError(path);
     return {
       apiUrl: stored.apiUrl,
       workspaceId: stored.workspaceId,
       runnerId: stored.runnerId,
       signingKey,
+      encryptionKey,
+      ...(isRawKey(stored.jobSpecSigningKey)
+        ? { jobSpecSigningKey: stored.jobSpecSigningKey }
+        : {}),
       enrolledAt: stored.enrolledAt,
     };
   }
@@ -136,7 +159,7 @@ export async function loadOrEnroll(
       true
     );
   const out = (await res.json().catch(() => null)) as {
-    data?: { workspaceId?: string; runnerId?: string };
+    data?: { workspaceId?: string; runnerId?: string; jobSpecSigningKey?: string };
     error?: { type?: string; message?: string };
   } | null;
   if (res.status !== 201 || !out?.data?.workspaceId || !out.data.runnerId) {
@@ -166,6 +189,9 @@ export async function loadOrEnroll(
     runnerId: out.data.runnerId,
     signingKeyPem: pem(ed),
     encryptionKeyPem: pem(x),
+    ...(isRawKey(out.data.jobSpecSigningKey)
+      ? { jobSpecSigningKey: out.data.jobSpecSigningKey }
+      : {}),
     enrolledAt: new Date().toISOString(),
   };
   await writeSecret(path, JSON.stringify(s));
@@ -179,6 +205,8 @@ export async function loadOrEnroll(
     workspaceId: s.workspaceId,
     runnerId: s.runnerId,
     signingKey: ed,
+    encryptionKey: x,
+    ...(s.jobSpecSigningKey ? { jobSpecSigningKey: s.jobSpecSigningKey } : {}),
     enrolledAt: s.enrolledAt,
   };
 }
