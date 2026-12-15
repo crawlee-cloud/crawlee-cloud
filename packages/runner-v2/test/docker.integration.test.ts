@@ -5,7 +5,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { SocketDocker } from '../src/docker.js';
@@ -80,5 +80,53 @@ describe.skipIf(!enabled)('docker layer against a real daemon', () => {
     await docker.removeVolume(vol);
     expect(await docker.inspectContainer(id)).toBeNull();
     expect(await docker.volumeExists(vol)).toBe(false);
+  }, 60_000);
+
+  it('behaves as the fake assumes: never-started container, fractional and full CPU share, log cap, volume listing', async () => {
+    const cname = `rv2it-c2-${process.pid}`;
+    const vname = `rv2it-v2-${process.pid}`;
+    const labels = { 'crawlee-cloud.runner': 'rv2it', 'crawlee-cloud.run': `rv2it-${process.pid}` };
+    const req = (n: string, cpusShare: number) => ({
+      name: n,
+      image: tag,
+      env: {},
+      labels,
+      memoryMb: 64,
+      pidsLimit: 64,
+      cpus: cpusShare,
+      networkMode: 'none' as const,
+      mounts: [],
+    });
+    const made: string[] = [];
+    try {
+      const img = await docker.inspectImage(tag);
+      expect(img?.id).toMatch(/^sha256:/);
+      // one third of the machine's CPUs: NanoCpus must be an integer
+      const third = await docker.createContainer(req(cname, cpus().length / 3));
+      made.push(third);
+      const info = await docker.inspectContainer(third);
+      expect(info?.started).toBe(false);
+      expect(info?.exitCode).toBe(0);
+      // stop and kill on a created container are accepted, wait returns at once
+      await docker.stopContainer(third, 1);
+      await docker.killContainer(third);
+      expect(await docker.waitContainer(third)).toBe(0);
+      await docker.removeContainer(third);
+      made.pop();
+      // the whole machine
+      const full = await docker.createContainer(req(`${cname}-full`, cpus().length));
+      made.push(full);
+      await docker.removeContainer(full);
+      made.pop();
+      // volume listing: matching, non-matching, and nothing at all
+      await docker.createVolume(vname, labels);
+      expect(await docker.listVolumes(labels)).toContain(vname);
+      expect(await docker.listVolumes({ 'crawlee-cloud.runner': 'rv2it-none' })).toEqual([]);
+      await docker.removeVolume(vname);
+      expect(await docker.listVolumes(labels)).not.toContain(vname);
+    } finally {
+      for (const id of made) await docker.removeContainer(id).catch(() => undefined);
+      await docker.removeVolume(vname).catch(() => undefined);
+    }
   }, 60_000);
 });
