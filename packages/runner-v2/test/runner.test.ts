@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -167,13 +167,29 @@ describe('connection', () => {
 
     api.upgradeStatus = 429;
     const logs: string[] = [];
-    const c = new RunnerConnection(cfg(), id, { ...fast, log: (m) => logs.push(m) });
+    // honoured within [baseMs, slowMs]: here up to 5 s, so the server's 1 s stands
+    const c = new RunnerConnection(cfg(), id, {
+      ...fast,
+      backoff: { baseMs: 20, maxMs: 50, slowMs: 5000 },
+      log: (m) => logs.push(m),
+    });
     const done = c.start();
     await until(() => logs.some((l) => l.includes('reconnecting in 1 s'))); // Retry-After: 1
     api.upgradeStatus = null;
     await until(() => c.connected, 4000);
     c.stop();
     await done;
+    // with a 60 ms ceiling the same 1 s is clamped down: a server can't stall the runner past slowMs
+    api.upgradeStatus = 429;
+    const logs2: string[] = [];
+    const c2 = new RunnerConnection(cfg(), id, { ...fast, log: (m) => logs2.push(m) });
+    const done2 = c2.start();
+    await until(() => logs2.some((l) => l.includes('reconnecting in 0 s')));
+    expect(logs2.some((l) => l.includes('reconnecting in 1 s'))).toBe(false);
+    api.upgradeStatus = null;
+    await until(() => c2.connected, 4000);
+    c2.stop();
+    await done2;
   });
 
   it('gives every process its own instance id, so two machines on one identity are told apart', async () => {
@@ -243,10 +259,33 @@ describe('review fixes', () => {
     api.sockets[0].close(4403, 'runner revoked');
     const end = await done;
     expect(end).toMatchObject({ permanent: true });
-    await markStopped(dir, end.reason);
-    expect(await readStopped(dir)).toMatchObject({ reason: expect.stringContaining('revoked') });
+    await markStopped(dir, id, end.reason);
+    expect(await readStopped(dir)).toMatchObject({
+      reason: expect.stringContaining('revoked'),
+      runnerId: id.runnerId,
+    });
+    // a damaged record, or one about another runner, is ignored rather than parking the runner
+    const logs: string[] = [];
+    await writeFile(join(dir, 'stopped.json'), 'null');
+    expect(await readStopped(dir, (m) => logs.push(m))).toBeNull();
+    await markStopped(dir, { apiUrl: id.apiUrl, runnerId: 'someone-else' }, 'x');
+    expect(await readStopped(dir, (m) => logs.push(m))).toBeNull();
+    expect(logs).toHaveLength(2);
+    // the record is written without following a planted link
+    const target = join(await mkdtemp(join(tmpdir(), 'elsewhere-')), 'f');
+    await writeFile(target, 'keep');
+    await rm(join(dir, 'stopped.json'));
+    await symlink(target, join(dir, 'stopped.json'));
+    await markStopped(dir, id, 'revoked');
+    expect(await readFile(target, 'utf8')).toBe('keep');
     api.upgradeStatus = 302;
     expect(await new RunnerConnection(cfg(), id, fast).start()).toMatchObject({ permanent: false });
+    api.upgradeStatus = 404; // a plain HTTP answer could be a proxy's: fatal, never permanent
+    expect(await new RunnerConnection(cfg(), id, fast).start()).toMatchObject({
+      fatal: true,
+      permanent: false,
+    });
+    api.upgradeStatus = null;
     expect(await readStopped(await mkdtemp(join(tmpdir(), 'none-')))).toBeNull();
   });
 });
