@@ -1,6 +1,7 @@
 {
   "name": "@crawlee-cloud/runner-v2",
-  "version": "0.1.0",
+  "private": true,
+  "version": "1.7.0",
   "description": "Runner for the runner protocol v2: enrolls with a one-time token, keeps one signed outbound WebSocket. This first version takes no runs.",
   "type": "module",
   "main": "./dist/main.js",
@@ -21,7 +22,7 @@
     "prepack": "npm run clean && npm run build"
   },
   "dependencies": {
-    "@crawlee-cloud/runner-protocol": "^1.7.0",
+    "@crawlee-cloud/runner-protocol": "*",
     "ws": "^8.18.0"
   },
   "devDependencies": {

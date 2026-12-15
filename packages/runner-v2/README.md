@@ -2,7 +2,7 @@
 
 The runner for the runner protocol v2. It runs on your machine, enrolls once with a one-time token, and keeps one outbound, signed WebSocket to the API. It needs no inbound ports.
 
-**Status:** this first version enrolls, connects and stays online, but takes no runs. It reports `slots: 0`, so the API never offers it work. Running Actors (job specs, leases, the container sandbox) comes next.
+**Status:** private (not published) until it runs Actors. This first version enrolls, connects and stays online, but takes no runs. It reports `slots: 0`, so the API never offers it work. Running Actors (job specs, leases, the container sandbox) comes next.
 
 ## Run it
 
@@ -28,7 +28,7 @@ One runner per machine. Add machines to add capacity: the API spreads queued run
 | `RUNNER_DATA_DIR`                                | `/data`              | Where `identity.json` (keys, mode 0600) is kept.                                                                                                                              |
 | `RUNNER_NAME`                                    | host name            | Shown in the dashboard.                                                                                                                                                       |
 | `RUNNER_MEMORY_MB`                               | the machine's memory | Memory reported to the API.                                                                                                                                                   |
-| `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | none                 | Only for an API behind Cloudflare Access (staging). Set both or neither.                                                                                                      |
+| `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | none                 | Only for an API behind Cloudflare Access. Set both or neither.                                                                                                                |
 
 ## Behaviour
 

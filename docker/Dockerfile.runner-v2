@@ -21,6 +21,6 @@ COPY --from=builder /app/packages/runner-v2/package.json ./
 COPY --from=builder /app/packages/runner-v2/dist ./dist
 VOLUME ["/data"]
 LABEL org.opencontainers.image.title="Crawlee Cloud runner (protocol v2)" \
-      org.opencontainers.image.source="https://github.com/crawlee-cloud/crawlee-platform" \
+      org.opencontainers.image.source="https://github.com/crawlee-cloud/crawlee-cloud" \
       org.opencontainers.image.licenses="MIT"
 CMD ["node", "dist/main.js"]
