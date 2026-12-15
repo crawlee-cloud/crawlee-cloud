@@ -207,8 +207,17 @@ async function pendingKeys(
 ): Promise<{ ed: KeyObject; x: KeyObject }> {
   const p = pendingPath(cfg.dataDir);
   const tokenSha256 = sha256(cfg.enrollToken ?? '');
+  let text: string | null = null;
   try {
-    const v = JSON.parse(await readFile(p, 'utf8')) as Partial<Pending> | null;
+    text = await readFile(p, 'utf8');
+  } catch (err) {
+    // only a missing file means "no keys yet"; an I/O error (EACCES, EIO) may pass, and replacing the file now would
+    // lose keys the API may already hold for this token, so retry later without touching it
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+      throw new EnrollError(`Can't read ${p}: ${(err as Error).message}`, false);
+  }
+  try {
+    const v = (text === null ? null : JSON.parse(text)) as Partial<Pending> | null;
     if (
       v &&
       v.v === 1 &&
@@ -225,7 +234,7 @@ async function pendingKeys(
       }
     }
   } catch {
-    // missing or damaged: make new keys below
+    // damaged content: make new keys below
   }
   const ed = generateKeyPairSync('ed25519').privateKey;
   const x = generateKeyPairSync('x25519').privateKey;

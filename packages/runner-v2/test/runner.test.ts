@@ -451,8 +451,20 @@ describe('review fixes', () => {
     const b = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-b' }));
     expect(api.enrolls[1].signingKey).not.toBe(api.enrolls[0].signingKey);
     expect(b.runnerId).toBe('r2');
+    // a pending file that can't be read is left alone and retried later (it may hold the keys the API has)
+    if (process.getuid?.() !== 0) {
+      await writeFile(join(dir, 'enroll-pending.json'), 'keep');
+      await chmod(join(dir, 'enroll-pending.json'), 0o000);
+      await rm(identityPath(dir));
+      await expect(loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }))).rejects.toMatchObject({
+        fatal: false,
+        message: expect.stringContaining("Can't read"),
+      });
+      await chmod(join(dir, 'enroll-pending.json'), 0o600);
+      expect(await readFile(join(dir, 'enroll-pending.json'), 'utf8')).toBe('keep');
+    }
     // a damaged pending file is replaced, and the spent token with other keys is refused as before
-    await rm(identityPath(dir));
+    await rm(identityPath(dir), { force: true });
     await writeFile(join(dir, 'enroll-pending.json'), '{broken');
     await expect(loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 'tok-a' }))).rejects.toMatchObject({
       fatal: true,
