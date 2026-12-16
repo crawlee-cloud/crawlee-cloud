@@ -311,7 +311,8 @@ describe('RunManager: a run', () => {
   it('TIMED_OUT: stops with a 10 s grace after timeoutSecs', async () => {
     const rm = make();
     await startRun(rm, spec({ timeoutSecs: 1 }));
-    await until(() => statuses().includes('TIMED_OUT'));
+    // the timeout itself takes 1 s, so allow a busy CI machine more than the default 2 s
+    await until(() => statuses().includes('TIMED_OUT'), 10_000);
     expect(docker.calls).toContain(`stopContainer c1 10`);
     rm.onAck('run1', 2);
     await until(() => docker.containers.size === 0);

@@ -16,7 +16,7 @@
  *    (`localAddresses`) are refused too. A plain-HTTP Upgrade gets 501; a destination's 1xx or malformed status, 502.
  *  - Logs: counts only, at close. Never a URL, a host or a credential.
  */
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { promises as dns } from 'node:dns';
 import http from 'node:http';
 import net from 'node:net';
@@ -121,7 +121,7 @@ export class ProxyGateway {
   private outbound = 0;
   private allowed: Set<string> | null = null;
   private allowedNet: { list: net.BlockList; except: Set<string> } | null = null;
-  private readonly passDigest: Buffer;
+  private readonly passBytes: Buffer;
   private readonly picker: UpstreamPicker | null;
   private readonly lookup: LookupFn;
   private readonly refused: (ip: string) => boolean;
@@ -130,8 +130,8 @@ export class ProxyGateway {
   private addr: { host: string; port: number } | null = null;
 
   constructor(private readonly o: GatewayOptions) {
-    // a digest only to compare equal-length buffers in constant time; the password is random and never stored
-    this.passDigest = createHash('sha256').update(o.password).digest();
+    // compared byte for byte in constant time; the password is random and fixed-length, so its length is no secret
+    this.passBytes = Buffer.from(o.password, 'utf8');
     if (o.mode === 'upstream') {
       if (!o.upstreams?.length) throw new Error('upstream mode needs upstreams');
       this.picker = new UpstreamPicker(o.upstreams);
@@ -250,8 +250,9 @@ export class ProxyGateway {
   private authorized(header: string | undefined): ProxyUsername | 'auth' | 'bad_user' {
     const creds = parseBasicAuth(header);
     if (!creds) return 'auth';
-    const d = createHash('sha256').update(creds.pass).digest();
-    if (!timingSafeEqual(d, this.passDigest)) return 'auth';
+    const given = Buffer.from(creds.pass, 'utf8');
+    if (given.length !== this.passBytes.length || !timingSafeEqual(given, this.passBytes))
+      return 'auth';
     return parseProxyUsername(creds.user) ?? 'bad_user';
   }
 
