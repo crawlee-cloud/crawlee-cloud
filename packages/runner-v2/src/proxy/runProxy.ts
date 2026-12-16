@@ -33,6 +33,9 @@ export const PROXY_ENV_NAMES = [
 /** A failure with a text safe to report (no host, address or credential). */
 export class ProxySetupError extends Error {}
 
+/** Docker would not create the run's network: usually no address pool left (see the README). */
+export class NetworkCreateError extends ProxySetupError {}
+
 export type GatewayFactory = (o: GatewayOptions) => ProxyGateway;
 
 export interface ProxyHandle {
@@ -131,8 +134,14 @@ export class RunProxies {
     let networkId: string;
     try {
       networkId = await this.docker.createNetwork(name, labels);
-    } catch {
-      throw new ProxySetupError(
+    } catch (e) {
+      // Docker's own text names the pool problem; it holds no credential
+      const why = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+      this.o.log(
+        `Docker could not create a run network: ${why}. If it is out of address pools, set ` +
+          '"default-address-pools" in daemon.json (see the README, Proxy gateway)'
+      );
+      throw new NetworkCreateError(
         "could not create the run's network (is Docker out of address pools?)"
       );
     }
@@ -230,25 +239,32 @@ export class RunProxies {
 
   /**
    * Closes the gateway (if any) and removes every network carrying `labels` (the run's own, or all of this
-   * runner's), leaving out those in `keep`. The containers on them must be gone first.
+   * runner's), leaving out those in `keep`. The containers on them must be gone first. Returns how many it removed.
    */
   async release(
     h: ProxyHandle | null,
     labels: Record<string, string>,
     keep: ReadonlySet<string> = new Set()
-  ): Promise<void> {
+  ): Promise<number> {
     if (h) await h.gateway.close().catch(() => {});
     const ids = new Set(await this.docker.listNetworks(labels).catch(() => [] as string[]));
     if (h) ids.add(h.networkId);
-    if (!ids.size) return;
+    if (!ids.size) return 0;
     const selfId = await this.selfId().catch(() => null);
+    let removed = 0;
     for (const id of ids) {
       if (keep.has(id)) continue;
       if (selfId) await this.docker.disconnectNetwork(id, selfId).catch(() => {});
-      await this.docker.removeNetwork(id).catch((e: unknown) => {
-        this.o.log(`could not remove a run network: ${e instanceof Error ? e.message : String(e)}`);
-      });
+      await this.docker.removeNetwork(id).then(
+        () => removed++,
+        (e: unknown) => {
+          this.o.log(
+            `could not remove a run network: ${e instanceof Error ? e.message : String(e)}`
+          );
+        }
+      );
     }
+    return removed;
   }
 
   /** Ids of the networks carrying `labels`. */

@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
 import type { Identity } from '../src/identity.js';
 import type { JobSpec } from '../src/jobSpec.js';
@@ -1365,10 +1365,11 @@ const allowed = (g: ProxyGateway) =>
 const makeP = (
   c = cfg(),
   inContainer = false,
-  send: (m: Record<string, unknown>) => void = (m) => sent.push(m)
+  send: (m: Record<string, unknown>) => void = (m) => sent.push(m),
+  log: (m: string) => void = () => {}
 ) =>
   new RunManager(c, id, docker, send, {
-    log: () => {},
+    log,
     timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
     fetch: () => Promise.resolve(new Response(null, { status: 200 })),
     proxyGateway: gw,
@@ -1481,6 +1482,75 @@ describe('RunManager: the proxy gateway', () => {
     expect(m).toContain("could not create the run's network");
     expect(m).not.toContain('10.0.0.0');
     expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
+  });
+
+  it('after a network create fails: logs the fix, declines proxied offers with no_network, takes the rest', async () => {
+    const logs: string[] = [];
+    const rm = makeP(cfg({ RUNNER_SLOTS: '6', RUNNER_MEMORY_MB: '4096' }), false, undefined, (m) =>
+      logs.push(m)
+    );
+    // a proxied run that holds a network, so the window can end by a removal
+    await startRun(rm, spec({ runId: 'run0', proxy: { mode: 'direct' } }));
+    docker.createNetworkFails = 'all predefined address pools have been fully subnetted';
+    rm.onOffer(offer(spec({ runId: 'run1', proxy: { mode: 'direct' } })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    const log = logs.join('\n');
+    expect(log).toContain('Docker could not create a run network');
+    expect(log).toContain('default-address-pools');
+    // proxied: declined, nothing made
+    const before = docker.calls.length;
+    rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+    expect(declined()).toBe('no_network');
+    expect(docker.calls.slice(before).some((c) => c.startsWith('createNetwork'))).toBe(false);
+    // a proxied spec without a network needs no run network: still taken
+    rm.onOffer(
+      offer(
+        spec({
+          runId: 'run3',
+          proxy: { mode: 'direct' },
+          container: { image: `ghcr.io/acme/actor@${DIGEST}`, networkMode: 'none' },
+        })
+      )
+    );
+    // no proxy at all: taken
+    rm.onOffer(offer(spec({ runId: 'run4' })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 4);
+    expect(sent.filter((m) => m.type === 'decline')).toHaveLength(1);
+    // the pools free up: a run network is removed, and proxied offers are taken again
+    docker.createNetworkFails = null;
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    rm.onAck(
+      'run0',
+      sent.filter((m) => m.type === 'run_status' && m.runId === 'run0').at(-1)?.seq as number
+    );
+    await until(() => docker.networks.size === 0);
+    await new Promise((r) => setTimeout(r, 20));
+    rm.onOffer(offer(spec({ runId: 'run5', proxy: { mode: 'direct' } })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 5);
+    expect(sent.filter((m) => m.type === 'decline')).toHaveLength(1);
+  });
+
+  it('the no_network window also ends on its own after a minute', async () => {
+    docker.createNetworkFails = 'no pools';
+    const rm = makeP();
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    docker.createNetworkFails = null;
+    const now = Date.now();
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now + 61_000);
+    try {
+      const expiresAt = new Date(now + 300_000).toISOString();
+      rm.onOffer(offer(spec({ runId: 'run2', expiresAt, proxy: { mode: 'direct' } })));
+      expect(declined()).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
   });
 
   it.each([

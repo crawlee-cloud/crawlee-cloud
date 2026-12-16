@@ -29,6 +29,7 @@ import type { Identity } from './identity.js';
 import { JobSpecError, openJobSpec, validateJobSpec, type JobSpec } from './jobSpec.js';
 import {
   LABEL_PROXY,
+  NetworkCreateError,
   ProxySetupError,
   RunProxies,
   type GatewayFactory,
@@ -83,6 +84,8 @@ const STOP_GRACE_SECS = 10;
 const MAX_INPUT_BYTES = 256 * 1024;
 /** The longest delay a timer holds (2^31-1 ms); a longer run timeout re-arms for the rest. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** How long offers needing a run network are declined after Docker refused to create one. */
+const NO_NETWORK_MS = 60_000;
 const DROP_MARK = '[runner: log output dropped]\n';
 /** The lease TTL assumed for a run found again after a restart (the API's default). */
 const DEFAULT_LEASE_TTL_MS = 180_000;
@@ -132,6 +135,11 @@ interface Run {
 export class RunManager {
   private readonly runs = new Map<string, Run>();
   private draining = false;
+  /**
+   * Until when offers that need a run network are declined `no_network`: Docker just refused to create one (usually
+   * no address pool left). Cleared when a run network is removed.
+   */
+  private noNetworkUntil = 0;
   private pausedUntil = 0;
   private idleWaiters: Array<() => void> = [];
   private readonly timing: RunTiming;
@@ -302,6 +310,8 @@ export class RunManager {
       const pc = checkJobSpecProxy(spec.proxy);
       if (!pc.ok || !pc.vetted) return decline('spec_proxy', pc.refusals.join(','));
       proxy = pc.vetted;
+      if (check.vetted.networkMode !== 'none' && Date.now() < this.noNetworkUntil)
+        return decline('no_network', 'Docker could not create a run network just now');
     }
     if (
       !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
@@ -686,12 +696,17 @@ export class RunManager {
           `run ${runId}: the spec asks for a proxy but the container has no network; no gateway`
         );
       else if (proxySpec) {
-        await this.proxies.open(
-          `ccrun-${runId}-${epoch}-px`,
-          this.runLabels(run),
-          proxySpec,
-          (h) => (run.proxy = h)
-        );
+        await this.proxies
+          .open(
+            `ccrun-${runId}-${epoch}-px`,
+            this.runLabels(run),
+            proxySpec,
+            (h) => (run.proxy = h)
+          )
+          .catch((e: unknown) => {
+            if (e instanceof NetworkCreateError) this.noNetworkUntil = Date.now() + NO_NETWORK_MS;
+            throw e;
+          });
         if (await gone()) return;
       }
       const px = run.proxy;
@@ -903,7 +918,7 @@ export class RunManager {
       })
       .catch(() => [] as string[]);
     for (const v of found) await this.docker.removeVolume(v).catch(() => {});
-    await this.proxies.release(null, this.runLabels({ runId, epoch }));
+    if (await this.proxies.release(null, this.runLabels({ runId, epoch }))) this.noNetworkUntil = 0;
   }
 
   private async doCleanup(run: Run): Promise<void> {
@@ -938,7 +953,7 @@ export class RunManager {
     // the gateway goes with the container, then the network (found by its labels too: a create may have timed out)
     const px = run.proxy;
     run.proxy = null;
-    await this.proxies.release(px, this.runLabels(run));
+    if (await this.proxies.release(px, this.runLabels(run))) this.noNetworkUntil = 0;
   }
 
   // ── reporting ──
