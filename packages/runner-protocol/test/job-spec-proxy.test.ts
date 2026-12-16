@@ -144,7 +144,26 @@ describe('isProxyUpstreamUrl upstream hosts', () => {
     ['unqualified name', 'http://squid:3128'],
     ['docker host alias', 'http://host-docker-internal:3128'],
     ['numeric last label', 'socks5://proxy.123'],
+    ['NAT64 of a public address', 'http://[64:ff9b::808:808]:3128'],
+    ['NAT64 of a private address', 'http://[64:ff9b::a00:1]:3128'],
+    ['6to4 of a public address', 'http://[2002:808:808::1]:3128'],
+    ['6to4 of a private address', 'http://[2002:a00:1::1]:3128'],
   ])('refuses %s', (_n, u) => expect(isProxyUpstreamUrl(u)).toBe(false));
+});
+
+describe('isProxyUpstreamUrl userinfo line breaks and invisible characters', () => {
+  it.each<[string, string]>([
+    ['NEL in the user', 'http://u%C2%85x:p@proxy.example:8080'],
+    ['NEL in the password', 'http://u:p%C2%85@proxy.example:8080'],
+    ['U+2028 in the user', 'http://u%E2%80%A8x:p@proxy.example:8080'],
+    ['U+2029 in the password', 'http://u:p%E2%80%A9@proxy.example:8080'],
+    ['BOM in the user', 'http://%EF%BB%BFu:p@proxy.example:8080'],
+    ['BOM in the password', 'http://u:%EF%BB%BFp@proxy.example:8080'],
+    ['another non-ASCII letter', 'http://u%C3%A9:p@proxy.example:8080'],
+  ])('refuses %s', (_n, u) => expect(isProxyUpstreamUrl(u)).toBe(false));
+
+  it('still accepts escaped printable ASCII', () =>
+    expect(isProxyUpstreamUrl('http://u%2Dx:p%21q@proxy.example:8080')).toBe(true));
 });
 
 describe('isProxyUpstreamUrl userinfo', () => {

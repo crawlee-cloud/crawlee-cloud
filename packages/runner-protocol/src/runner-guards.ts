@@ -424,10 +424,11 @@ function userinfoOk(raw: string, isUser: boolean): boolean {
   } catch {
     return false;
   }
-  // no control characters, CR/LF, whitespace or DEL once decoded: they would end up in a header line
+  // printable ASCII only once decoded: no control characters, CR/LF, whitespace or DEL, and nothing past ASCII
+  // either (C1 controls such as NEL, U+2028, U+2029, a BOM), which some readers treat as line ends or drop
   for (let i = 0; i < decoded.length; i++) {
     const c = decoded.charCodeAt(i);
-    if (c <= 0x20 || c === 0x7f) return false;
+    if (c <= 0x20 || c >= 0x7f) return false;
   }
   if (/[{}]/.test(decoded.replace(PLACEHOLDERS, ''))) return false;
   // a colon in the user name would split differently in Basic auth
