@@ -1,9 +1,12 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { hostname } from 'node:os';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
 import type { Identity } from '../src/identity.js';
 import type { JobSpec } from '../src/jobSpec.js';
 import { LABEL_RUN, LABEL_RUNNER, LABEL_EPOCH, RunManager } from '../src/runManager.js';
+import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
+import { LABEL_PROXY } from '../src/proxy/runProxy.js';
 import { FakeDocker } from './fakeDocker.js';
 import { newSigner, seal } from './seal.js';
 
@@ -309,7 +312,8 @@ describe('RunManager: a run', () => {
   it('TIMED_OUT: stops with a 10 s grace after timeoutSecs', async () => {
     const rm = make();
     await startRun(rm, spec({ timeoutSecs: 1 }));
-    await until(() => statuses().includes('TIMED_OUT'));
+    // the timeout itself takes 1 s, so allow a busy CI machine more than the default 2 s
+    await until(() => statuses().includes('TIMED_OUT'), 10_000);
     expect(docker.calls).toContain(`stopContainer c1 10`);
     rm.onAck('run1', 2);
     await until(() => docker.containers.size === 0);
@@ -1340,5 +1344,525 @@ describe('fix round 4: docker errors before the accept, leftover volumes', () =>
     expect(docker.volumes.has('ccrun-run1-data')).toBe(true);
     expect(docker.volumes.has('ccrun-run1-old')).toBe(false);
     rm2.dispose();
+  });
+});
+
+// ── the proxy gateway ──
+
+const UP = 'http://user-{session}:pw@proxy.example.com:8000';
+interface Made {
+  g: ProxyGateway;
+  o: GatewayOptions;
+}
+let made: Made[];
+/** Builds gateways on loopback (the fake's network addresses are not on this machine), and keeps them to look at. */
+const gw = (o: GatewayOptions) => {
+  const g = new ProxyGateway({ ...o, host: '127.0.0.1' });
+  made.push({ g, o });
+  return g;
+};
+const isClosed = (g: ProxyGateway) => (g as unknown as { closed: boolean }).closed;
+const allowed = (g: ProxyGateway) =>
+  [...((g as unknown as { allowed: Set<string> | null }).allowed ?? [])].sort();
+const makeP = (
+  c = cfg(),
+  inContainer = false,
+  send: (m: Record<string, unknown>) => void = (m) => sent.push(m),
+  log: (m: string) => void = () => {}
+) =>
+  new RunManager(c, id, docker, send, {
+    log,
+    timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+    fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+    proxyGateway: gw,
+    inContainer: () => inContainer,
+  });
+const envOf = (cid: string) => docker.containers.get(cid)?.req.env ?? {};
+const labelsOf = (cid: string) => docker.containers.get(cid)?.req.labels ?? {};
+
+describe('RunManager: the proxy gateway', () => {
+  beforeEach(() => (made = []));
+
+  it('no proxy in the spec: no network, no gateway, and the spec env passes through unchanged', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ env: { APIFY_TOKEN: 'tok', APIFY_PROXY_PASSWORD: 'theirs' } }));
+    expect(docker.networks.size).toBe(0);
+    expect(made).toEqual([]);
+    expect(envOf(docker.first)).toEqual({ APIFY_TOKEN: 'tok', APIFY_PROXY_PASSWORD: 'theirs' });
+    expect(labelsOf(docker.first)[LABEL_PROXY]).toBeUndefined();
+  });
+
+  it('direct: a run network, a gateway on its gateway address, the env, and only the container served', async () => {
+    const rm = makeP();
+    await startRun(
+      rm,
+      spec({ proxy: { mode: 'direct' }, env: { APIFY_TOKEN: 'tok', APIFY_PROXY_PORT: '1' } })
+    );
+    await until(() => allowed(made[0]?.g ?? ({} as ProxyGateway)).length === 1);
+    const [net] = [...docker.networks.values()];
+    expect(net?.name).toBe('ccrun-run1-1-px');
+    expect(net?.labels).toEqual({ [LABEL_RUNNER]: 'r1', [LABEL_RUN]: 'run1', [LABEL_EPOCH]: '1' });
+    expect(made).toHaveLength(1);
+    const { g, o } = made[0];
+    expect(o.mode).toBe('direct');
+    expect(o.host).toBe(net?.gateway);
+    expect(o.controlPlaneHost).toBe('127.0.0.1');
+    const env = envOf(docker.first);
+    // the runner's values win over the spec's
+    expect(env).toMatchObject({
+      APIFY_TOKEN: 'tok',
+      APIFY_PROXY_HOSTNAME: net?.gateway,
+      APIFY_PROXY_PORT: String(g.address?.port),
+      APIFY_PROXY_STATUS_URL: 'http://proxy-status.invalid',
+    });
+    expect(env.APIFY_PROXY_PASSWORD).toMatch(/^[0-9a-f]{64}$/);
+    expect(labelsOf(docker.first)[LABEL_PROXY]).toBe('direct');
+    // connected before the start, then pinned to its own address
+    const i = docker.calls.findIndex((c) => c.startsWith('connectNetwork'));
+    expect(i).toBeGreaterThan(-1);
+    expect(i).toBeLessThan(docker.calls.findIndex((c) => c.startsWith('startContainer')));
+    expect(allowed(g)).toEqual([net?.members.get(docker.first)]);
+  });
+
+  it('upstream: the gateway gets the upstreams; every run has its own password', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'upstream', upstreams: [UP] } }));
+    const s2 = spec({ runId: 'run2', proxy: { mode: 'direct' } });
+    rm.onOffer(offer(s2));
+    await until(() => sent.filter((m) => m.status === 'RUNNING').length === 2);
+    rm.onAck('run2', 1);
+    await until(() => docker.calls.filter((c) => c.startsWith('startContainer')).length === 2);
+    expect(made).toHaveLength(2);
+    const [a, b] = made as [Made, Made];
+    expect(a.o.mode).toBe('upstream');
+    expect(a.o.upstreams?.map(String)).toEqual([new URL(UP).href]);
+    expect(a.o.password).not.toBe(b.o.password);
+    expect(docker.networks.size).toBe(2);
+    const cids = [...docker.containers.keys()];
+    expect(labelsOf(cids[0] as string)[LABEL_PROXY]).toBe('upstream');
+  });
+
+  it.each([
+    ['an upstream that is not allowed', { mode: 'upstream', upstreams: ['http://10.0.0.1:8000'] }],
+    ['an upstream scheme', { mode: 'upstream', upstreams: ['ftp://proxy.example.com'] }],
+    ['no upstreams', { mode: 'upstream', upstreams: [] }],
+    ['an unknown mode', { mode: 'residential' }],
+    ['upstreams in direct mode', { mode: 'direct', upstreams: [UP] }],
+  ])('declines %s, never falling back to direct', async (_n, proxy) => {
+    const rm = makeP();
+    rm.onOffer(offer(spec({ proxy: proxy as never })));
+    expect(declined()).toBe('spec_proxy');
+    expect(types()).toEqual(['decline']);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(docker.networks.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(made).toEqual([]);
+  });
+
+  it('no gateway for a container without a network', async () => {
+    const rm = makeP();
+    await startRun(
+      rm,
+      spec({
+        proxy: { mode: 'direct' },
+        container: { image: `ghcr.io/acme/actor@${DIGEST}`, networkMode: 'none' },
+      })
+    );
+    expect(docker.networks.size).toBe(0);
+    expect(made).toEqual([]);
+    expect(envOf(docker.first).APIFY_PROXY_HOSTNAME).toBeUndefined();
+  });
+
+  it('a network that cannot be made fails the run with a safe message and starts nothing', async () => {
+    docker.createNetworkFails = 'all predefined address pools have been fully subnetted 10.0.0.0';
+    const rm = makeP();
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+    expect(m).toContain("could not create the run's network");
+    expect(m).not.toContain('10.0.0.0');
+    expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
+  });
+
+  it('after a network create fails: logs the fix, declines proxied offers with no_network, takes the rest', async () => {
+    const logs: string[] = [];
+    const rm = makeP(cfg({ RUNNER_SLOTS: '6', RUNNER_MEMORY_MB: '4096' }), false, undefined, (m) =>
+      logs.push(m)
+    );
+    // a proxied run that holds a network, so the window can end by a removal
+    await startRun(rm, spec({ runId: 'run0', proxy: { mode: 'direct' } }));
+    docker.createNetworkFails = 'all predefined address pools have been fully subnetted';
+    rm.onOffer(offer(spec({ runId: 'run1', proxy: { mode: 'direct' } })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    const log = logs.join('\n');
+    expect(log).toContain('Docker could not create a run network');
+    expect(log).toContain('default-address-pools');
+    // proxied: declined, nothing made
+    const before = docker.calls.length;
+    rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+    expect(declined()).toBe('no_network');
+    expect(docker.calls.slice(before).some((c) => c.startsWith('createNetwork'))).toBe(false);
+    // a proxied spec without a network needs no run network: still taken
+    rm.onOffer(
+      offer(
+        spec({
+          runId: 'run3',
+          proxy: { mode: 'direct' },
+          container: { image: `ghcr.io/acme/actor@${DIGEST}`, networkMode: 'none' },
+        })
+      )
+    );
+    // no proxy at all: taken
+    rm.onOffer(offer(spec({ runId: 'run4' })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 4);
+    expect(sent.filter((m) => m.type === 'decline')).toHaveLength(1);
+    // the pools free up: a run network is removed, and proxied offers are taken again
+    docker.createNetworkFails = null;
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    rm.onAck(
+      'run0',
+      sent.filter((m) => m.type === 'run_status' && m.runId === 'run0').at(-1)?.seq as number
+    );
+    await until(() => docker.networks.size === 0);
+    await new Promise((r) => setTimeout(r, 20));
+    rm.onOffer(offer(spec({ runId: 'run5', proxy: { mode: 'direct' } })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 5);
+    expect(sent.filter((m) => m.type === 'decline')).toHaveLength(1);
+  });
+
+  it('the no_network window also ends on its own after a minute', async () => {
+    docker.createNetworkFails =
+      'could not find an available, non-overlapping IPv4 address pool among the defaults to assign to the network';
+    const rm = makeP();
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    docker.createNetworkFails = null;
+    const now = Date.now();
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now + 61_000);
+    try {
+      const expiresAt = new Date(now + 300_000).toISOString();
+      rm.onOffer(offer(spec({ runId: 'run2', expiresAt, proxy: { mode: 'direct' } })));
+      expect(declined()).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+  });
+
+  it('another network create failure fails only that run: no no_network window, no address-pool hint', async () => {
+    const logs: string[] = [];
+    docker.createNetworkFails = '(HTTP code 500) server error - something else broke';
+    const rm = makeP(cfg(), false, undefined, (m) => logs.push(m));
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+    expect(m).toContain("could not create the run's network");
+    expect(m).not.toContain('pools');
+    expect(logs.join('\n')).not.toContain('default-address-pools');
+    docker.createNetworkFails = null;
+    rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+    expect(declined()).toBeUndefined();
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+  });
+
+  it('a stale network with the same name is removed and the create tried once more', async () => {
+    await docker.createNetwork('ccrun-run1-1-px', { stale: '1' });
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    await until(() => allowed(made[0]?.g ?? ({} as ProxyGateway)).length === 1);
+    expect(docker.calls).toContain('removeNetwork ccrun-run1-1-px');
+    const nets = [...docker.networks.values()];
+    expect(nets).toHaveLength(1);
+    expect(nets[0]?.labels.stale).toBeUndefined();
+  });
+
+  it('a same-name network another container is on is left alone; only that run fails', async () => {
+    const logs: string[] = [];
+    await docker.createNetwork('ccrun-run1-1-px', { stale: '1' });
+    const [held] = [...docker.networks.values()];
+    held?.members.set('someone-else', '10.0.0.9');
+    const rm = makeP(cfg(), false, undefined, (m) => logs.push(m));
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.calls).not.toContain('removeNetwork ccrun-run1-1-px');
+    expect(docker.networks.get(held?.id ?? '')?.members.has('someone-else')).toBe(true);
+    const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+    expect(m).toContain("could not create the run's network");
+    expect(m).not.toContain('pools');
+    expect(logs.join('\n')).not.toContain('default-address-pools');
+    rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+    expect(declined()).toBeUndefined();
+  });
+
+  it("the gateway refuses the host's own addresses and the run network's gateway", async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    await until(() => made.length === 1);
+    const own = [...(made[0]?.o.localAddresses?.() ?? [])];
+    const [net] = [...docker.networks.values()];
+    expect(own).toContain(net?.gateway);
+    // every interface address of this machine (loopback is one on every machine)
+    expect(own).toContain('127.0.0.1');
+  });
+
+  it.each([
+    [3, 'FAILED'],
+    [0, 'SUCCEEDED'],
+  ])(
+    'a proxied container that exits (%i) before it has an address reports its own exit',
+    async (code, status) => {
+      docker.exitAtStart = code;
+      const rm = makeP();
+      rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+      await until(() => statuses().includes('RUNNING'));
+      rm.onAck('run1', 1);
+      await until(() => statuses().includes(status));
+      const m = sent.find((x) => x.status === status)?.statusMessage as string | undefined;
+      expect(m ?? '').not.toContain('could not start');
+      if (code) expect(m).toContain(`code ${code}`);
+    }
+  );
+
+  it.each([
+    ['exits', (_rm: RunManager) => docker.finish(docker.first, 0), 'SUCCEEDED'],
+    ['is aborted', (rm: RunManager) => rm.onAbort('run1', 1), 'ABORTED'],
+  ])(
+    'closes the gateway when the run %s, and removes the network with the container',
+    async (_n, end, status) => {
+      const rm = makeP();
+      await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+      const { g } = made[0];
+      end(rm);
+      await until(() => statuses().includes(status));
+      expect(isClosed(g)).toBe(true);
+      rm.onAck('run1', sent.filter((m) => m.type === 'run_status').at(-1)?.seq as number);
+      await until(() => docker.containers.size === 0 && docker.networks.size === 0);
+    }
+  );
+
+  it('closes the gateway and removes the network on a revoke', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'upstream', upstreams: [UP] } }));
+    const { g } = made[0];
+    rm.onRevoked('run1', 1);
+    await until(() => docker.containers.size === 0 && docker.networks.size === 0);
+    expect(isClosed(g)).toBe(true);
+    expect(statuses()).toEqual(['RUNNING']);
+  });
+
+  it('a revoke while the network is being made leaves no network and no open gateway', async () => {
+    const rm = makeP();
+    const create = docker.createNetwork.bind(docker);
+    docker.createNetwork = async (n, l) => {
+      rm.onRevoked('run1', 0);
+      await new Promise((r) => setTimeout(r, 20));
+      return create(n, l);
+    };
+    await acked(rm, spec({ proxy: { mode: 'direct' } }));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(docker.networks.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(made.every((m) => isClosed(m.g))).toBe(true);
+  });
+
+  it('container mode: the runner container joins the network, the gateway binds its address there, and leaves again', async () => {
+    docker.external.set('self1', { name: 'runner' });
+    const rm = makeP(cfg({ RUNNER_SELF_CONTAINER: 'runner' }));
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    const [net] = [...docker.networks.values()];
+    const selfIp = net?.members.get('self1');
+    expect(selfIp).toMatch(/^172\.30\./);
+    expect(selfIp).not.toBe(net?.gateway);
+    expect(made[0].o.host).toBe(selfIp);
+    expect(envOf(docker.first).APIFY_PROXY_HOSTNAME).toBe(selfIp);
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    rm.onAck('run1', sent.filter((m) => m.type === 'run_status').at(-1)?.seq as number);
+    await until(() => docker.networks.size === 0);
+    expect(docker.calls).toContain(`disconnectNetwork ${net?.id} self1`);
+  });
+
+  it('container mode by host name: a daemon error is not "on the host"; the next run asks again', async () => {
+    docker.external.set('self1', { name: hostname() });
+    const inspect = docker.inspectContainer.bind(docker);
+    let fail = 1;
+    docker.inspectContainer = (c) =>
+      c === hostname() && fail-- > 0 ? Promise.reject(new Error('daemon busy')) : inspect(c);
+    const rm = makeP(cfg(), true);
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(sent.find((m) => m.status === 'FAILED')?.statusMessage).toContain(
+      'could not look up the runner container'
+    );
+    rm.onAck('run1', sent.filter((m) => m.type === 'run_status').at(-1)?.seq as number);
+    await until(() => docker.networks.size === 0);
+    sent = [];
+    await startRun(rm, spec({ runId: 'run2', proxy: { mode: 'direct' } }));
+    const [net] = [...docker.networks.values()];
+    expect(made.at(-1)?.o.host).toBe(net?.members.get('self1'));
+  });
+
+  it('pin: an inspect that fails once after the start is asked again; the run goes on', async () => {
+    const inspect = docker.inspectContainer.bind(docker);
+    let fail = 1;
+    docker.inspectContainer = (c) =>
+      docker.calls.some((x) => x.startsWith('startContainer')) && fail-- > 0
+        ? Promise.reject(new Error('daemon busy'))
+        : inspect(c);
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    await until(() => made[0] !== undefined && allowed(made[0].g).length === 1);
+    const [net] = [...docker.networks.values()];
+    expect(allowed(made[0].g)).toEqual([net?.members.get(docker.first)]);
+    expect(fail).toBeLessThan(0);
+    expect(statuses()).not.toContain('FAILED');
+    rm.dispose();
+  });
+
+  it('killAll removes every run network of this runner', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    await docker.createNetwork('other', { [LABEL_RUNNER]: 'r2' });
+    expect(await rm.killAll()).toBe(1);
+    expect([...docker.networks.values()].map((n) => n.name)).toEqual(['other']);
+    expect(made.every((m) => isClosed(m.g))).toBe(true);
+  });
+});
+
+describe('RunManager: the proxy gateway after a restart', () => {
+  beforeEach(() => (made = []));
+  /** Runs a proxied run on one manager, then lets its process "die" (its gateways go with it). */
+  const before = async (proxy: JobSpec['proxy'], c = cfg()) => {
+    // a dead process says nothing more (its waits on the daemon would otherwise still answer here)
+    let dead = false;
+    const old = makeP(c, false, (m) => !dead && sent.push(m));
+    await startRun(old, spec({ proxy }));
+    await until(() => made[0] !== undefined && allowed(made[0].g).length === 1);
+    old.dispose();
+    dead = true;
+    for (const m of made) await m.g.close();
+    const port = made[0].g.address?.port;
+    made = [];
+    sent = [];
+    return port;
+  };
+
+  it('direct: the gateway comes back on the same address, port and password, serving the container only', async () => {
+    const port = await before({ mode: 'direct' });
+    const cid = docker.first;
+    const rm = makeP();
+    expect(await rm.recover()).toBe(1);
+    await until(() => made.length === 1 && allowed(made[0].g).length === 1);
+    const { g, o } = made[0];
+    const env = envOf(cid);
+    expect(g.address?.port).toBe(port);
+    expect(o.password).toBe(env.APIFY_PROXY_PASSWORD);
+    expect(o.host).toBe(env.APIFY_PROXY_HOSTNAME);
+    const [net] = [...docker.networks.values()];
+    expect(allowed(g)).toEqual([net?.members.get(cid)]);
+    expect(statuses()).toEqual(['RUNNING']);
+    docker.finish(cid, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(isClosed(g)).toBe(true);
+    rm.dispose();
+  });
+
+  it('a revoke while the gateway is being restored: the restored gateway is closed, not left listening', async () => {
+    await before({ mode: 'direct' });
+    // hold the restore at its first docker call until the revoke has been handled, and let the network outlive the
+    // cleanup (a failed removal), so the restore can still bind once it goes on
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    const list = docker.listNetworks.bind(docker);
+    let first = true;
+    docker.listNetworks = async (l) => {
+      if (first) {
+        first = false;
+        await gate;
+      }
+      return list(l);
+    };
+    docker.removeNetwork = () => Promise.reject(new Error('network in use'));
+    const rm = makeP();
+    expect(await rm.recover()).toBe(1);
+    rm.onRevoked('run1', 0);
+    await until(() => docker.containers.size === 0);
+    await new Promise((r) => setTimeout(r, 20));
+    go();
+    await until(() => made.length === 1);
+    await until(() => isClosed(made[0].g));
+    rm.dispose();
+  });
+
+  it('upstream: the run is failed (the upstreams are never stored), and its network removed', async () => {
+    await before({ mode: 'upstream', upstreams: [UP] });
+    const rm = makeP();
+    await rm.recover();
+    await until(() => statuses().includes('FAILED'));
+    const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+    expect(m).toContain('upstream proxy');
+    expect(m).not.toContain('proxy.example.com');
+    expect(made).toEqual([]);
+    rm.onAck('run1', sent.filter((x) => x.type === 'run_status').at(-1)?.seq as number);
+    await until(() => docker.containers.size === 0 && docker.networks.size === 0);
+    rm.dispose();
+  });
+
+  it.each([
+    [
+      'the address changed',
+      () => {
+        envOf(docker.first).APIFY_PROXY_HOSTNAME = '172.30.99.1';
+      },
+    ],
+    ['the network is gone', () => docker.networks.clear()],
+    [
+      'the settings are missing',
+      () => {
+        delete envOf(docker.first).APIFY_PROXY_PASSWORD;
+      },
+    ],
+  ])('direct, but %s: the run is failed cleanly', async (_n, breakIt) => {
+    await before({ mode: 'direct' });
+    breakIt();
+    const rm = makeP();
+    await rm.recover();
+    await until(() => statuses().includes('FAILED'));
+    const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+    expect(m).toContain("could not restore the run's proxy gateway");
+    expect(m).not.toMatch(/172\.30|[0-9a-f]{64}/);
+    expect(made.every((x) => isClosed(x.g))).toBe(true);
+    rm.dispose();
+  });
+
+  it('removes the networks of runs it does not take back, and keeps those it does', async () => {
+    await before({ mode: 'direct' });
+    await docker.createNetwork('ccrun-gone-1-px', {
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'gone',
+      [LABEL_EPOCH]: '1',
+    });
+    await docker.createNetwork('theirs', { [LABEL_RUNNER]: 'r2' });
+    const rm = makeP();
+    await rm.recover();
+    await until(() => [...docker.networks.values()].every((n) => n.name !== 'ccrun-gone-1-px'));
+    expect([...docker.networks.values()].map((n) => n.name).sort()).toEqual([
+      'ccrun-run1-1-px',
+      'theirs',
+    ]);
+    rm.dispose();
   });
 });

@@ -5,6 +5,7 @@
  */
 import { UPDATE_HEALTH_DEADLINE_MS } from './constants.js';
 import type { SealedJobSpec, ServerMessage } from './types.js';
+import { ipKind, isRefusedAddress, normalizeHost } from './addresses.js';
 import { MAX_ID_LENGTH } from './validate.js';
 
 // ── Job spec hard refusals ─────────────────────────────────────────────────
@@ -369,4 +370,157 @@ export function decideUpdate(input: {
   if (h != null && h >= input.switchedAt && h <= Math.min(input.now, deadline)) return 'keep';
   if (input.healthCheckFailed === true) return 'rollback';
   return input.now >= deadline ? 'rollback' : 'wait';
+}
+
+// ── Job spec proxy ─────────────────────────────────────────────────────────
+//
+// The optional `proxy` field of a job spec, a sibling of `container`. The runner
+// serves the run's traffic through a gateway of its own: `direct` sends it out
+// from the runner's own address, `upstream` through one of the listed proxies.
+// Strict like the container part: only these keys, only these values.
+
+/** The vetted proxy part of a job spec. */
+export interface JobSpecProxy {
+  mode: 'direct' | 'upstream';
+  /** `upstream` mode only: 1 to {@link MAX_PROXY_UPSTREAMS} proxy URLs (http, https or socks5). */
+  upstreams?: string[];
+}
+
+export type JobSpecProxyRefusal =
+  | 'not_an_object'
+  | 'unknown_field'
+  | 'proxy_mode'
+  | 'proxy_upstreams'
+  | 'proxy_upstream_url';
+
+export const MAX_PROXY_UPSTREAMS = 50;
+export const MAX_PROXY_URL_LENGTH = 2048;
+const PROXY_FIELDS = new Set(['mode', 'upstreams']);
+const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:']);
+
+/** The WHATWG URL parser (Node, browsers, Workers): the same one the runner's gateway parses upstreams with. */
+interface ParsedUrl {
+  protocol: string;
+  username: string;
+  password: string;
+  hostname: string;
+  port: string;
+  pathname: string;
+  search: string;
+  hash: string;
+}
+const WhatwgUrl = (globalThis as unknown as { URL: new (s: string) => ParsedUrl }).URL;
+
+/** Userinfo as the URL parser leaves it: unreserved characters and percent escapes only. */
+const USERINFO_RAW = /^(?:[A-Za-z0-9._~+-]|%[0-9A-Fa-f]{2})*$/;
+/** `{session}` and `{country}`, filled in by the gateway; any other brace is refused. */
+const PLACEHOLDERS = /\{session\}|\{country\}/g;
+
+function userinfoOk(raw: string, isUser: boolean): boolean {
+  if (!USERINFO_RAW.test(raw)) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return false;
+  }
+  // printable ASCII only once decoded: no control characters, CR/LF, whitespace or DEL, and nothing past ASCII
+  // either (C1 controls such as NEL, U+2028, U+2029, a BOM), which some readers treat as line ends or drop
+  for (let i = 0; i < decoded.length; i++) {
+    const c = decoded.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f) return false;
+  }
+  if (/[{}]/.test(decoded.replace(PLACEHOLDERS, ''))) return false;
+  // a colon in the user name would split differently in Basic auth
+  if (isUser && decoded.includes(':')) return false;
+  return true;
+}
+
+/**
+ * A host an upstream may name: a public IP literal, or a qualified DNS name (at least two labels, the last one not
+ * numeric). Refused: loopback, private, link-local, ULA and unspecified literals, `localhost`, and single-label
+ * names, which only mean something on the runner's own network. A name can still resolve to such an address: the
+ * gateway checks the resolved address of the upstream when it connects.
+ */
+export function isProxyUpstreamHost(hostname: string): boolean {
+  const h = normalizeHost(hostname);
+  if (!h || h.length > 253) return false;
+  if (ipKind(h) !== 0) return !isRefusedAddress(h);
+  if (h.includes(':')) return false;
+  const labels = h.split('.');
+  if (labels.length < 2) return false;
+  if (!labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l))) return false;
+  const tld = labels[labels.length - 1] ?? '';
+  if (!/^[a-z]/.test(tld)) return false; // `127.1`, `0x7f.1` and other numeric forms
+  if (tld === 'localhost' || h === 'localhost') return false;
+  return true;
+}
+
+/**
+ * A proxy URL the runner can use: http, https or socks5, a public host (see {@link isProxyUpstreamHost}), optional
+ * credentials (which may hold `{session}` and `{country}`), and nothing after the authority but an optional `/`.
+ * Parsed with the WHATWG parser, the same as the gateway, so the two cannot read it differently. Never echoes the
+ * URL: it holds credentials.
+ */
+export function isProxyUpstreamUrl(v: unknown): v is string {
+  if (typeof v !== 'string' || v.length === 0 || v.length > MAX_PROXY_URL_LENGTH) return false;
+  // printable ASCII only, and no backslash (special schemes read it as a slash, others do not)
+  if (!/^[\x21-\x7e]+$/.test(v) || v.includes('\\')) return false;
+  // Before parsing, the raw string must already have the plain shape `scheme://[userinfo@]host[:port][/]`: only the
+  // characters that shape needs, one `@` at most, and no path but a final `/`. The parser would otherwise accept and
+  // rewrite what a different reader could split differently (`u@x@host`, `/%2e%2e`, an empty `?` or `#`).
+  if (!/^[A-Za-z0-9._~%+\-:/@[\]{}]+$/.test(v)) return false;
+  if (v.indexOf('@') !== v.lastIndexOf('@')) return false;
+  const sep = v.indexOf('://');
+  if (sep < 1) return false;
+  const rest = v.slice(sep + 3);
+  const slash = rest.indexOf('/');
+  if (slash !== -1 && slash !== rest.length - 1) return false;
+  let u: ParsedUrl;
+  try {
+    u = new WhatwgUrl(v);
+  } catch {
+    return false;
+  }
+  if (!PROXY_PROTOCOLS.has(u.protocol)) return false;
+  if (u.search || u.hash || (u.pathname !== '' && u.pathname !== '/')) return false;
+  if (!userinfoOk(u.username, true) || !userinfoOk(u.password, false)) return false;
+  if (u.port !== '' && (Number(u.port) < 1 || Number(u.port) > 65535)) return false;
+  return isProxyUpstreamHost(u.hostname);
+}
+
+export interface JobSpecProxyCheck {
+  ok: boolean;
+  refusals: JobSpecProxyRefusal[];
+  /** Rebuilt from vetted fields only; present only when `ok`. */
+  vetted?: JobSpecProxy;
+}
+
+/**
+ * Checks the `proxy` field of a job spec (call it only when the field is
+ * present). Refusals are codes only: they are logged and sent to the control
+ * plane, and an upstream URL carries credentials.
+ */
+export function checkJobSpecProxy(input: unknown): JobSpecProxyCheck {
+  if (!isObj(input)) return { ok: false, refusals: ['not_an_object'] };
+  const refusals: JobSpecProxyRefusal[] = [];
+  if (Object.keys(input).some((k) => !PROXY_FIELDS.has(k))) refusals.push('unknown_field');
+  const mode = input.mode;
+  if (mode !== 'direct' && mode !== 'upstream') refusals.push('proxy_mode');
+  const ups = input.upstreams;
+  if (mode === 'direct' && ups !== undefined) refusals.push('proxy_upstreams');
+  if (mode === 'upstream') {
+    if (!Array.isArray(ups) || ups.length < 1 || ups.length > MAX_PROXY_UPSTREAMS)
+      refusals.push('proxy_upstreams');
+    else if (!ups.every(isProxyUpstreamUrl)) refusals.push('proxy_upstream_url');
+  }
+  if (refusals.length) return { ok: false, refusals };
+  return {
+    ok: true,
+    refusals: [],
+    vetted:
+      mode === 'upstream'
+        ? { mode: 'upstream', upstreams: [...(ups as string[])] }
+        : { mode: 'direct' },
+  };
 }

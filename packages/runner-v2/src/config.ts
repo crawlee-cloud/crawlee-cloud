@@ -32,6 +32,11 @@ export interface RunnerConfig {
   pullTimeoutSecs: number;
   /** Raw base64 Ed25519 key that overrides the one pinned at enrollment (rarely needed). */
   jobSpecSigningKey: string | null;
+  /**
+   * The runner's own container (id or name) when it runs in one, so each run's proxy gateway can be reached on the
+   * run's network. Null: detected (see the README, "Proxy gateway").
+   */
+  selfContainer: string | null;
 }
 
 export class ConfigError extends Error {}
@@ -97,6 +102,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
       'RUNNER_JOBSPEC_SIGNING_KEY must be a raw 32-byte Ed25519 public key as base64.'
     );
 
+  const self = env.RUNNER_SELF_CONTAINER?.trim() || null;
+  if (self !== null && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(self))
+    throw new ConfigError('RUNNER_SELF_CONTAINER must be a container id or name.');
+
   return {
     apiUrl: url.origin,
     dataDir: env.RUNNER_DATA_DIR?.trim() || '/data',
@@ -113,5 +122,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     leaseGraceSecs: grace,
     pullTimeoutSecs: pull,
     jobSpecSigningKey: specKey,
+    selfContainer: self,
   };
 }

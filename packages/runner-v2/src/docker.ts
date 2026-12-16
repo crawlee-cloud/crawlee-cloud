@@ -44,6 +44,21 @@ export interface ContainerInfo {
   started: boolean;
   exitCode: number | null;
   oomKilled: boolean;
+  /** `Config.Env` as a map (inspect only; a list call leaves it out). */
+  env?: Record<string, string>;
+  /** Network id -> the container's IPv4 address on it ('' until it has one: Docker assigns it at start). */
+  networks?: Record<string, string>;
+}
+
+export interface NetworkInfo {
+  id: string;
+  name: string;
+  labels: Record<string, string>;
+  /** The first IPv4 subnet, `a.b.c.d/n`, and its gateway address; null when Docker gave none. */
+  subnet: string | null;
+  gateway: string | null;
+  /** Container id -> its IPv4 address on this network. */
+  containers: Record<string, string>;
 }
 
 export type LogStream = 'stdout' | 'stderr';
@@ -75,6 +90,16 @@ export interface DockerEngine {
   ): Promise<void>;
   /** Containers (running or exited) carrying every given label. */
   listContainers(labels: Record<string, string>): Promise<ContainerInfo[]>;
+  /** An internal bridge network (no route out, no published ports). Returns its id. */
+  createNetwork(name: string, labels: Record<string, string>): Promise<string>;
+  inspectNetwork(idOrName: string): Promise<NetworkInfo | null>;
+  /** Ids of the networks carrying every given label. */
+  listNetworks(labels: Record<string, string>): Promise<string[]>;
+  connectNetwork(network: string, container: string): Promise<void>;
+  /** Forced; a container or network that is gone, or not connected, is not an error. */
+  disconnectNetwork(network: string, container: string): Promise<void>;
+  /** A network that is gone is not an error. */
+  removeNetwork(idOrName: string): Promise<void>;
 }
 
 export class DockerError extends Error {
@@ -345,10 +370,20 @@ export class SocketDocker implements DockerEngine {
     const r = await this.ok('GET', `/containers/${id}/json`, undefined, [200, 404]);
     if (r.status === 404) return null;
     const j = JSON.parse(r.body.toString()) as InspectJson;
+    const env: Record<string, string> = {};
+    for (const kv of j.Config?.Env ?? []) {
+      const i = kv.indexOf('=');
+      if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+    const networks: Record<string, string> = {};
+    for (const n of Object.values(j.NetworkSettings?.Networks ?? {}))
+      if (n?.NetworkID) networks[n.NetworkID] = n.IPAddress ?? '';
     return {
       id: j.Id,
       name: j.Name.replace(/^\//, ''),
       labels: j.Config?.Labels ?? {},
+      env,
+      networks,
       running: j.State.Running,
       // a container that was created and never started reports exit code 0, which is not an outcome
       started: !!j.State.StartedAt && !j.State.StartedAt.startsWith('0001-'),
@@ -409,13 +444,94 @@ export class SocketDocker implements DockerEngine {
     }
     return out;
   }
+
+  async createNetwork(name: string, labels: Record<string, string>): Promise<string> {
+    const r = await this.ok('POST', '/networks/create', {
+      Name: name,
+      Driver: 'bridge',
+      // no default route and no NAT: only the containers on it can reach one another
+      Internal: true,
+      Attachable: false,
+      EnableIPv6: false,
+      CheckDuplicate: true,
+      Labels: labels,
+      Options: { 'com.docker.network.bridge.enable_icc': 'true' },
+    });
+    return (JSON.parse(r.body.toString()) as { Id: string }).Id;
+  }
+
+  async inspectNetwork(idOrName: string): Promise<NetworkInfo | null> {
+    const r = await this.ok(
+      'GET',
+      `/networks/${encodeURIComponent(idOrName)}`,
+      undefined,
+      [200, 404]
+    );
+    if (r.status === 404) return null;
+    const j = JSON.parse(r.body.toString()) as NetworkJson;
+    const v4 = (j.IPAM?.Config ?? []).find((c) => c.Subnet && !c.Subnet.includes(':'));
+    const containers: Record<string, string> = {};
+    for (const [id, c] of Object.entries(j.Containers ?? {}))
+      containers[id] = (c.IPv4Address ?? '').replace(/\/\d+$/, '');
+    return {
+      id: j.Id,
+      name: j.Name,
+      labels: j.Labels ?? {},
+      subnet: v4?.Subnet ?? null,
+      gateway: v4?.Gateway ?? null,
+      containers,
+    };
+  }
+
+  async listNetworks(labels: Record<string, string>): Promise<string[]> {
+    const filters = JSON.stringify({ label: Object.entries(labels).map(([k, v]) => `${k}=${v}`) });
+    const r = await this.ok('GET', `/networks?filters=${encodeURIComponent(filters)}`);
+    return (JSON.parse(r.body.toString()) as Array<{ Id: string }>).map((n) => n.Id);
+  }
+
+  async connectNetwork(network: string, container: string): Promise<void> {
+    await this.ok('POST', `/networks/${encodeURIComponent(network)}/connect`, {
+      Container: container,
+    });
+  }
+
+  async disconnectNetwork(network: string, container: string): Promise<void> {
+    const r = await this.request('POST', `/networks/${encodeURIComponent(network)}/disconnect`, {
+      Container: container,
+      Force: true,
+    });
+    if (r.status === 200 || r.status === 204 || r.status === 404) return;
+    // the daemon answers "is not connected to network" with a 403 or 500, depending on the version
+    if (/not connected/i.test(errorText(r))) return;
+    throw new DockerError(`POST /networks/disconnect: ${errorText(r)}`, r.status);
+  }
+
+  async removeNetwork(idOrName: string): Promise<void> {
+    await this.ok(
+      'DELETE',
+      `/networks/${encodeURIComponent(idOrName)}`,
+      undefined,
+      [200, 204, 404]
+    );
+  }
 }
 
 interface InspectJson {
   Id: string;
   Name: string;
-  Config?: { Labels?: Record<string, string> };
+  Config?: { Labels?: Record<string, string>; Env?: string[] | null };
   State: { Running: boolean; ExitCode: number; OOMKilled?: boolean; StartedAt?: string };
+  NetworkSettings?: {
+    Networks?: Record<string, { NetworkID?: string; IPAddress?: string } | null> | null;
+  };
+}
+
+interface NetworkJson {
+  Id: string;
+  Name: string;
+  Labels?: Record<string, string> | null;
+  IPAM?: { Config?: Array<{ Subnet?: string; Gateway?: string }> | null };
+  Containers?: Record<string, { IPv4Address?: string }> | null;
 }
 
 function errorText(r: Reply): string {

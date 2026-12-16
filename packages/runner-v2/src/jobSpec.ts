@@ -19,7 +19,7 @@ import {
   verify,
   type KeyObject,
 } from 'node:crypto';
-import type { JobSpecContainer, SealedJobSpec } from '@crawlee-cloud/runner-protocol';
+import type { JobSpecContainer, JobSpecProxy, SealedJobSpec } from '@crawlee-cloud/runner-protocol';
 import { rawPublicKey } from './identity.js';
 
 export const SPEC_CONTEXT = 'crawlee-cloud-jobspec-v1\n';
@@ -45,6 +45,8 @@ export interface JobSpec {
   input: { contentType: string; value: string; encoding?: 'base64' } | null;
   /** Where the run's storage lives; the runner does not act on it. */
   storageMode: string;
+  /** Optional: a per-run proxy gateway. Checked with `checkJobSpecProxy` before anything is reserved. */
+  proxy?: JobSpecProxy;
 }
 
 /** Why a spec was not accepted. `reason` is a short code safe to send back as the decline reason. */

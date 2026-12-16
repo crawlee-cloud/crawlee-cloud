@@ -56,3 +56,6 @@ export const UPDATE_HEALTH_DEADLINE_MS = 5 * 60_000;
  * The context keeps a signature made for this protocol from being valid anywhere else.
  */
 export const CHALLENGE_CONTEXT = 'crawlee-cloud-runner-v2';
+
+/** The `runner.hello` capability a runner sets to `true` when it runs the per-run proxy gateway (upstream mode included). */
+export const PROXY_GATEWAY_CAPABILITY = 'proxyGateway';

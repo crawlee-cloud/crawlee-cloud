@@ -5,7 +5,19 @@ import type {
   DockerEngine,
   ImageInfo,
   LogStream,
+  NetworkInfo,
 } from '../src/docker.js';
+
+interface FakeNetwork {
+  id: string;
+  name: string;
+  labels: Record<string, string>;
+  subnet: string;
+  gateway: string;
+  /** container id -> its address ('' until the container starts, as on the daemon). */
+  members: Map<string, string>;
+  next: number;
+}
 
 interface FakeContainer {
   id: string;
@@ -32,7 +44,14 @@ export class FakeDocker implements DockerEngine {
   startFails: string | null = null;
   /** Finish a container the moment it starts. */
   autoExit: number | null = null;
+  /** Finish a container within its start, before anyone can look at it (it never shows an address). */
+  exitAtStart: number | null = null;
+  networks = new Map<string, FakeNetwork>();
+  createNetworkFails: string | null = null;
+  /** Containers that are not the fake's own (the runner's own container, in container mode). */
+  external = new Map<string, { name: string; env?: Record<string, string> }>();
   private n = 0;
+  private nets = 0;
 
   private log(s: string) {
     this.calls.push(s);
@@ -89,7 +108,11 @@ export class FakeDocker implements DockerEngine {
     if (!c) return Promise.reject(new Error(`404 no such container ${id}`));
     c.started = true;
     c.running = true;
+    // the daemon gives a container its address on each network when it starts
+    for (const net of this.networks.values())
+      if (net.members.get(id) === '') net.members.set(id, this.addr(net));
     if (this.autoExit !== null) setTimeout(() => this.finish(id, this.autoExit), 1);
+    if (this.exitAtStart !== null) this.finish(id, this.exitAtStart);
     return Promise.resolve();
   }
 
@@ -116,13 +139,37 @@ export class FakeDocker implements DockerEngine {
 
   inspectContainer(id: string): Promise<ContainerInfo | null> {
     const c = this.containers.get(id);
-    return Promise.resolve(c ? this.info(c) : null);
+    if (c) return Promise.resolve(this.info(c));
+    const ext = this.externalId(id);
+    if (!ext) return Promise.resolve(null);
+    const e = this.external.get(ext);
+    return Promise.resolve({
+      id: ext,
+      name: e?.name ?? ext,
+      labels: {},
+      running: true,
+      started: true,
+      exitCode: null,
+      oomKilled: false,
+      env: e?.env ?? {},
+      networks: this.networksOf(ext),
+    });
+  }
+
+  private networksOf(id: string): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const n of this.networks.values()) {
+      const ip = n.members.get(id);
+      if (ip !== undefined) out[n.id] = ip;
+    }
+    return out;
   }
 
   removeContainer(id: string): Promise<void> {
     this.log(`removeContainer ${id}`);
     if (this.containers.get(id)?.running) this.finish(id, 137); // a forced removal kills it
     this.containers.delete(id);
+    for (const net of this.networks.values()) net.members.delete(id);
     return Promise.resolve();
   }
 
@@ -155,6 +202,94 @@ export class FakeDocker implements DockerEngine {
         .filter(([, l]) => Object.entries(labels).every(([k, v]) => l[k] === v))
         .map(([n]) => n)
     );
+  }
+
+  createNetwork(name: string, labels: Record<string, string>): Promise<string> {
+    this.log(`createNetwork ${name}`);
+    if (this.createNetworkFails) return Promise.reject(new Error(this.createNetworkFails));
+    // as the daemon (409)
+    if ([...this.networks.values()].some((n) => n.name === name))
+      return Promise.reject(
+        new Error(`(HTTP code 409) unexpected - network with name ${name} already exists`)
+      );
+    const k = ++this.nets;
+    const id = `n${k}`;
+    this.networks.set(id, {
+      id,
+      name,
+      labels,
+      subnet: `172.30.${k}.0/24`,
+      gateway: `172.30.${k}.1`,
+      members: new Map(),
+      next: 2,
+    });
+    return Promise.resolve(id);
+  }
+
+  inspectNetwork(idOrName: string): Promise<NetworkInfo | null> {
+    const n = this.net(idOrName);
+    if (!n) return Promise.resolve(null);
+    return Promise.resolve({
+      id: n.id,
+      name: n.name,
+      labels: n.labels,
+      subnet: n.subnet,
+      gateway: n.gateway,
+      containers: Object.fromEntries([...n.members].filter(([, ip]) => ip)),
+    });
+  }
+
+  listNetworks(labels: Record<string, string>): Promise<string[]> {
+    return Promise.resolve(
+      [...this.networks.values()]
+        .filter((n) => Object.entries(labels).every(([k, v]) => n.labels[k] === v))
+        .map((n) => n.id)
+    );
+  }
+
+  connectNetwork(network: string, container: string): Promise<void> {
+    this.log(`connectNetwork ${network} ${container}`);
+    const n = this.net(network);
+    if (!n) return Promise.reject(new Error(`404 no such network ${network}`));
+    const c = this.containers.get(container);
+    const ext = this.externalId(container);
+    if (!c && !ext) return Promise.reject(new Error(`404 no such container ${container}`));
+    const id = c?.id ?? ext;
+    if (n.members.has(id)) return Promise.reject(new Error('403 endpoint already exists'));
+    n.members.set(id, !c || c.running ? this.addr(n) : '');
+    return Promise.resolve();
+  }
+
+  disconnectNetwork(network: string, container: string): Promise<void> {
+    this.log(`disconnectNetwork ${network} ${container}`);
+    const id = this.externalId(container) ?? container;
+    this.net(network)?.members.delete(id);
+    return Promise.resolve();
+  }
+
+  removeNetwork(idOrName: string): Promise<void> {
+    this.log(`removeNetwork ${idOrName}`);
+    const n = this.net(idOrName);
+    if (!n) return Promise.resolve();
+    if (n.members.size) return Promise.reject(new Error('403 network has active endpoints'));
+    this.networks.delete(n.id);
+    return Promise.resolve();
+  }
+
+  private net(idOrName: string): FakeNetwork | undefined {
+    return (
+      this.networks.get(idOrName) ?? [...this.networks.values()].find((n) => n.name === idOrName)
+    );
+  }
+
+  private externalId(nameOrId: string): string | undefined {
+    if (this.external.has(nameOrId)) return nameOrId;
+    for (const [id, e] of this.external) if (e.name === nameOrId) return id;
+    return undefined;
+  }
+
+  private addr(n: FakeNetwork): string {
+    return n.subnet.replace(/0\/24$/, String(n.next++));
   }
 
   // ── test controls ──
@@ -198,6 +333,9 @@ export class FakeDocker implements DockerEngine {
       // a created container reports exit code 0, as the daemon does
       exitCode: c.exitCode ?? (c.running ? null : 0),
       oomKilled: c.oomKilled,
+      env: { ...c.req.env },
+      // the daemon clears a stopped container's addresses
+      networks: c.started && !c.running ? {} : this.networksOf(c.id),
     };
   }
 }

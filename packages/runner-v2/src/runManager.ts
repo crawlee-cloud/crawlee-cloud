@@ -16,15 +16,25 @@
 import { StringDecoder } from 'node:string_decoder';
 import {
   checkJobSpec,
+  checkJobSpecProxy,
   parseServerMessage,
   pinnedRepository,
   type JobSpecContainer,
+  type JobSpecProxy,
 } from '@crawlee-cloud/runner-protocol';
 import { hasRegistryHost, isAllowed } from './allowedImages.js';
 import type { RunnerConfig } from './config.js';
 import type { ContainerInfo, ContainerRequest, DockerEngine } from './docker.js';
 import type { Identity } from './identity.js';
 import { JobSpecError, openJobSpec, validateJobSpec, type JobSpec } from './jobSpec.js';
+import {
+  LABEL_PROXY,
+  NetworkPoolsError,
+  ProxySetupError,
+  RunProxies,
+  type GatewayFactory,
+  type ProxyHandle,
+} from './proxy/runProxy.js';
 
 export type Send = (m: Record<string, unknown>) => void;
 
@@ -74,6 +84,8 @@ const STOP_GRACE_SECS = 10;
 const MAX_INPUT_BYTES = 256 * 1024;
 /** The longest delay a timer holds (2^31-1 ms); a longer run timeout re-arms for the rest. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** How long offers needing a run network are declined after Docker refused to create one. */
+const NO_NETWORK_MS = 60_000;
 const DROP_MARK = '[runner: log output dropped]\n';
 /** The lease TTL assumed for a run found again after a restart (the API's default). */
 const DEFAULT_LEASE_TTL_MS = 180_000;
@@ -116,11 +128,18 @@ interface Run {
   /** Output was dropped when the socket was down at the end: say so after the reconnect. */
   dropped: boolean;
   ackWaiters: Array<{ seq: number; resolve: (ok: boolean) => void }>;
+  /** The run's proxy gateway and network, when the spec asked for one. */
+  proxy: ProxyHandle | null;
 }
 
 export class RunManager {
   private readonly runs = new Map<string, Run>();
   private draining = false;
+  /**
+   * Until when offers that need a run network are declined `no_network`: Docker just refused to create one (usually
+   * no address pool left). Cleared when a run network is removed.
+   */
+  private noNetworkUntil = 0;
   private pausedUntil = 0;
   private idleWaiters: Array<() => void> = [];
   private readonly timing: RunTiming;
@@ -128,6 +147,7 @@ export class RunManager {
   private tokens: number;
   private tokensAt = Date.now();
   private watchdog: NodeJS.Timeout | null = null;
+  private readonly proxies: RunProxies;
 
   constructor(
     private readonly cfg: RunnerConfig,
@@ -139,8 +159,20 @@ export class RunManager {
       fetch?: typeof fetch;
       now?: () => number;
       timing?: Partial<RunTiming>;
+      /** Makes the proxy gateway (tests bind it elsewhere). */
+      proxyGateway?: GatewayFactory;
+      /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
+      inContainer?: () => boolean;
     } = {}
   ) {
+    this.proxies = new RunProxies(docker, {
+      runnerId: id.runnerId,
+      selfContainer: cfg.selfContainer,
+      controlPlaneHost: new URL(cfg.apiUrl).hostname,
+      ...(deps.proxyGateway ? { factory: deps.proxyGateway } : {}),
+      ...(deps.inContainer ? { inContainer: deps.inContainer } : {}),
+      log: (m) => this.log(m),
+    });
     this.timing = {
       ...DEFAULT_TIMING,
       leaseGraceMs: cfg.leaseGraceSecs * 1000,
@@ -272,6 +304,15 @@ export class RunManager {
     if (!repo) return decline('image_not_pinned');
     const check = checkJobSpec(spec.container, [repo], { volumePrefix: volumePrefix(runId) });
     if (!check.ok || !check.vetted) return decline('refused', check.refusals.join(','));
+    let proxy: JobSpecProxy | null = null;
+    if (spec.proxy !== undefined) {
+      // codes only: an upstream URL holds credentials
+      const pc = checkJobSpecProxy(spec.proxy);
+      if (!pc.ok || !pc.vetted) return decline('spec_proxy', pc.refusals.join(','));
+      proxy = pc.vetted;
+      if (check.vetted.networkMode !== 'none' && Date.now() < this.noNetworkUntil)
+        return decline('no_network', 'Docker could not create a run network just now');
+    }
     if (
       !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
       !isAllowed(repo, this.cfg.allowedImages)
@@ -314,10 +355,11 @@ export class RunManager {
       keepTimer: null,
       dropped: false,
       ackWaiters: [],
+      proxy: null,
     };
     this.runs.set(runId, run);
     this.ensureWatchdog();
-    void this.begin(run, spec, check.vetted).catch((e: unknown) => {
+    void this.begin(run, spec, check.vetted, proxy).catch((e: unknown) => {
       this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`);
       // a revoked run reports nothing, but must still let go of what it made and of its name
       if (run.revoked) return void this.cleanup(run).then(() => this.forget(run));
@@ -410,6 +452,7 @@ export class RunManager {
       .listVolumes({ [LABEL_RUNNER]: this.id.runnerId })
       .catch(() => []);
     for (const v of left) await this.docker.removeVolume(v).catch(() => {});
+    await this.proxies.release(null, { [LABEL_RUNNER]: this.id.runnerId });
     return found.length;
   }
 
@@ -463,6 +506,7 @@ export class RunManager {
         keepTimer: null,
         dropped: false,
         ackWaiters: [],
+        proxy: null,
       };
       this.runs.set(runId, run);
       this.ensureWatchdog();
@@ -480,12 +524,51 @@ export class RunManager {
         void this.finishFailed(run, 'the container never started (the runner stopped first)');
         continue;
       }
-      void this.supervise(run, c, true).catch((e: unknown) =>
+      const proxyMode = c.labels[LABEL_PROXY];
+      // a finished container needs no gateway: it only reports how it ended
+      if (c.running && proxyMode === 'upstream') {
+        // the upstream URLs were never written anywhere, so this gateway cannot come back
+        void this.finishFailed(
+          run,
+          "the runner restarted and cannot restore the run's upstream proxy"
+        );
+        continue;
+      }
+      void (async () => {
+        if (c.running && proxyMode) {
+          try {
+            run.proxy = await this.proxies.restore(this.runLabels(run), c);
+          } catch (e) {
+            const why = e instanceof ProxySetupError ? e.message : 'unexpected error';
+            this.log(`run ${runId}: could not restore the proxy gateway: ${why}`);
+            return this.finishFailed(
+              run,
+              `the runner restarted and could not restore the run's proxy gateway (${why})`
+            );
+          }
+          // revoked or ended while it was restored: whatever let go of the run found no gateway to close yet
+          if (run.revoked || !run.active) {
+            await run.proxy.gateway.close().catch(() => {});
+            return;
+          }
+          this.log(`run ${runId}: proxy gateway restored`);
+        }
+        await this.supervise(run, c, true);
+      })().catch((e: unknown) =>
         this.log(`run ${runId}: ${e instanceof Error ? e.message : String(e)}`)
       );
     }
     await this.removeOrphanVolumes();
+    await this.removeOrphanNetworks();
     return n;
+  }
+
+  /** Like the volumes: a run network of a run not taken back (or of another epoch) is removed. */
+  private async removeOrphanNetworks(): Promise<void> {
+    const keep = new Set<string>();
+    for (const run of this.runs.values())
+      for (const id of await this.proxies.list(this.runLabels(run))) keep.add(id);
+    await this.proxies.release(null, { [LABEL_RUNNER]: this.id.runnerId }, keep);
   }
 
   /**
@@ -518,7 +601,12 @@ export class RunManager {
 
   // ── the run itself ──
 
-  private async begin(run: Run, spec: JobSpec, vetted: JobSpecContainer): Promise<void> {
+  private async begin(
+    run: Run,
+    spec: JobSpec,
+    vetted: JobSpecContainer,
+    proxySpec: JobSpecProxy | null
+  ): Promise<void> {
     const { runId, epoch } = run;
     const local = spec.image.source === 'local';
     const imageId = spec.image.digest;
@@ -606,13 +694,35 @@ export class RunManager {
       }
       await this.putInput(spec);
       if (await gone()) return;
+      // a container with no network cannot reach a gateway: run it as asked, without one
+      if (proxySpec && vetted.networkMode === 'none')
+        this.log(
+          `run ${runId}: the spec asks for a proxy but the container has no network; no gateway`
+        );
+      else if (proxySpec) {
+        await this.proxies
+          .open(
+            `ccrun-${runId}-${epoch}-px`,
+            this.runLabels(run),
+            proxySpec,
+            (h) => (run.proxy = h)
+          )
+          .catch((e: unknown) => {
+            if (e instanceof NetworkPoolsError) this.noNetworkUntil = Date.now() + NO_NETWORK_MS;
+            throw e;
+          });
+        if (await gone()) return;
+      }
+      const px = run.proxy;
       const req: ContainerRequest = {
         name: `ccrun-${runId}-${epoch}`,
         image,
-        env: spec.env,
+        // the runner's own APIFY_PROXY_* win over the spec's
+        env: px ? { ...spec.env, ...px.env } : spec.env,
         labels: {
           ...this.labels(run),
           ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
+          ...(px ? { [LABEL_PROXY]: px.mode } : {}),
         },
         memoryMb: spec.memoryMb,
         cpus: Math.max(0.05, (this.cfg.cpus * spec.memoryMb) / this.cfg.memoryMb),
@@ -625,7 +735,13 @@ export class RunManager {
       };
       run.containerId = await this.docker.createContainer(req);
       if (await gone()) return;
+      if (px) {
+        await this.proxies.attach(px, run.containerId);
+        if (await gone()) return;
+      }
       await this.docker.startContainer(run.containerId);
+      // Docker gives the container its address at the start: from now on serve that address only
+      if (px && !run.revoked) await this.proxies.pin(px, run.containerId);
       // revoked while it started: remove it. Stopped while it started: the stop found a container that was not
       // running yet and did nothing, so stop it now.
       if (run.revoked && (await gone())) return;
@@ -635,7 +751,9 @@ export class RunManager {
     } catch (e) {
       if (await gone()) return;
       return await fail(
-        `could not start: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
+        e instanceof ProxySetupError
+          ? `could not start: ${e.message}`
+          : `could not start: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
       );
     }
     const info = await this.docker.inspectContainer(run.containerId).catch(() => null);
@@ -770,6 +888,15 @@ export class RunManager {
     };
   }
 
+  /** What finds a run's volumes and network again: runner, run and epoch. */
+  private runLabels(run: { runId: string; epoch: number }): Record<string, string> {
+    return {
+      [LABEL_RUNNER]: this.id.runnerId,
+      [LABEL_RUN]: run.runId,
+      [LABEL_EPOCH]: String(run.epoch),
+    };
+  }
+
   /** Remove the container and every volume of the run (once, however many callers ask). */
   private cleanup(run: Run): Promise<void> {
     // not memoised: `begin` may create something after an earlier cleanup ran; a repeat is cheap and idempotent
@@ -795,6 +922,7 @@ export class RunManager {
       })
       .catch(() => [] as string[]);
     for (const v of found) await this.docker.removeVolume(v).catch(() => {});
+    if (await this.proxies.release(null, this.runLabels({ runId, epoch }))) this.noNetworkUntil = 0;
   }
 
   private async doCleanup(run: Run): Promise<void> {
@@ -826,6 +954,10 @@ export class RunManager {
       await this.docker.removeVolume(v).catch((e: unknown) => {
         this.log(`run ${run.runId}: could not remove volume ${v}: ${String(e)}`);
       });
+    // the gateway goes with the container, then the network (found by its labels too: a create may have timed out)
+    const px = run.proxy;
+    run.proxy = null;
+    if (await this.proxies.release(px, this.runLabels(run))) this.noNetworkUntil = 0;
   }
 
   // ── reporting ──
@@ -864,6 +996,8 @@ export class RunManager {
     run.starting = false;
     run.active = false;
     run.terminal = TERMINAL.has(status);
+    // the container is kept for the final ack, its gateway is not: nothing may use it any more
+    if (run.proxy) void run.proxy.gateway.close().catch(() => {});
     this.report(run, status, message);
     if (run.terminal && !run.keepTimer) {
       // the container waits for the final ack, but not for ever: a status the API never answers must not pin disk
@@ -886,6 +1020,8 @@ export class RunManager {
   }
 
   private forget(run: Run): void {
+    // a safety net: every path that ends a run has closed it by now (cleanup, finish)
+    if (run.proxy) void run.proxy.gateway.close().catch(() => {});
     if (run.timeout) clearTimeout(run.timeout);
     if (run.logTimer) clearTimeout(run.logTimer);
     if (run.keepTimer) clearTimeout(run.keepTimer);

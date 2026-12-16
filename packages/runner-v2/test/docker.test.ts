@@ -235,3 +235,72 @@ it('gives up on a pull that sends a few lines and then stalls', async () => {
   const d = new SocketDocker(join(dir, 's.sock'), dir, { callTimeoutMs: 60, pullTimeoutMs: 120 });
   await expect(d.pullImage('repo@sha256:' + 'a'.repeat(64))).rejects.toThrow(/timed out/);
 });
+
+it('creates an internal network, reads its subnet and members, and tolerates a repeated disconnect', async () => {
+  answer = (q, res) => {
+    if (q.url === '/networks/create')
+      return res.writeHead(201, { 'content-type': 'application/json' }).end('{"Id":"net1"}');
+    if (q.url === '/networks/net1')
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify({
+          Id: 'net1',
+          Name: 'ccrun-r-1-px',
+          Labels: { a: 'b' },
+          IPAM: {
+            Config: [{ Subnet: 'fd00::/64' }, { Subnet: '172.22.0.0/16', Gateway: '172.22.0.1' }],
+          },
+          Containers: { c1: { IPv4Address: '172.22.0.3/16' } },
+        })
+      );
+    if (q.url === '/networks/gone') return res.writeHead(404).end('{"message":"no such network"}');
+    if (q.url === '/networks/net1/disconnect')
+      return res
+        .writeHead(403, { 'content-type': 'application/json' })
+        .end('{"message":"container c1 is not connected to network net1"}');
+    if (q.url === '/networks/net2/disconnect')
+      return res.writeHead(500, { 'content-type': 'application/json' }).end('{"message":"boom"}');
+    res.writeHead(204).end();
+  };
+  const d = docker();
+  expect(await d.createNetwork('ccrun-r-1-px', { a: 'b' })).toBe('net1');
+  expect(JSON.parse(seen[0].body)).toMatchObject({
+    Name: 'ccrun-r-1-px',
+    Driver: 'bridge',
+    Internal: true,
+    Labels: { a: 'b' },
+  });
+  expect(await d.inspectNetwork('net1')).toEqual({
+    id: 'net1',
+    name: 'ccrun-r-1-px',
+    labels: { a: 'b' },
+    subnet: '172.22.0.0/16',
+    gateway: '172.22.0.1',
+    containers: { c1: '172.22.0.3' },
+  });
+  expect(await d.inspectNetwork('gone')).toBeNull();
+  await d.disconnectNetwork('net1', 'c1');
+  expect(JSON.parse(seen.at(-1)?.body ?? '{}')).toEqual({ Container: 'c1', Force: true });
+  await expect(d.disconnectNetwork('net2', 'c1')).rejects.toThrow(/boom/);
+  await d.removeNetwork('gone');
+});
+
+it("reads a container's environment and its address on each network", async () => {
+  answer = (_q, res) =>
+    res.writeHead(200, { 'content-type': 'application/json' }).end(
+      JSON.stringify({
+        Id: 'abc',
+        Name: '/x',
+        Config: { Labels: {}, Env: ['A=1', 'B=x=y', 'BAD'] },
+        State: { Running: true, ExitCode: 0, StartedAt: '2026-01-01T00:00:00Z' },
+        NetworkSettings: {
+          Networks: {
+            bridge: { NetworkID: 'n0', IPAddress: '172.17.0.2' },
+            px: { NetworkID: 'n1', IPAddress: '' },
+          },
+        },
+      })
+    );
+  const c = await docker().inspectContainer('abc');
+  expect(c?.env).toEqual({ A: '1', B: 'x=y' });
+  expect(c?.networks).toEqual({ n0: '172.17.0.2', n1: '' });
+});
