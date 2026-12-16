@@ -107,7 +107,7 @@ If Docker cannot be reached at start with `RUNNER_SLOTS` above 0, the runner exi
 
 ## Proxy gateway
 
-A job spec may carry `proxy: { mode: "direct" | "upstream", upstreams?: string[] }` (checked by `checkJobSpecProxy` in `@crawlee-cloud/runner-protocol`; anything wrong declines the offer with `spec_proxy`, and an upstream that fails the check is never replaced by direct traffic). Without it nothing changes: no gateway, no network, and `spec.env` is passed as it is.
+A job spec may carry `proxy: { mode: "direct" | "upstream", upstreams?: string[] }` (checked by `checkJobSpecProxy` in `@crawlee-cloud/runner-protocol`; anything wrong declines the offer with `spec_proxy`, and an upstream that fails the check is never replaced by direct traffic). Without it nothing changes: no gateway, no network, and `spec.env` is passed as it is. A spec with `networkMode: "none"` gets no gateway either (its container has no network to reach one); the runner logs that.
 
 With it, the runner starts an HTTP proxy for that run alone and sets, over anything `spec.env` says:
 
