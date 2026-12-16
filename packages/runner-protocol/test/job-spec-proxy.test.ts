@@ -284,6 +284,14 @@ describe('checkJobSpecProxy: apify mode', () => {
     expect(other.refusals).toEqual(['proxy_apify_host']);
   });
 
+  it('refuses an explicit null hostname or port (a malformed spec, not an absent field)', () => {
+    for (const extra of [{ hostname: null }, { port: null }]) {
+      const r = checkJobSpecProxy({ mode: 'apify', apifyPassword: pw, ...extra });
+      expect(r.ok).toBe(false);
+      expect(r.refusals).toEqual(['proxy_apify_host']);
+    }
+  });
+
   it('refuses unknown fields, upstreams, and apify fields in other modes', () => {
     expect(checkJobSpecProxy({ mode: 'apify', apifyPassword: pw, extra: 1 }).refusals).toContain(
       'unknown_field'

@@ -118,7 +118,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     const port = m?.[2] ? Number(m[2]) : 8000;
     if (!m?.[1] || port < 1 || port > 65535)
       throw new ConfigError('RUNNER_APIFY_PROXY_HOST must be host or host:port.');
-    apifyProxyUpstream = { hostname: m[1], port };
+    // the bare address: an IPv6 literal is bracketed again where a URL needs it
+    apifyProxyUpstream = { hostname: m[1].replace(/^\[|\]$/g, ''), port };
   }
 
   return {

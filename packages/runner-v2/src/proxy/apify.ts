@@ -4,6 +4,7 @@
  * password or a missing group shows Apify's real answer.
  */
 import http from 'node:http';
+import type { Duplex } from 'node:stream';
 
 /** The page the Apify SDK asks for (through the proxy) before it trusts a proxy configuration. */
 export const APIFY_STATUS_URL = 'http://proxy.apify.com/?format=json';
@@ -11,6 +12,30 @@ export const APIFY_STATUS_URL = 'http://proxy.apify.com/?format=json';
 export const APIFY_STATUS_DOWN =
   '{"connected":false,"connectionError":"Apify Proxy is not reachable from the runner"}';
 const MAX_STATUS_BYTES = 64 * 1024;
+
+/**
+ * Only what the SDK reads is passed on: Apify's answer also carries account fields (user id, username, reject URL)
+ * that an Actor, possibly someone else's, must not see. Null when the answer is not the expected JSON.
+ */
+export function filterStatus(code: number, raw: Buffer): Buffer | null {
+  let j: unknown;
+  try {
+    j = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (typeof j !== 'object' || j === null || Array.isArray(j)) return null;
+  const o = j as Record<string, unknown>;
+  if (typeof o.connected !== 'boolean') return null;
+  const err = typeof o.connectionError === 'string' ? o.connectionError.slice(0, 500) : null;
+  return Buffer.from(
+    JSON.stringify({
+      connected: o.connected && code >= 200 && code < 300,
+      connectionError: err,
+      isManInTheMiddle: o.isManInTheMiddle === true,
+    })
+  );
+}
 
 export interface ApifyStatusReply {
   statusCode: number;
@@ -24,7 +49,8 @@ export function fetchApifyStatus(
   port: number,
   user: string,
   password: string,
-  timeoutMs: number
+  timeoutMs: number,
+  onSocket?: (s: Duplex) => void
 ): Promise<ApifyStatusReply> {
   return new Promise((resolve, reject) => {
     const req = http.request({
@@ -40,6 +66,7 @@ export function fetchApifyStatus(
       },
       timeout: timeoutMs,
     });
+    req.on('socket', (s) => onSocket?.(s));
     const timer = setTimeout(() => req.destroy(new Error('timeout')), timeoutMs);
     req.on('error', (e) => {
       clearTimeout(timer);
@@ -67,11 +94,9 @@ export function fetchApifyStatus(
       res.on('close', () => {
         clearTimeout(timer);
         if (!res.complete) return reject(new Error('incomplete'));
-        resolve({
-          statusCode: code,
-          contentType: String(res.headers['content-type'] ?? 'application/json'),
-          body: Buffer.concat(chunks),
-        });
+        const body = filterStatus(code, Buffer.concat(chunks));
+        if (!body) return reject(new Error('unreadable status'));
+        resolve({ statusCode: 200, contentType: 'application/json', body });
       });
     });
     req.end();

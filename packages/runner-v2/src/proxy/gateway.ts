@@ -344,16 +344,32 @@ export class ProxyGateway {
     res.end(body);
   }
 
-  /** The Apify Proxy's own status page, fetched through the upstream with the Actor's username. */
+  /**
+   * The Apify Proxy's own status page, fetched through the upstream with the Actor's username. It counts against the
+   * same outbound cap as any other connection, and its socket is cut when the gateway closes.
+   */
   private async fetchUpstreamStatus(user: string) {
     const a = this.apify;
     if (!a || this.closed) throw new UpstreamError('closed');
-    const ips = await this.resolve(normalizeHost(a.hostname));
-    if (!ips.length) throw new UpstreamError('upstream unresolvable');
-    if (!a.allowLocalUpstream && ips.some((ip) => this.blocked(ip)))
-      throw new UpstreamError('upstream refused');
-    const deadline = Date.now() + (this.o.connectTimeoutMs ?? 15_000);
-    return firstOf(ips, (ip, ms) => fetchApifyStatus(ip, a.port, user, a.password, ms), deadline);
+    if (this.outbound >= (this.o.maxConnections ?? 256)) throw new Full();
+    this.outbound++;
+    try {
+      const ips = await this.resolve(normalizeHost(a.hostname));
+      if (!ips.length) throw new UpstreamError('upstream unresolvable');
+      if (!a.allowLocalUpstream && ips.some((ip) => this.blocked(ip)))
+        throw new UpstreamError('upstream refused');
+      const deadline = Date.now() + (this.o.connectTimeoutMs ?? 15_000);
+      return await firstOf(
+        ips,
+        (ip, ms) => {
+          if (this.closed) throw new UpstreamError('closed');
+          return fetchApifyStatus(ip, a.port, user, a.password, ms, (s) => this.track(s));
+        },
+        deadline
+      );
+    } finally {
+      this.outbound--;
+    }
   }
 
   private async onRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -384,7 +400,7 @@ export class ProxyGateway {
     const port = url.port ? Number(url.port) : 80;
     let sock: net.Socket;
     try {
-      sock = await this.open({ host, port }, who);
+      sock = await this.open({ host, port }, who, this.apify !== null);
     } catch (e) {
       return void this.fail(res, e);
     }
@@ -405,6 +421,11 @@ export class ProxyGateway {
     }
     headers.host = url.host;
     headers.connection = 'close';
+    // apify mode: an ordinary forward-proxy request to the Apify Proxy (absolute URI, its own credentials)
+    const a = this.apify;
+    if (a && who.apify !== undefined)
+      headers['proxy-authorization'] =
+        `Basic ${Buffer.from(`${who.apify}:${a.password}`).toString('base64')}`;
     // a chunked body arrives de-chunked: frame it again. Node chunks a body on its own only for methods that
     // usually carry one; a GET, DELETE or OPTIONS body would otherwise go out with no length at all.
     if (
@@ -414,7 +435,7 @@ export class ProxyGateway {
       headers['transfer-encoding'] = 'chunked';
     const out = http.request({
       method: req.method,
-      path: `${url.pathname}${url.search}`,
+      path: a ? `http://${url.host}${url.pathname}${url.search}` : `${url.pathname}${url.search}`,
       headers,
       setHost: false,
       createConnection: () => sock,
@@ -429,6 +450,12 @@ export class ProxyGateway {
       });
       try {
         if (!passableStatus(up.statusCode)) {
+          this.stats.failed++;
+          sock.destroy();
+          return void this.plain(res, 502);
+        }
+        // the upstream's own refusal (its 407) is not the client's to see as a failed login to this gateway
+        if (a && up.statusCode === 407) {
           this.stats.failed++;
           sock.destroy();
           return void this.plain(res, 502);
@@ -554,13 +581,13 @@ export class ProxyGateway {
   }
 
   /** A connected socket to the destination: direct, or through an upstream. Counts against the cap until closed. */
-  private async open(t: TunnelTarget, who: ProxyUsername): Promise<net.Socket> {
+  private async open(t: TunnelTarget, who: ProxyUsername, forward = false): Promise<net.Socket> {
     if (this.closed) throw new UpstreamError('closed');
     if (this.outbound >= (this.o.maxConnections ?? 256)) throw new Full();
     this.outbound++;
     let sock: net.Socket;
     try {
-      sock = await this.openUncounted(t, who);
+      sock = await this.openUncounted(t, who, forward);
     } catch (e) {
       this.outbound--;
       throw e;
@@ -575,7 +602,11 @@ export class ProxyGateway {
     return sock;
   }
 
-  private async openUncounted(t: TunnelTarget, who: ProxyUsername): Promise<net.Socket> {
+  private async openUncounted(
+    t: TunnelTarget,
+    who: ProxyUsername,
+    forward: boolean
+  ): Promise<net.Socket> {
     const ips = await this.resolveChecked(t.host);
     const deadline = Date.now() + (this.o.connectTimeoutMs ?? 15_000);
     if (this.apify) {
@@ -587,9 +618,10 @@ export class ProxyGateway {
       if (!upIps.length) throw new UpstreamError('upstream unresolvable');
       if (!a.allowLocalUpstream && upIps.some((ip) => this.blocked(ip)))
         throw new UpstreamError('upstream refused');
-      const upstream = new URL(
-        `http://${a.hostname.includes(':') ? `[${a.hostname}]` : a.hostname}:${a.port}`
-      );
+      // plain HTTP is sent to the Apify Proxy as an ordinary forward-proxy request: just a connection to it
+      if (forward) return firstOf(upIps, (ip, ms) => connectDirect(ip, a.port, ms), deadline);
+      const bare = a.hostname.replace(/^\[|\]$/g, '');
+      const upstream = new URL(`http://${bare.includes(':') ? `[${bare}]` : bare}:${a.port}`);
       return firstOf(
         upIps,
         (ip, ms) => openUpstreamTunnel(upstream, ip, t, who, ms, { user, pass: a.password }),

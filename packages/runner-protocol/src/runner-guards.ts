@@ -558,8 +558,9 @@ export function checkJobSpecProxy(
   if (mode === 'apify') {
     if (!isApifyProxyPassword(input.apifyPassword)) refusals.push('proxy_apify_password');
     const ov = opts.apifyUpstream ?? null;
-    const host = input.hostname ?? DEFAULT_APIFY_PROXY_HOST;
-    const port = input.port ?? DEFAULT_APIFY_PROXY_PORT;
+    // an explicit null is a malformed spec, not an absent field
+    const host = input.hostname === undefined ? DEFAULT_APIFY_PROXY_HOST : input.hostname;
+    const port = input.port === undefined ? DEFAULT_APIFY_PROXY_PORT : input.port;
     const isDefault = host === DEFAULT_APIFY_PROXY_HOST && port === DEFAULT_APIFY_PROXY_PORT;
     const isOverride = ov !== null && host === ov.hostname && port === ov.port;
     if (!isDefault && !isOverride) refusals.push('proxy_apify_host');
