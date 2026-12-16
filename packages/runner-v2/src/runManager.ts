@@ -307,7 +307,9 @@ export class RunManager {
     let proxy: JobSpecProxy | null = null;
     if (spec.proxy !== undefined) {
       // codes only: an upstream URL holds credentials
-      const pc = checkJobSpecProxy(spec.proxy);
+      const pc = checkJobSpecProxy(spec.proxy, {
+        apifyUpstream: this.cfg.apifyProxyUpstream ?? null,
+      });
       if (!pc.ok || !pc.vetted) return decline('spec_proxy', pc.refusals.join(','));
       proxy = pc.vetted;
       if (check.vetted.networkMode !== 'none' && Date.now() < this.noNetworkUntil)
@@ -526,11 +528,11 @@ export class RunManager {
       }
       const proxyMode = c.labels[LABEL_PROXY];
       // a finished container needs no gateway: it only reports how it ended
-      if (c.running && proxyMode === 'upstream') {
-        // the upstream URLs were never written anywhere, so this gateway cannot come back
+      if (c.running && (proxyMode === 'upstream' || proxyMode === 'apify')) {
+        // the upstream URLs and the Apify Proxy password were never written anywhere, so this gateway cannot come back
         void this.finishFailed(
           run,
-          "the runner restarted and cannot restore the run's upstream proxy"
+          `the runner restarted and cannot restore the run's ${proxyMode === 'apify' ? 'Apify' : 'upstream'} proxy`
         );
         continue;
       }

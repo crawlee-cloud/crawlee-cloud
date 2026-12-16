@@ -124,3 +124,19 @@ describe('config: pull timeout', () => {
     );
   });
 });
+
+describe('config: apify proxy upstream override', () => {
+  it('is unset by default, takes host or host:port, and refuses anything else', () => {
+    expect(loadConfig(base).apifyProxyUpstream).toBeNull();
+    expect(
+      loadConfig({ ...base, RUNNER_APIFY_PROXY_HOST: '127.0.0.1:18000' }).apifyProxyUpstream
+    ).toEqual({ hostname: '127.0.0.1', port: 18000 });
+    expect(
+      loadConfig({ ...base, RUNNER_APIFY_PROXY_HOST: 'fake.test' }).apifyProxyUpstream
+    ).toEqual({ hostname: 'fake.test', port: 8000 });
+    for (const bad of ['a b', 'x:0', 'x:70000', 'http://x', 'x/y'])
+      expect(() => loadConfig({ ...base, RUNNER_APIFY_PROXY_HOST: bad })).toThrow(
+        /RUNNER_APIFY_PROXY_HOST/
+      );
+  });
+});

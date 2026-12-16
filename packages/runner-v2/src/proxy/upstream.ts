@@ -115,7 +115,9 @@ export async function openUpstreamTunnel(
   ip: string,
   target: TunnelTarget,
   who: ProxyUsername,
-  timeoutMs: number
+  timeoutMs: number,
+  /** Credentials to send as they are, with no placeholders filled (the Apify Proxy password may hold braces). */
+  creds?: { user: string; pass: string }
 ): Promise<net.Socket> {
   const port = defaultPort(upstream);
   const hostname = normalizeHost(upstream.hostname);
@@ -135,8 +137,8 @@ export async function openUpstreamTunnel(
       sock.once(upstream.protocol === 'https:' ? 'secureConnect' : 'connect', () => resolve());
       sock.once('error', reject);
     });
-    const user = fillPlaceholders(upstream.username, who);
-    const pass = fillPlaceholders(upstream.password, who);
+    const user = creds ? creds.user : fillPlaceholders(upstream.username, who);
+    const pass = creds ? creds.pass : fillPlaceholders(upstream.password, who);
     const r = new Reader(sock);
     if (upstream.protocol === 'socks5:') await socks5Handshake(sock, r, target, user, pass);
     else await connectHandshake(sock, r, target, user, pass);

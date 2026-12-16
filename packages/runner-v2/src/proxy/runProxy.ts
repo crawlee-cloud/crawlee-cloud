@@ -16,11 +16,15 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { hostname, networkInterfaces } from 'node:os';
-import type { JobSpecProxy } from '@crawlee-cloud/runner-protocol';
+import {
+  DEFAULT_APIFY_PROXY_HOST,
+  DEFAULT_APIFY_PROXY_PORT,
+  type JobSpecProxy,
+} from '@crawlee-cloud/runner-protocol';
 import type { ContainerInfo, DockerEngine } from '../docker.js';
 import { ProxyGateway, STATUS_HOST, type GatewayOptions } from './gateway.js';
 
-/** On the Actor container: `direct` or `upstream`. Absent when the run has no gateway. */
+/** On the Actor container: `direct`, `upstream` or `apify`. Absent when the run has no gateway. */
 export const LABEL_PROXY = 'crawlee-cloud.proxy';
 
 export const PROXY_ENV_NAMES = [
@@ -50,6 +54,21 @@ const OWN_ADDRESSES_MS = 30_000;
 /** `pin`: the waits before asking Docker again after a failed inspect (then the run fails). */
 const PIN_RETRIES_MS = [250, 1_000, 3_000];
 
+/**
+ * The spec was vetted by `checkJobSpecProxy`, so a host or port other than the Apify Proxy's own is the explicit
+ * test override (`RUNNER_APIFY_PROXY_HOST`); only then may the upstream be a local address.
+ */
+function apifyOptions(p: JobSpecProxy): NonNullable<GatewayOptions['apify']> {
+  const host = p.hostname ?? DEFAULT_APIFY_PROXY_HOST;
+  const port = p.port ?? DEFAULT_APIFY_PROXY_PORT;
+  return {
+    password: p.apifyPassword ?? '',
+    hostname: host,
+    port,
+    allowLocalUpstream: host !== DEFAULT_APIFY_PROXY_HOST || port !== DEFAULT_APIFY_PROXY_PORT,
+  };
+}
+
 export type GatewayFactory = (o: GatewayOptions) => ProxyGateway;
 
 export interface ProxyHandle {
@@ -57,7 +76,7 @@ export interface ProxyHandle {
   networkId: string;
   /** The runner's own container, joined to the network (container mode), or null (host mode). */
   selfId: string | null;
-  mode: 'direct' | 'upstream';
+  mode: 'direct' | 'upstream' | 'apify';
   /** The address the gateway listens on, as the Actor is told. */
   host: string;
   /** What the Actor container gets; overrides the spec's env. */
@@ -154,6 +173,7 @@ export class RunProxies {
       password,
       mode: p.mode,
       ...(p.mode === 'upstream' ? { upstreams: (p.upstreams ?? []).map((u) => new URL(u)) } : {}),
+      ...(p.mode === 'apify' ? { apify: apifyOptions(p) } : {}),
       controlPlaneHost: this.o.controlPlaneHost,
       // the host itself: its interfaces (the Docker bridges among them) and this run network's gateway
       localAddresses: () => {

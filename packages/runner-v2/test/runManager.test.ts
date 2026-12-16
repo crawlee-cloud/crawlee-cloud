@@ -1442,6 +1442,67 @@ describe('RunManager: the proxy gateway', () => {
     expect(labelsOf(cids[0] as string)[LABEL_PROXY]).toBe('upstream');
   });
 
+  describe('apify mode', () => {
+    const SECRET = 'cust0mer-Apify_pw.{session}';
+    const APIFY = { mode: 'apify', apifyPassword: SECRET } as never;
+
+    it('the gateway gets the customer password; the container gets only the gateway own password and the label says apify', async () => {
+      const logs: string[] = [];
+      const rm = makeP(
+        cfg(),
+        false,
+        (m) => sent.push(m),
+        (m) => logs.push(m)
+      );
+      await startRun(rm, spec({ proxy: APIFY, env: { APIFY_PROXY_PASSWORD: 'theirs' } }));
+      const { o } = made[0];
+      expect(o.mode).toBe('apify');
+      expect(o.apify).toEqual({
+        password: SECRET,
+        hostname: 'proxy.apify.com',
+        port: 8000,
+        allowLocalUpstream: false,
+      });
+      const env = envOf(docker.first);
+      expect(env.APIFY_PROXY_PASSWORD).toBe(o.password);
+      expect(o.password).not.toBe(SECRET);
+      expect(JSON.stringify(env)).not.toContain(SECRET);
+      expect(JSON.stringify(docker.containers.get(docker.first)?.req)).not.toContain(SECRET);
+      expect(labelsOf(docker.first)[LABEL_PROXY]).toBe('apify');
+      expect(logs.join('\n')).not.toContain(SECRET);
+      expect(JSON.stringify(sent)).not.toContain(SECRET);
+    });
+
+    it.each([
+      ['another host', { mode: 'apify', apifyPassword: 'pw', hostname: 'evil.example' }],
+      ['another port', { mode: 'apify', apifyPassword: 'pw', port: 9 }],
+      ['a password with a colon', { mode: 'apify', apifyPassword: 'a:b' }],
+      ['no password', { mode: 'apify' }],
+      ['upstreams in apify mode', { mode: 'apify', apifyPassword: 'pw', upstreams: [UP] }],
+    ])('declines %s (spec_proxy, no network, no secret in the reason)', async (_n, proxy) => {
+      const rm = makeP();
+      rm.onOffer(offer(spec({ proxy: proxy as never })));
+      expect(declined()).toBe('spec_proxy');
+      expect(JSON.stringify(sent)).not.toContain('"pw"');
+      expect(docker.networks.size).toBe(0);
+      expect(made).toEqual([]);
+    });
+
+    it('the test override host is accepted only when the runner is configured with it, and then the upstream may be local', async () => {
+      const proxy = { mode: 'apify', apifyPassword: 'pw', hostname: '127.0.0.1', port: 18000 };
+      makeP().onOffer(offer(spec({ proxy: proxy as never })));
+      expect(declined()).toBe('spec_proxy');
+      sent = [];
+      const rm = makeP(cfg({ RUNNER_APIFY_PROXY_HOST: '127.0.0.1:18000' }));
+      await startRun(rm, spec({ proxy: proxy as never }));
+      expect(made[0].o.apify).toMatchObject({
+        hostname: '127.0.0.1',
+        port: 18000,
+        allowLocalUpstream: true,
+      });
+    });
+  });
+
   it.each([
     ['an upstream that is not allowed', { mode: 'upstream', upstreams: ['http://10.0.0.1:8000'] }],
     ['an upstream scheme', { mode: 'upstream', upstreams: ['ftp://proxy.example.com'] }],
@@ -1815,6 +1876,20 @@ describe('RunManager: the proxy gateway after a restart', () => {
     const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
     expect(m).toContain('upstream proxy');
     expect(m).not.toContain('proxy.example.com');
+    expect(made).toEqual([]);
+    rm.onAck('run1', sent.filter((x) => x.type === 'run_status').at(-1)?.seq as number);
+    await until(() => docker.containers.size === 0 && docker.networks.size === 0);
+    rm.dispose();
+  });
+
+  it('apify: the run is failed (the password is never stored), and its network removed', async () => {
+    await before({ mode: 'apify', apifyPassword: 'cust0mer-pw' } as never);
+    const rm = makeP();
+    await rm.recover();
+    await until(() => statuses().includes('FAILED'));
+    const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+    expect(m).toContain('Apify proxy');
+    expect(m).not.toContain('cust0mer-pw');
     expect(made).toEqual([]);
     rm.onAck('run1', sent.filter((x) => x.type === 'run_status').at(-1)?.seq as number);
     await until(() => docker.containers.size === 0 && docker.networks.size === 0);

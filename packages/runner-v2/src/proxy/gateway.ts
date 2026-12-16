@@ -35,7 +35,13 @@ import {
   UpstreamPicker,
   type TunnelTarget,
 } from './upstream.js';
-import { parseBasicAuth, parseProxyUsername, type ProxyUsername } from './username.js';
+import { APIFY_STATUS_DOWN, fetchApifyStatus } from './apify.js';
+import {
+  parseApifyUsername,
+  parseBasicAuth,
+  parseProxyUsername,
+  type ProxyUsername,
+} from './username.js';
 
 export const STATUS_HOST = 'proxy-status.invalid';
 export const STATUS_BODY = '{"connected":true,"connectionError":null,"isManInTheMiddle":false}';
@@ -48,9 +54,20 @@ export interface GatewayOptions {
   /** 0 (the default) picks a free port. */
   port?: number;
   password: string;
-  mode: 'direct' | 'upstream';
+  mode: 'direct' | 'upstream' | 'apify';
   /** Parsed, already accepted by `checkJobSpecProxy`. Required in upstream mode. */
   upstreams?: readonly URL[];
+  /**
+   * Required in apify mode: the customer's own Apify Proxy account. The password stays in this process; it is sent
+   * to `hostname:port` only, as Basic credentials next to the Actor's own username, and never logged.
+   */
+  apify?: {
+    password: string;
+    hostname: string;
+    port: number;
+    /** Tests only: the upstream may resolve to an address the destination rules would refuse. */
+    allowLocalUpstream?: boolean;
+  };
   /** The control plane's host name, refused as a destination (by name only, never by its addresses). */
   controlPlaneHost?: string;
   /** Concurrent client connections, and separately concurrent destination connections. Default 256. */
@@ -157,6 +174,9 @@ export class ProxyGateway {
   private readonly cpHost: string | null;
   /** The control plane's address when it is given as an IP literal (no CDN then): refused in any spelling. */
   private readonly cpAddress: string | null;
+  private readonly apify: NonNullable<GatewayOptions['apify']> | null;
+  /** The Actor's username of a status request that arrived inside a CONNECT (apify mode), by client socket. */
+  private readonly statusUsers = new WeakMap<object, string>();
   private closed = false;
   private addr: { host: string; port: number } | null = null;
 
@@ -167,6 +187,10 @@ export class ProxyGateway {
       if (!o.upstreams?.length) throw new Error('upstream mode needs upstreams');
       this.picker = new UpstreamPicker(o.upstreams);
     } else this.picker = null;
+    if (o.mode === 'apify') {
+      if (!o.apify) throw new Error('apify mode needs apify options');
+      this.apify = o.apify;
+    } else this.apify = null;
     this.lookup = o.lookup ?? defaultLookup;
     this.refused = o.isRefused ?? isRefusedAddress;
     this.cpHost = o.controlPlaneHost ? normalizeHost(o.controlPlaneHost) : null;
@@ -189,7 +213,12 @@ export class ProxyGateway {
     this.server.on('clientError', (_e, s: Duplex) => s.destroy());
     // last resort: no gateway error may take the runner down (a listen error still rejects start())
     this.server.on('error', () => this.stats.failed++);
-    this.statusServer = http.createServer((_req, res) => this.sendStatus(res));
+    this.statusServer = http.createServer((req, res) =>
+      this.sendStatus(res, this.statusUsers.get(req.socket)).catch(() => {
+        this.stats.failed++;
+        res.destroy();
+      })
+    );
     this.statusServer.on('clientError', (_e, s: Duplex) => s.destroy());
     this.statusServer.on('error', () => this.stats.failed++);
   }
@@ -285,16 +314,46 @@ export class ProxyGateway {
     const given = Buffer.from(creds.pass, 'utf8');
     if (given.length !== this.passBytes.length || !timingSafeEqual(given, this.passBytes))
       return 'auth';
+    // apify mode: the username goes to the Apify Proxy, so a form it would not understand is refused here
+    if (this.apify) {
+      const user = parseApifyUsername(creds.user);
+      return user === null ? 'auth' : { apify: user };
+    }
     return parseProxyUsername(creds.user) ?? 'bad_user';
   }
 
-  private sendStatus(res: http.ServerResponse): void {
+  private async sendStatus(res: http.ServerResponse, apifyUser?: string): Promise<void> {
     this.stats.status++;
-    res.writeHead(200, {
-      'content-type': 'application/json',
-      'content-length': Buffer.byteLength(STATUS_BODY),
-    });
-    res.end(STATUS_BODY);
+    let code = 200;
+    let type = 'application/json';
+    let body: Buffer = Buffer.from(STATUS_BODY);
+    if (this.apify) {
+      try {
+        const r = await this.fetchUpstreamStatus(apifyUser ?? 'auto');
+        code = r.statusCode;
+        type = r.contentType;
+        body = r.body;
+      } catch {
+        // the Actor is told the proxy is not reachable (its SDK then fails with a clear error)
+        this.stats.failed++;
+        body = Buffer.from(APIFY_STATUS_DOWN);
+      }
+    }
+    if (res.destroyed) return;
+    res.writeHead(code, { 'content-type': type, 'content-length': body.length });
+    res.end(body);
+  }
+
+  /** The Apify Proxy's own status page, fetched through the upstream with the Actor's username. */
+  private async fetchUpstreamStatus(user: string) {
+    const a = this.apify;
+    if (!a || this.closed) throw new UpstreamError('closed');
+    const ips = await this.resolve(normalizeHost(a.hostname));
+    if (!ips.length) throw new UpstreamError('upstream unresolvable');
+    if (!a.allowLocalUpstream && ips.some((ip) => this.blocked(ip)))
+      throw new UpstreamError('upstream refused');
+    const deadline = Date.now() + (this.o.connectTimeoutMs ?? 15_000);
+    return firstOf(ips, (ip, ms) => fetchApifyStatus(ip, a.port, user, a.password, ms), deadline);
   }
 
   private async onRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -316,7 +375,8 @@ export class ProxyGateway {
     }
     if (url.protocol !== 'http:' || url.username || url.password) return void this.plain(res, 400);
     const host = normalizeHost(url.hostname);
-    if (host === STATUS_HOST) return void this.sendStatus(res);
+    if (host === STATUS_HOST)
+      return void (await this.sendStatus(res, who === 'bad_user' ? undefined : who.apify));
     if (who === 'bad_user') return void this.plain(res, 400);
     // protocol switches are not proxied over plain HTTP (a WebSocket goes through CONNECT)
     if (req.headers.upgrade !== undefined) return void this.plain(res, 501);
@@ -412,6 +472,7 @@ export class ProxyGateway {
     if (target.host === STATUS_HOST) {
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head.length) client.unshift(head);
+      if (who !== 'bad_user' && who.apify !== undefined) this.statusUsers.set(client, who.apify);
       this.statusServer.emit('connection', client);
       return;
     }
@@ -517,6 +578,24 @@ export class ProxyGateway {
   private async openUncounted(t: TunnelTarget, who: ProxyUsername): Promise<net.Socket> {
     const ips = await this.resolveChecked(t.host);
     const deadline = Date.now() + (this.o.connectTimeoutMs ?? 15_000);
+    if (this.apify) {
+      const a = this.apify;
+      const user = who.apify;
+      if (user === undefined) throw new UpstreamError('no username');
+      if (!ips.length) throw new UpstreamError('unresolvable');
+      const upIps = await this.resolve(normalizeHost(a.hostname));
+      if (!upIps.length) throw new UpstreamError('upstream unresolvable');
+      if (!a.allowLocalUpstream && upIps.some((ip) => this.blocked(ip)))
+        throw new UpstreamError('upstream refused');
+      const upstream = new URL(
+        `http://${a.hostname.includes(':') ? `[${a.hostname}]` : a.hostname}:${a.port}`
+      );
+      return firstOf(
+        upIps,
+        (ip, ms) => openUpstreamTunnel(upstream, ip, t, who, ms, { user, pass: a.password }),
+        deadline
+      );
+    }
     if (!this.picker) {
       if (!ips.length) throw new UpstreamError('unresolvable');
       // every checked address, in order, until one answers

@@ -37,6 +37,11 @@ export interface RunnerConfig {
    * run's network. Null: detected (see the README, "Proxy gateway").
    */
   selfContainer: string | null;
+  /**
+   * Tests and explicit setups only (`RUNNER_APIFY_PROXY_HOST`, `host` or `host:port`): the one other upstream an
+   * apify-mode job spec may name, in place of proxy.apify.com:8000. Never set it on a production runner.
+   */
+  apifyProxyUpstream?: { hostname: string; port: number } | null;
 }
 
 export class ConfigError extends Error {}
@@ -106,6 +111,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
   if (self !== null && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(self))
     throw new ConfigError('RUNNER_SELF_CONTAINER must be a container id or name.');
 
+  const apifyHost = env.RUNNER_APIFY_PROXY_HOST?.trim();
+  let apifyProxyUpstream: { hostname: string; port: number } | null = null;
+  if (apifyHost) {
+    const m = /^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::(\d{1,5}))?$/.exec(apifyHost);
+    const port = m?.[2] ? Number(m[2]) : 8000;
+    if (!m?.[1] || port < 1 || port > 65535)
+      throw new ConfigError('RUNNER_APIFY_PROXY_HOST must be host or host:port.');
+    apifyProxyUpstream = { hostname: m[1], port };
+  }
+
   return {
     apiUrl: url.origin,
     dataDir: env.RUNNER_DATA_DIR?.trim() || '/data',
@@ -123,5 +138,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     pullTimeoutSecs: pull,
     jobSpecSigningKey: specKey,
     selfContainer: self,
+    apifyProxyUpstream,
   };
 }
