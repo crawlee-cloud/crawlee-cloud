@@ -370,3 +370,89 @@ export function decideUpdate(input: {
   if (input.healthCheckFailed === true) return 'rollback';
   return input.now >= deadline ? 'rollback' : 'wait';
 }
+
+// ── Job spec proxy ─────────────────────────────────────────────────────────
+//
+// The optional `proxy` field of a job spec, a sibling of `container`. The runner
+// serves the run's traffic through a gateway of its own: `direct` sends it out
+// from the runner's own address, `upstream` through one of the listed proxies.
+// Strict like the container part: only these keys, only these values.
+
+/** The vetted proxy part of a job spec. */
+export interface JobSpecProxy {
+  mode: 'direct' | 'upstream';
+  /** `upstream` mode only: 1 to {@link MAX_PROXY_UPSTREAMS} proxy URLs (http, https or socks5). */
+  upstreams?: string[];
+}
+
+export type JobSpecProxyRefusal =
+  | 'not_an_object'
+  | 'unknown_field'
+  | 'proxy_mode'
+  | 'proxy_upstreams'
+  | 'proxy_upstream_url';
+
+export const MAX_PROXY_UPSTREAMS = 50;
+export const MAX_PROXY_URL_LENGTH = 2048;
+const PROXY_FIELDS = new Set(['mode', 'upstreams']);
+const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:']);
+
+/**
+ * A proxy URL the runner can use: http, https or socks5, a host, optional
+ * credentials (which may hold `{session}` and `{country}`), and nothing after
+ * the authority but an optional `/`. Never echoes the URL: it holds credentials.
+ */
+export function isProxyUpstreamUrl(v: unknown): v is string {
+  if (typeof v !== 'string' || v.length === 0 || v.length > MAX_PROXY_URL_LENGTH) return false;
+  // printable ASCII only: no whitespace, controls or anything a parser could read two ways
+  if (!/^[\x21-\x7e]+$/.test(v)) return false;
+  const m = /^([a-z0-9]+):\/\/([^/?#]+)\/?$/i.exec(v);
+  if (!m || !PROXY_PROTOCOLS.has(`${(m[1] ?? '').toLowerCase()}:`)) return false;
+  const authority = m[2] ?? '';
+  const at = authority.lastIndexOf('@');
+  const hostPort = at === -1 ? authority : authority.slice(at + 1);
+  if (at !== -1 && /[@]/.test(authority.slice(0, at).replace(/%40/gi, ''))) return false;
+  const hp = /^(\[[0-9a-f:.]+\]|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)(:(\d{1,5}))?$/i.exec(hostPort);
+  if (!hp) return false;
+  if (hp[4] !== undefined) {
+    const port = Number(hp[4]);
+    if (port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+export interface JobSpecProxyCheck {
+  ok: boolean;
+  refusals: JobSpecProxyRefusal[];
+  /** Rebuilt from vetted fields only; present only when `ok`. */
+  vetted?: JobSpecProxy;
+}
+
+/**
+ * Checks the `proxy` field of a job spec (call it only when the field is
+ * present). Refusals are codes only: they are logged and sent to the control
+ * plane, and an upstream URL carries credentials.
+ */
+export function checkJobSpecProxy(input: unknown): JobSpecProxyCheck {
+  if (!isObj(input)) return { ok: false, refusals: ['not_an_object'] };
+  const refusals: JobSpecProxyRefusal[] = [];
+  if (Object.keys(input).some((k) => !PROXY_FIELDS.has(k))) refusals.push('unknown_field');
+  const mode = input.mode;
+  if (mode !== 'direct' && mode !== 'upstream') refusals.push('proxy_mode');
+  const ups = input.upstreams;
+  if (mode === 'direct' && ups !== undefined) refusals.push('proxy_upstreams');
+  if (mode === 'upstream') {
+    if (!Array.isArray(ups) || ups.length < 1 || ups.length > MAX_PROXY_UPSTREAMS)
+      refusals.push('proxy_upstreams');
+    else if (!ups.every(isProxyUpstreamUrl)) refusals.push('proxy_upstream_url');
+  }
+  if (refusals.length) return { ok: false, refusals };
+  return {
+    ok: true,
+    refusals: [],
+    vetted:
+      mode === 'upstream'
+        ? { mode: 'upstream', upstreams: [...(ups as string[])] }
+        : { mode: 'direct' },
+  };
+}
