@@ -5,6 +5,7 @@
  */
 import { UPDATE_HEALTH_DEADLINE_MS } from './constants.js';
 import type { SealedJobSpec, ServerMessage } from './types.js';
+import { ipKind, isRefusedAddress, normalizeHost } from './addresses.js';
 import { MAX_ID_LENGTH } from './validate.js';
 
 // ── Job spec hard refusals ─────────────────────────────────────────────────
@@ -397,28 +398,94 @@ export const MAX_PROXY_URL_LENGTH = 2048;
 const PROXY_FIELDS = new Set(['mode', 'upstreams']);
 const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:']);
 
+/** The WHATWG URL parser (Node, browsers, Workers): the same one the runner's gateway parses upstreams with. */
+interface ParsedUrl {
+  protocol: string;
+  username: string;
+  password: string;
+  hostname: string;
+  port: string;
+  pathname: string;
+  search: string;
+  hash: string;
+}
+const WhatwgUrl = (globalThis as unknown as { URL: new (s: string) => ParsedUrl }).URL;
+
+/** Userinfo as the URL parser leaves it: unreserved characters and percent escapes only. */
+const USERINFO_RAW = /^(?:[A-Za-z0-9._~+-]|%[0-9A-Fa-f]{2})*$/;
+/** `{session}` and `{country}`, filled in by the gateway; any other brace is refused. */
+const PLACEHOLDERS = /\{session\}|\{country\}/g;
+
+function userinfoOk(raw: string, isUser: boolean): boolean {
+  if (!USERINFO_RAW.test(raw)) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return false;
+  }
+  // no control characters, CR/LF, whitespace or DEL once decoded: they would end up in a header line
+  for (let i = 0; i < decoded.length; i++) {
+    const c = decoded.charCodeAt(i);
+    if (c <= 0x20 || c === 0x7f) return false;
+  }
+  if (/[{}]/.test(decoded.replace(PLACEHOLDERS, ''))) return false;
+  // a colon in the user name would split differently in Basic auth
+  if (isUser && decoded.includes(':')) return false;
+  return true;
+}
+
 /**
- * A proxy URL the runner can use: http, https or socks5, a host, optional
- * credentials (which may hold `{session}` and `{country}`), and nothing after
- * the authority but an optional `/`. Never echoes the URL: it holds credentials.
+ * A host an upstream may name: a public IP literal, or a qualified DNS name (at least two labels, the last one not
+ * numeric). Refused: loopback, private, link-local, ULA and unspecified literals, `localhost`, and single-label
+ * names, which only mean something on the runner's own network. A name can still resolve to such an address: the
+ * gateway checks the resolved address of the upstream when it connects.
+ */
+export function isProxyUpstreamHost(hostname: string): boolean {
+  const h = normalizeHost(hostname);
+  if (!h || h.length > 253) return false;
+  if (ipKind(h) !== 0) return !isRefusedAddress(h);
+  if (h.includes(':')) return false;
+  const labels = h.split('.');
+  if (labels.length < 2) return false;
+  if (!labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l))) return false;
+  const tld = labels[labels.length - 1] ?? '';
+  if (!/^[a-z]/.test(tld)) return false; // `127.1`, `0x7f.1` and other numeric forms
+  if (tld === 'localhost' || h === 'localhost') return false;
+  return true;
+}
+
+/**
+ * A proxy URL the runner can use: http, https or socks5, a public host (see {@link isProxyUpstreamHost}), optional
+ * credentials (which may hold `{session}` and `{country}`), and nothing after the authority but an optional `/`.
+ * Parsed with the WHATWG parser, the same as the gateway, so the two cannot read it differently. Never echoes the
+ * URL: it holds credentials.
  */
 export function isProxyUpstreamUrl(v: unknown): v is string {
   if (typeof v !== 'string' || v.length === 0 || v.length > MAX_PROXY_URL_LENGTH) return false;
-  // printable ASCII only: no whitespace, controls or anything a parser could read two ways
-  if (!/^[\x21-\x7e]+$/.test(v)) return false;
-  const m = /^([a-z0-9]+):\/\/([^/?#]+)\/?$/i.exec(v);
-  if (!m || !PROXY_PROTOCOLS.has(`${(m[1] ?? '').toLowerCase()}:`)) return false;
-  const authority = m[2] ?? '';
-  const at = authority.lastIndexOf('@');
-  const hostPort = at === -1 ? authority : authority.slice(at + 1);
-  if (at !== -1 && /[@]/.test(authority.slice(0, at).replace(/%40/gi, ''))) return false;
-  const hp = /^(\[[0-9a-f:.]+\]|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)(:(\d{1,5}))?$/i.exec(hostPort);
-  if (!hp) return false;
-  if (hp[4] !== undefined) {
-    const port = Number(hp[4]);
-    if (port < 1 || port > 65535) return false;
+  // printable ASCII only, and no backslash (special schemes read it as a slash, others do not)
+  if (!/^[\x21-\x7e]+$/.test(v) || v.includes('\\')) return false;
+  // Before parsing, the raw string must already have the plain shape `scheme://[userinfo@]host[:port][/]`: only the
+  // characters that shape needs, one `@` at most, and no path but a final `/`. The parser would otherwise accept and
+  // rewrite what a different reader could split differently (`u@x@host`, `/%2e%2e`, an empty `?` or `#`).
+  if (!/^[A-Za-z0-9._~%+\-:/@[\]{}]+$/.test(v)) return false;
+  if (v.indexOf('@') !== v.lastIndexOf('@')) return false;
+  const sep = v.indexOf('://');
+  if (sep < 1) return false;
+  const rest = v.slice(sep + 3);
+  const slash = rest.indexOf('/');
+  if (slash !== -1 && slash !== rest.length - 1) return false;
+  let u: ParsedUrl;
+  try {
+    u = new WhatwgUrl(v);
+  } catch {
+    return false;
   }
-  return true;
+  if (!PROXY_PROTOCOLS.has(u.protocol)) return false;
+  if (u.search || u.hash || (u.pathname !== '' && u.pathname !== '/')) return false;
+  if (!userinfoOk(u.username, true) || !userinfoOk(u.password, false)) return false;
+  if (u.port !== '' && (Number(u.port) < 1 || Number(u.port) > 65535)) return false;
+  return isProxyUpstreamHost(u.hostname);
 }
 
 export interface JobSpecProxyCheck {

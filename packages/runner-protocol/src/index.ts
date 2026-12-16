@@ -39,6 +39,7 @@ export {
   checkJobSpec,
   checkJobSpecProxy,
   isProxyUpstreamUrl,
+  isProxyUpstreamHost,
   MAX_PROXY_UPSTREAMS,
   MAX_PROXY_URL_LENGTH,
   isImageAllowed,
@@ -55,3 +56,4 @@ export {
   type JobSpecProxyRefusal,
   type UpdateDecision,
 } from './runner-guards.js';
+export { isRefusedAddress, ipKind, normalizeHost, plainAddress, expandV6 } from './addresses.js';

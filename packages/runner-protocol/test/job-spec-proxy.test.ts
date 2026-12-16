@@ -20,7 +20,7 @@ describe('checkJobSpecProxy', () => {
     const upstreams = [
       'http://user-{session}:pw@proxy.example.com:8080',
       'https://proxy.example.com/',
-      'socks5://u:p@[2001:db8::1]:1080',
+      'socks5://u:p@[2606:4700::1]:1080',
     ];
     const r = checkJobSpecProxy({ mode: 'upstream', upstreams });
     expect(r.ok).toBe(true);
@@ -77,7 +77,8 @@ describe('isProxyUpstreamUrl', () => {
     'https://user:pass@a.example:443/',
     'socks5://a.example:1080',
     'http://user-country-{country}-session-{session}:pw@a.example:8000',
-    'http://10.0.0.1:3128',
+    'http://203.0.114.7:3128',
+    'socks5://u%2B1:p@proxy.example.com',
   ])('accepts %s', (u) => expect(isProxyUpstreamUrl(u)).toBe(true));
 
   it.each<[string, unknown]>([
@@ -104,7 +105,64 @@ describe('isProxyUpstreamUrl authority', () => {
     ['two @', 'http://u@x@a.example', false],
     ['encoded @ in the password', 'http://u:p%40w@a.example', true],
     ['bad host', 'http://-a.example', false],
-    ['ipv6', 'http://[::1]:8080', true],
+    ['public ipv6', 'http://[2606:4700::1]:8080', true],
     ['upper-case scheme', 'HTTP://a.example', true],
+  ])('%s', (_n, u, ok) => expect(isProxyUpstreamUrl(u)).toBe(ok));
+});
+
+describe('isProxyUpstreamUrl parser differential', () => {
+  it.each<[string, string]>([
+    ['backslash before @', 'http://a.example\\@10.0.0.1'],
+    ['backslash as path', 'http://a.example\\x'],
+    ['backslash in socks5', 'socks5://u:p@a.example\\'],
+    ['@ hidden in path', 'http://a.example/@b.example'],
+    ['encoded path', 'http://a.example/%2e%2e'],
+    ['empty query', 'http://a.example?'],
+    ['empty fragment', 'http://a.example#'],
+    ['tab', 'http://a.example\t'],
+  ])('refuses %s', (_n, u) => expect(isProxyUpstreamUrl(u)).toBe(false));
+});
+
+describe('isProxyUpstreamUrl upstream hosts', () => {
+  it.each<[string, string]>([
+    ['loopback', 'http://127.0.0.1:3128'],
+    ['loopback short form', 'socks5://127.1:1080'],
+    ['loopback as a number (socks5 is not normalized)', 'socks5://2130706433:1080'],
+    ['loopback in hex', 'socks5://0x7f.0.0.1:1080'],
+    ['private 10/8', 'http://10.0.0.1:3128'],
+    ['private 172.16/12', 'http://172.20.1.1'],
+    ['private 192.168/16', 'https://192.168.1.10'],
+    ['link-local metadata', 'http://169.254.169.254'],
+    ['unspecified', 'http://0.0.0.0:8080'],
+    ['ipv6 loopback', 'http://[::1]:8080'],
+    ['ipv6 unspecified', 'http://[::]:8080'],
+    ['ipv6 ula', 'http://[fd00::1]'],
+    ['ipv6 link-local', 'http://[fe80::1]'],
+    ['ipv4-mapped private', 'http://[::ffff:10.0.0.1]'],
+    ['localhost', 'http://localhost:3128'],
+    ['localhost subdomain', 'http://proxy.localhost:3128'],
+    ['unqualified name', 'http://squid:3128'],
+    ['docker host alias', 'http://host-docker-internal:3128'],
+    ['numeric last label', 'socks5://proxy.123'],
+  ])('refuses %s', (_n, u) => expect(isProxyUpstreamUrl(u)).toBe(false));
+});
+
+describe('isProxyUpstreamUrl userinfo', () => {
+  it.each<[string, string, boolean]>([
+    ['placeholders', 'http://user-{session}-{country}:pw@a.example', true],
+    ['encoded plus', 'http://u:p%2Bq@a.example', true],
+    ['CRLF in the password', 'http://u:p%0d%0aX-Evil:1@a.example', false],
+    ['LF in the user', 'http://u%0a:p@a.example', false],
+    ['space', 'http://u%20x:p@a.example', false],
+    ['NUL', 'http://u:p%00@a.example', false],
+    ['DEL', 'http://u:p%7f@a.example', false],
+    ['colon in the user', 'http://u%3Ax:p@a.example', false],
+    ['bad escape', 'http://u:p%zz@a.example', false],
+    ['broken utf-8', 'http://u:p%ff@a.example', false],
+    ['stray brace', 'http://u-{other}:p@a.example', false],
+    ['encoded brace', 'http://u-%7Bsession%7D:p@a.example', true],
+    ['lone brace', 'http://u{:p@a.example', false],
+    ['quote', 'http://u":p@a.example', false],
+    ['semicolon', 'http://u;x:p@a.example', false],
   ])('%s', (_n, u, ok) => expect(isProxyUpstreamUrl(u)).toBe(ok));
 });
