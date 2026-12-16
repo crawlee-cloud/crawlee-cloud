@@ -303,6 +303,28 @@ describe('deploy/runner/deploy-runner.sh', () => {
   });
 });
 
+describe('PaaS blueprints (Railway, Render)', () => {
+  // Health routes are registered outside the /v2 prefix (packages/api/src/index.ts).
+  const HEALTH_PATHS = ['/health', '/health/live', '/health/ready'];
+
+  it('probes health paths the API serves and defines every service render.yaml references', () => {
+    const railway = JSON.parse(read('railway.json'));
+    expect(HEALTH_PATHS).toContain(railway.services.api.deploy.healthcheckPath);
+
+    const render = read('render.yaml');
+    expect(HEALTH_PATHS).toContain(render.match(/^ {4}healthCheckPath: (\S+)$/m)?.[1]);
+
+    const refs = [...render.matchAll(/fromService:\n\s+name: (\S+)\n\s+type: (\S+)/g)].map(
+      (m) => `${m[2]}/${m[1]}`
+    );
+    const defined = [...render.matchAll(/^ {2}- type: (\S+)\n {4}name: (\S+)$/gm)].map(
+      (m) => `${m[1]}/${m[2]}`
+    );
+    expect(refs.length).toBeGreaterThan(0);
+    for (const ref of refs) expect(defined).toContain(ref);
+  });
+});
+
 describe('stock docker-compose.yml', () => {
   const compose = read('docker-compose.yml');
 
