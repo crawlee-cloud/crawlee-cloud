@@ -615,6 +615,25 @@ describe('ProxyGateway apify mode', () => {
     expect(up.connects).toEqual([`auto:${APIFY_PASS} site.example`]);
   });
 
+  it('sends a password with / # ? % intact, over HTTP and CONNECT', async () => {
+    const tp = await target();
+    const up = await fakeApify();
+    const odd = 'p/w#x?y%41z!~';
+    const { port } = await apifyGateway(up.port, {
+      apify: { password: odd, hostname: 'up.example', port: up.port },
+    });
+    const user = 'groups-A+B,session-s1,country-DE';
+    expect(status(await get(port, `http://site.example:${tp}/`, auth(user)))).toBe(200);
+    const c = await connect(
+      port,
+      `site.example:${tp}`,
+      auth(user),
+      'GET /y HTTP/1.1\r\nHost: site.example\r\nConnection: close\r\n\r\n'
+    );
+    expect(c).toContain('"url":"/y"');
+    expect(up.connects).toEqual([`${user}:${odd} site.example`, `${user}:${odd} site.example`]);
+  });
+
   it.each([
     'auto',
     'groups-A',
