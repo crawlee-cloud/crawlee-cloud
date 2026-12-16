@@ -2,8 +2,9 @@
  * The per-run proxy gateway: an HTTP proxy (absolute-form forwarding and CONNECT) that only the run's own
  * container may use. See the README, "Proxy gateway", for how it is made reachable by that container alone.
  *
- *  - Clients: a connection from any address but the ones set with `setAllowedClients` is dropped before a byte is
- *    read. Until they are set, every connection is dropped.
+ *  - Clients: a connection from any address but the ones set with `setAllowedClients` (or, for the moments
+ *    between container start and inspect, `allowSubnet`) is dropped before a byte is read. Until either is set,
+ *    every connection is dropped.
  *  - Auth: Basic, any username, this run's random password (compared in constant time). Failures get 407.
  *  - `proxy-status.invalid` is answered here, for plain requests and for CONNECT, and never forwarded.
  *  - Destinations are resolved here and refused when any address is loopback, private, link-local, ULA, metadata,
@@ -100,6 +101,7 @@ export class ProxyGateway {
   private readonly statusServer: http.Server;
   private readonly sockets = new Set<Duplex>();
   private allowed: Set<string> | null = null;
+  private allowedNet: { list: net.BlockList; except: Set<string> } | null = null;
   private readonly passDigest: Buffer;
   private readonly picker: UpstreamPicker | null;
   private readonly lookup: LookupFn;
@@ -157,6 +159,29 @@ export class ProxyGateway {
   /** The only source addresses whose connections are served. */
   setAllowedClients(ips: string[]): void {
     this.allowed = new Set(ips.map(plainAddress));
+    this.allowedNet = null;
+  }
+
+  /**
+   * Serves any IPv4 source in `cidr` but the `except` addresses. Used only until the run's container has an
+   * address to name with `setAllowedClients` (which replaces this): Docker gives it one when it starts.
+   */
+  allowSubnet(cidr: string, except: string[]): void {
+    const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(cidr);
+    const prefix = m ? Number(m[2]) : NaN;
+    if (!m?.[1] || !net.isIPv4(m[1]) || !(prefix >= 8 && prefix <= 32))
+      throw new Error('bad subnet');
+    const list = new net.BlockList();
+    list.addSubnet(m[1], prefix, 'ipv4');
+    this.allowedNet = { list, except: new Set(except.map(plainAddress)) };
+    this.allowed = null;
+  }
+
+  private isAllowedClient(from: string): boolean {
+    if (this.allowed) return this.allowed.has(from);
+    const n = this.allowedNet;
+    if (!n || !net.isIPv4(from) || n.except.has(from)) return false;
+    return n.list.check(from, 'ipv4');
   }
 
   /** Stops listening and drops every open connection and tunnel. Idempotent. */
@@ -185,7 +210,7 @@ export class ProxyGateway {
 
   private onConnection(s: net.Socket): void {
     const from = s.remoteAddress ? plainAddress(s.remoteAddress) : '';
-    if (!this.allowed?.has(from)) {
+    if (!this.isAllowedClient(from)) {
       this.stats.clientsDropped++;
       s.destroy();
       return;

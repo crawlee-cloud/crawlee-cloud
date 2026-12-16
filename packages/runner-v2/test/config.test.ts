@@ -102,6 +102,20 @@ describe('config: execution settings', () => {
   });
 });
 
+describe('config: self container', () => {
+  it('is unset by default, takes an id or a name, and refuses anything else', () => {
+    expect(loadConfig(base).selfContainer).toBeNull();
+    expect(loadConfig({ ...base, RUNNER_SELF_CONTAINER: 'runner' }).selfContainer).toBe('runner');
+    expect(loadConfig({ ...base, RUNNER_SELF_CONTAINER: 'a'.repeat(64) }).selfContainer).toBe(
+      'a'.repeat(64)
+    );
+    for (const bad of ['../x', 'a b', '-x', 'x/y'])
+      expect(() => loadConfig({ ...base, RUNNER_SELF_CONTAINER: bad })).toThrow(
+        /RUNNER_SELF_CONTAINER/
+      );
+  });
+});
+
 describe('config: pull timeout', () => {
   it('is settable and validated, naming the variable', () => {
     expect(loadConfig({ ...base, RUNNER_PULL_TIMEOUT_SECS: '60' }).pullTimeoutSecs).toBe(60);

@@ -314,6 +314,29 @@ describe('ProxyGateway direct mode', () => {
     expect(status(await get(port, 'http://proxy-status.invalid/'))).toBe(200);
   });
 
+  it('serves a subnet but its exceptions until exact clients are set', async () => {
+    const gw = new ProxyGateway({
+      host: '127.0.0.1',
+      password: PASS,
+      mode: 'direct',
+      lookup,
+      isRefused,
+    });
+    const { port } = await gw.start();
+    closers.push(() => gw.close());
+    gw.allowSubnet('127.0.0.0/8', ['127.0.0.1']);
+    expect(await get(port, 'http://proxy-status.invalid/')).toBe('');
+    gw.allowSubnet('127.0.0.0/30', []);
+    expect(status(await get(port, 'http://proxy-status.invalid/'))).toBe(200);
+    gw.allowSubnet('10.0.0.0/8', []);
+    expect(await get(port, 'http://proxy-status.invalid/')).toBe('');
+    gw.allowSubnet('127.0.0.0/8', []);
+    gw.setAllowedClients(['10.9.9.9']);
+    expect(await get(port, 'http://proxy-status.invalid/')).toBe('');
+    expect(() => gw.allowSubnet('fd00::/8', [])).toThrow();
+    expect(() => gw.allowSubnet('10.0.0.0/4', [])).toThrow();
+  });
+
   it('caps concurrent connections', async () => {
     const { port } = await gateway({ maxConnections: 1 });
     const held = net.connect(port, '127.0.0.1');
