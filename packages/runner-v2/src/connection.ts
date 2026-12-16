@@ -1,6 +1,6 @@
 /**
  * One outbound WebSocket to the API, signed in on every connection (runner protocol v2):
- *   server `challenge {nonce}` -> runner `hello {signature, instanceId, capacity, leases}` -> server `welcome`,
+ *   server `challenge {nonce}` -> runner `hello {signature, instanceId, capacity, leases, capabilities}` -> server `welcome`,
  * then `ping` every PING_INTERVAL_MS and `metrics` every METRICS_INTERVAL_MS. The API spreads queued runs over every
  * connected runner with free slots and memory (one VPS or many), so each machine reports its own capacity.
  *
@@ -13,7 +13,11 @@
  * process: it could be a proxy's, and exiting would only make Docker restart the runner in a loop.
  */
 import { randomUUID } from 'node:crypto';
-import { METRICS_INTERVAL_MS, PING_INTERVAL_MS } from '@crawlee-cloud/runner-protocol';
+import {
+  METRICS_INTERVAL_MS,
+  PING_INTERVAL_MS,
+  PROXY_GATEWAY_CAPABILITY,
+} from '@crawlee-cloud/runner-protocol';
 import WebSocket from 'ws';
 import type { RunnerConfig } from './config.js';
 import { signChallenge, type Identity } from './identity.js';
@@ -229,6 +233,8 @@ export class RunnerConnection {
           leases: this.leases(),
           // shown to the account's users so they can see what this machine may run; the API never changes it
           allowedImages: this.cfg.allowedImages.map((p) => p.source),
+          // the API sends upstream proxy mode only to runners that say they run the gateway
+          capabilities: { [PROXY_GATEWAY_CAPABILITY]: true },
         });
         return;
       case 'welcome':

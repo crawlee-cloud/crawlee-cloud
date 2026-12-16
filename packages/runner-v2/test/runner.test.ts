@@ -123,6 +123,8 @@ describe('connection', () => {
       leases: [],
       // the patterns as set on the machine, so the account can see what this runner may run
       allowedImages: ['crawlee-cloud/actor-*'],
+      // the API sends upstream proxy mode only to runners that advertise the gateway
+      capabilities: { proxyGateway: true },
     });
     await until(
       () =>

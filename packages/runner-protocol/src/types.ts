@@ -269,6 +269,15 @@ export interface RunnerHelloMessage {
   capacity: RunnerCapacity;
   labels: string[];
   leases: LeaseClaim[];
+  /**
+   * What this runner can do beyond the base protocol. Hosts that do not know the field ignore it. Only the literal
+   * `true` counts: `proxyGateway: true` means the runner runs the per-run proxy gateway, upstream mode included.
+   */
+  capabilities?: RunnerCapabilities;
+}
+
+export interface RunnerCapabilities {
+  proxyGateway?: boolean;
 }
 
 /** For hosts that route pings through the machine. Hosts that answer pings with an auto-response pass observed pings instead. */

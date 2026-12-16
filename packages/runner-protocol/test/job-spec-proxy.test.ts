@@ -5,6 +5,8 @@ import {
   isProxyUpstreamUrl,
   MAX_PROXY_UPSTREAMS,
   MAX_PROXY_URL_LENGTH,
+  PROXY_GATEWAY_CAPABILITY,
+  validateMessage,
 } from '../src/index.js';
 
 describe('checkJobSpecProxy', () => {
@@ -184,4 +186,33 @@ describe('isProxyUpstreamUrl userinfo', () => {
     ['quote', 'http://u":p@a.example', false],
     ['semicolon', 'http://u;x:p@a.example', false],
   ])('%s', (_n, u, ok) => expect(isProxyUpstreamUrl(u)).toBe(ok));
+});
+
+describe('runner.hello capabilities', () => {
+  const hello = {
+    type: 'runner.hello',
+    runnerId: 'r',
+    connectionId: 'c',
+    instanceId: 'i',
+    capacity: { slots: 1, memoryMb: 1024 },
+    labels: [],
+    leases: [],
+  };
+  it('is optional, and takes an object of booleans', () => {
+    expect(validateMessage(hello)).toBeNull();
+    expect(validateMessage({ ...hello, capabilities: { proxyGateway: true } })).toBeNull();
+    expect(validateMessage({ ...hello, capabilities: { proxyGateway: false } })).toBeNull();
+    expect(validateMessage({ ...hello, capabilities: {} })).toBeNull();
+    // a capability this version does not know is passed over, for newer runners
+    expect(validateMessage({ ...hello, capabilities: { later: true } })).toBeNull();
+  });
+  it.each([null, 'proxyGateway', ['proxyGateway'], { proxyGateway: 'true' }, { proxyGateway: 1 }])(
+    'refuses capabilities %j',
+    (capabilities) => {
+      expect(validateMessage({ ...hello, capabilities })).toMatch(/capabilities/);
+    }
+  );
+  it('names the proxy gateway capability', () => {
+    expect(PROXY_GATEWAY_CAPABILITY).toBe('proxyGateway');
+  });
 });

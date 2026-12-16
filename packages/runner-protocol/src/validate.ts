@@ -31,6 +31,10 @@ const nullable =
 const obj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const capacity: Check = (v) => obj(v) && int(v.slots) && int(v.memoryMb);
+// What a runner can do beyond the base protocol. Only a known capability's value is checked (a boolean); keys
+// this version does not know are allowed, so a newer runner can sign in to an older host.
+const capabilities: Check = (v) =>
+  obj(v) && (v.proxyGateway === undefined || typeof v.proxyGateway === 'boolean');
 const claims: Check = (v) =>
   Array.isArray(v) &&
   v.length <= MAX_LIST_LENGTH &&
@@ -69,7 +73,14 @@ const SHAPES: Record<Message['type'], Record<string, Check>> = {
     finishedBefore: int,
     includePendingRetries: opt((v) => typeof v === 'boolean'),
   },
-  'runner.hello': { ...conn, instanceId: str, capacity, labels: strArr, leases: claims },
+  'runner.hello': {
+    ...conn,
+    instanceId: str,
+    capacity,
+    labels: strArr,
+    leases: claims,
+    capabilities: opt(capabilities),
+  },
   'runner.ping': conn,
   'runner.metrics': { ...conn, capacity: opt(capacity), leases: claims },
   'runner.accept': { ...conn, runId: str, epoch: int },
