@@ -112,7 +112,12 @@ const proxies = new RunProxies(docker, {
   controlPlaneHost: 'control.invalid',
   inContainer: () => false,
   log: (m) => logs.push(m),
-  factory: (o) => new ProxyGateway({ ...o, isRefused: (ip) => ip !== targetIp && isRefusedAddress(ip) }),
+  // the gateway's own address is one of the host's, refused like any other: let only the target through
+  factory: (o) => new ProxyGateway({
+    ...o,
+    isRefused: (ip) => ip !== targetIp && isRefusedAddress(ip),
+    localAddresses: () => [...(o.localAddresses?.() ?? [])].filter((ip) => ip !== targetIp),
+  }),
 });
 const made = [];
 let h = null;

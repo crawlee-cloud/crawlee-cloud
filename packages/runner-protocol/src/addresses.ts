@@ -89,7 +89,8 @@ export function expandV6(ip: string): number[] | null {
  * embedded address would trust a translator this side does not control.
  *
  * The same policy, rule for rule, as `isBlockedIp` in the two safe-http copies (packages/runner and packages/api);
- * test/addresses.test.ts runs both against the same vectors so they cannot drift apart.
+ * packages/runner/test/address-policy-parity.test.ts runs them all against the same vectors so they cannot drift
+ * apart.
  */
 function refusedV6(h: number[]): boolean {
   const [h0 = 0, h1 = 0, , , h4 = 0, h5 = 0] = h;
