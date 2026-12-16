@@ -15,7 +15,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { hostname } from 'node:os';
+import { hostname, networkInterfaces } from 'node:os';
 import type { JobSpecProxy } from '@crawlee-cloud/runner-protocol';
 import type { ContainerInfo, DockerEngine } from '../docker.js';
 import { ProxyGateway, STATUS_HOST, type GatewayOptions } from './gateway.js';
@@ -33,8 +33,20 @@ export const PROXY_ENV_NAMES = [
 /** A failure with a text safe to report (no host, address or credential). */
 export class ProxySetupError extends Error {}
 
-/** Docker would not create the run's network: usually no address pool left (see the README). */
+/** Docker would not create the run's network. */
 export class NetworkCreateError extends ProxySetupError {}
+
+/** Docker has no address pool left for another network (see the README, "default-address-pools"). */
+export class NetworkPoolsError extends NetworkCreateError {}
+
+/** Docker's texts for "no address pool left" (libnetwork's ipam, old and new). */
+const POOLS_EXHAUSTED =
+  /could not find an available, non-overlapping IPv4 address pool|all predefined address pools have been fully subnetted/i;
+/** Docker's text for a network name that is taken (409). */
+const NAME_TAKEN = /already exists/i;
+
+/** How long the list of this machine's own addresses is reused. */
+const OWN_ADDRESSES_MS = 30_000;
 
 export type GatewayFactory = (o: GatewayOptions) => ProxyGateway;
 
@@ -57,6 +69,8 @@ export interface RunProxiesOptions {
   /** The control plane's host name, refused as a destination. */
   controlPlaneHost: string;
   factory?: GatewayFactory;
+  /** This machine's interface addresses. Default: `os.networkInterfaces()`. */
+  interfaceAddresses?: () => string[];
   /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
   inContainer?: () => boolean;
   log: (m: string) => void;
@@ -65,6 +79,7 @@ export interface RunProxiesOptions {
 export class RunProxies {
   private self: Promise<string | null> | null = null;
   private readonly factory: GatewayFactory;
+  private own: { at: number; ips: string[] } | null = null;
 
   constructor(
     private readonly docker: DockerEngine,
@@ -104,11 +119,29 @@ export class RunProxies {
     return c.id;
   }
 
+  /** This machine's own addresses, refreshed every 30 s (an interface may come and go while a run lasts). */
+  private ownAddresses(): string[] {
+    const now = Date.now();
+    if (!this.own || now - this.own.at > OWN_ADDRESSES_MS) {
+      let ips: string[] = [];
+      try {
+        ips = this.o.interfaceAddresses
+          ? this.o.interfaceAddresses()
+          : Object.values(networkInterfaces()).flatMap((l) => (l ?? []).map((a) => a.address));
+      } catch {
+        ips = this.own?.ips ?? [];
+      }
+      this.own = { at: now, ips };
+    }
+    return this.own.ips;
+  }
+
   private gatewayOptions(
     host: string,
     password: string,
     p: JobSpecProxy,
-    port = 0
+    port = 0,
+    networkGateway?: string
   ): GatewayOptions {
     return {
       host,
@@ -117,6 +150,11 @@ export class RunProxies {
       mode: p.mode,
       ...(p.mode === 'upstream' ? { upstreams: (p.upstreams ?? []).map((u) => new URL(u)) } : {}),
       controlPlaneHost: this.o.controlPlaneHost,
+      // the host itself: its interfaces (the Docker bridges among them) and this run network's gateway
+      localAddresses: () => {
+        const own = this.ownAddresses();
+        return networkGateway ? [...own, networkGateway, host] : [...own, host];
+      },
       log: this.o.log,
     };
   }
@@ -131,20 +169,7 @@ export class RunProxies {
     p: JobSpecProxy,
     keep: (h: ProxyHandle) => void
   ): Promise<ProxyHandle> {
-    let networkId: string;
-    try {
-      networkId = await this.docker.createNetwork(name, labels);
-    } catch (e) {
-      // Docker's own text names the pool problem; it holds no credential
-      const why = (e instanceof Error ? e.message : String(e)).slice(0, 300);
-      this.o.log(
-        `Docker could not create a run network: ${why}. If it is out of address pools, set ` +
-          '"default-address-pools" in daemon.json (see the README, Proxy gateway)'
-      );
-      throw new NetworkCreateError(
-        "could not create the run's network (is Docker out of address pools?)"
-      );
-    }
+    const networkId = await this.createNetwork(name, labels);
     const selfId = await this.selfId();
     if (selfId)
       await this.docker.connectNetwork(networkId, selfId).catch(() => {
@@ -155,7 +180,7 @@ export class RunProxies {
     if (!net?.subnet || !net.gateway || !host)
       throw new ProxySetupError("the run's network has no usable address");
     const password = randomBytes(32).toString('hex');
-    const gateway = this.factory(this.gatewayOptions(host, password, p));
+    const gateway = this.factory(this.gatewayOptions(host, password, p, 0, net.gateway));
     const h: ProxyHandle = {
       gateway,
       networkId,
@@ -182,6 +207,48 @@ export class RunProxies {
     return h;
   }
 
+  /**
+   * The run's network. A network left with the same name (a crash between create and record) is removed and the
+   * create tried once more. Only "no address pool left" is a NetworkPoolsError; anything else fails this run only.
+   */
+  private async createNetwork(name: string, labels: Record<string, string>): Promise<string> {
+    const why = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 300);
+    let first: unknown;
+    try {
+      return await this.docker.createNetwork(name, labels);
+    } catch (e) {
+      first = e;
+    }
+    if (NAME_TAKEN.test(why(first))) {
+      this.o.log('a run network with the same name was left behind; removing it');
+      const selfId = await this.selfId().catch(() => null);
+      const stale = await this.docker.inspectNetwork(name).catch(() => null);
+      // only a network nothing but this runner is on: a container on it means it is still in use
+      if (stale && Object.keys(stale.containers).every((id) => id === selfId)) {
+        if (selfId) await this.docker.disconnectNetwork(name, selfId).catch(() => {});
+        await this.docker.removeNetwork(name).catch(() => {});
+      }
+      try {
+        return await this.docker.createNetwork(name, labels);
+      } catch (e) {
+        first = e;
+      }
+    }
+    // Docker's own text names the problem; it holds no credential
+    const text = why(first);
+    if (POOLS_EXHAUSTED.test(text)) {
+      this.o.log(
+        `Docker could not create a run network: ${text}. It is out of address pools: set ` +
+          '"default-address-pools" in daemon.json (see the README, Proxy gateway)'
+      );
+      throw new NetworkPoolsError(
+        "could not create the run's network: Docker is out of address pools"
+      );
+    }
+    this.o.log(`Docker could not create a run network: ${text}`);
+    throw new NetworkCreateError("could not create the run's network");
+  }
+
   /** Joins the created (not yet started) Actor container to the run's network. */
   async attach(h: ProxyHandle, containerId: string): Promise<void> {
     await this.docker.connectNetwork(h.networkId, containerId).catch(() => {
@@ -189,9 +256,13 @@ export class RunProxies {
     });
   }
 
-  /** After the start: serve the Actor container's address only. */
+  /**
+   * After the start: serve the Actor container's address only. A container that already exited has no address
+   * (Docker clears it): nothing is served, and the run ends with the container's own exit.
+   */
   async pin(h: ProxyHandle, containerId: string): Promise<void> {
     const c = await this.docker.inspectContainer(containerId).catch(() => null);
+    if (c && !c.running) return h.gateway.setAllowedClients([]);
     const ip = c?.networks?.[h.networkId];
     if (!ip) throw new ProxySetupError("the container has no address on the run's network");
     h.gateway.setAllowedClients([ip]);
@@ -225,7 +296,9 @@ export class RunProxies {
     if (bind !== host) throw new ProxySetupError("the gateway's address changed");
     const ip = c.networks?.[networkId];
     if (!ip) throw new ProxySetupError("the container has no address on the run's network");
-    const gateway = this.factory(this.gatewayOptions(host, password, { mode: 'direct' }, port));
+    const gateway = this.factory(
+      this.gatewayOptions(host, password, { mode: 'direct' }, port, net?.gateway ?? undefined)
+    );
     const h: ProxyHandle = { gateway, networkId, selfId, mode: 'direct', host, env: {} };
     try {
       await gateway.start();

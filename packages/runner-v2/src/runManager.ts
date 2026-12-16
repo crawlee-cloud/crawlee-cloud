@@ -29,7 +29,7 @@ import type { Identity } from './identity.js';
 import { JobSpecError, openJobSpec, validateJobSpec, type JobSpec } from './jobSpec.js';
 import {
   LABEL_PROXY,
-  NetworkCreateError,
+  NetworkPoolsError,
   ProxySetupError,
   RunProxies,
   type GatewayFactory,
@@ -704,7 +704,7 @@ export class RunManager {
             (h) => (run.proxy = h)
           )
           .catch((e: unknown) => {
-            if (e instanceof NetworkCreateError) this.noNetworkUntil = Date.now() + NO_NETWORK_MS;
+            if (e instanceof NetworkPoolsError) this.noNetworkUntil = Date.now() + NO_NETWORK_MS;
             throw e;
           });
         if (await gone()) return;

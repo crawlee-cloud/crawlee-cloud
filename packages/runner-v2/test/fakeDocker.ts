@@ -44,6 +44,8 @@ export class FakeDocker implements DockerEngine {
   startFails: string | null = null;
   /** Finish a container the moment it starts. */
   autoExit: number | null = null;
+  /** Finish a container within its start, before anyone can look at it (it never shows an address). */
+  exitAtStart: number | null = null;
   networks = new Map<string, FakeNetwork>();
   createNetworkFails: string | null = null;
   /** Containers that are not the fake's own (the runner's own container, in container mode). */
@@ -110,6 +112,7 @@ export class FakeDocker implements DockerEngine {
     for (const net of this.networks.values())
       if (net.members.get(id) === '') net.members.set(id, this.addr(net));
     if (this.autoExit !== null) setTimeout(() => this.finish(id, this.autoExit), 1);
+    if (this.exitAtStart !== null) this.finish(id, this.exitAtStart);
     return Promise.resolve();
   }
 
@@ -204,6 +207,11 @@ export class FakeDocker implements DockerEngine {
   createNetwork(name: string, labels: Record<string, string>): Promise<string> {
     this.log(`createNetwork ${name}`);
     if (this.createNetworkFails) return Promise.reject(new Error(this.createNetworkFails));
+    // as the daemon (409)
+    if ([...this.networks.values()].some((n) => n.name === name))
+      return Promise.reject(
+        new Error(`(HTTP code 409) unexpected - network with name ${name} already exists`)
+      );
     const k = ++this.nets;
     const id = `n${k}`;
     this.networks.set(id, {
@@ -326,7 +334,8 @@ export class FakeDocker implements DockerEngine {
       exitCode: c.exitCode ?? (c.running ? null : 0),
       oomKilled: c.oomKilled,
       env: { ...c.req.env },
-      networks: this.networksOf(c.id),
+      // the daemon clears a stopped container's addresses
+      networks: c.started && !c.running ? {} : this.networksOf(c.id),
     };
   }
 }

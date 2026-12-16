@@ -1534,7 +1534,8 @@ describe('RunManager: the proxy gateway', () => {
   });
 
   it('the no_network window also ends on its own after a minute', async () => {
-    docker.createNetworkFails = 'no pools';
+    docker.createNetworkFails =
+      'could not find an available, non-overlapping IPv4 address pool among the defaults to assign to the network';
     const rm = makeP();
     rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
     await until(() => statuses().includes('RUNNING'));
@@ -1552,6 +1553,64 @@ describe('RunManager: the proxy gateway', () => {
     }
     await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
   });
+
+  it('another network create failure fails only that run: no no_network window, no address-pool hint', async () => {
+    const logs: string[] = [];
+    docker.createNetworkFails = '(HTTP code 500) server error - something else broke';
+    const rm = makeP(cfg(), false, undefined, (m) => logs.push(m));
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+    expect(m).toContain("could not create the run's network");
+    expect(m).not.toContain('pools');
+    expect(logs.join('\n')).not.toContain('default-address-pools');
+    docker.createNetworkFails = null;
+    rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+    expect(declined()).toBeUndefined();
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+  });
+
+  it('a stale network with the same name is removed and the create tried once more', async () => {
+    await docker.createNetwork('ccrun-run1-1-px', { stale: '1' });
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    await until(() => allowed(made[0]?.g ?? ({} as ProxyGateway)).length === 1);
+    expect(docker.calls).toContain('removeNetwork ccrun-run1-1-px');
+    const nets = [...docker.networks.values()];
+    expect(nets).toHaveLength(1);
+    expect(nets[0]?.labels.stale).toBeUndefined();
+  });
+
+  it("the gateway refuses the host's own addresses and the run network's gateway", async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    await until(() => made.length === 1);
+    const own = [...(made[0]?.o.localAddresses?.() ?? [])];
+    const [net] = [...docker.networks.values()];
+    expect(own).toContain(net?.gateway);
+    // every interface address of this machine (loopback is one on every machine)
+    expect(own).toContain('127.0.0.1');
+  });
+
+  it.each([
+    [3, 'FAILED'],
+    [0, 'SUCCEEDED'],
+  ])(
+    'a proxied container that exits (%i) before it has an address reports its own exit',
+    async (code, status) => {
+      docker.exitAtStart = code;
+      const rm = makeP();
+      rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+      await until(() => statuses().includes('RUNNING'));
+      rm.onAck('run1', 1);
+      await until(() => statuses().includes(status));
+      const m = sent.find((x) => x.status === status)?.statusMessage as string | undefined;
+      expect(m ?? '').not.toContain('could not start');
+      if (code) expect(m).toContain(`code ${code}`);
+    }
+  );
 
   it.each([
     ['exits', (_rm: RunManager) => docker.finish(docker.first, 0), 'SUCCEEDED'],
