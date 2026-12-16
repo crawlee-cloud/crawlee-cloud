@@ -246,7 +246,7 @@ export class FakeDocker implements DockerEngine {
     const c = this.containers.get(container);
     const ext = this.externalId(container);
     if (!c && !ext) return Promise.reject(new Error(`404 no such container ${container}`));
-    const id = c?.id ?? (ext as string);
+    const id = c?.id ?? (ext);
     if (n.members.has(id)) return Promise.reject(new Error('403 endpoint already exists'));
     n.members.set(id, !c || c.running ? this.addr(n) : '');
     return Promise.resolve();
