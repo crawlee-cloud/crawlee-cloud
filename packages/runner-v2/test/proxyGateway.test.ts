@@ -1,0 +1,480 @@
+/** The per-run proxy gateway, on loopback, with an injected resolver and refusal rule. */
+import http from 'node:http';
+import net from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { isRefusedAddress } from '@crawlee-cloud/runner-protocol';
+import {
+  ProxyGateway,
+  parseAuthority,
+  STATUS_BODY,
+  type GatewayOptions,
+} from '../src/proxy/gateway.js';
+import { fillPlaceholders, UpstreamPicker } from '../src/proxy/upstream.js';
+import { parseBasicAuth, parseProxyUsername } from '../src/proxy/username.js';
+
+const PASS = 'p'.repeat(43);
+const auth = (user = 'auto', pass = PASS) =>
+  `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
+
+/** 127.0.0.1 stands in for a public address; everything else follows the real policy. */
+const isRefused = (ip: string) => ip !== '127.0.0.1' && isRefusedAddress(ip);
+const NAMES: Record<string, string[]> = {
+  'site.example': ['127.0.0.1'],
+  'rebind.example': ['10.0.0.5'],
+  'mixed.example': ['127.0.0.1', '169.254.169.254'],
+  'api.example': ['127.0.0.1'],
+  'cp.example': ['8.8.4.4'],
+  'up.example': ['127.0.0.1'],
+  'private-up.example': ['192.168.1.1'],
+};
+const lookup = async (h: string): Promise<string[]> => {
+  const r = NAMES[h];
+  if (!r) throw new Error('ENOTFOUND');
+  return r;
+};
+
+const closers: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  while (closers.length) await closers.pop()?.();
+});
+
+async function target(): Promise<number> {
+  const s = http.createServer((req, res) => {
+    const body = JSON.stringify({
+      url: req.url,
+      host: req.headers.host,
+      pa: req.headers['proxy-authorization'] ?? null,
+    });
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-length': Buffer.byteLength(body) });
+    res.end(body);
+  });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  closers.push(() => new Promise<void>((r) => s.close(() => r())));
+  return (s.address() as net.AddressInfo).port;
+}
+
+async function gateway(
+  o: Partial<GatewayOptions> = {}
+): Promise<{ gw: ProxyGateway; port: number }> {
+  const gw = new ProxyGateway({
+    host: '127.0.0.1',
+    password: PASS,
+    mode: 'direct',
+    lookup,
+    isRefused,
+    controlPlaneHost: 'cp.example',
+    ...o,
+  });
+  const { port } = await gw.start();
+  gw.setAllowedClients(['127.0.0.1']);
+  closers.push(() => gw.close());
+  return { gw, port };
+}
+
+/** Sends raw bytes and collects everything until the server closes or `until` matches. */
+function raw(port: number, data: string, until?: RegExp): Promise<string> {
+  return new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1');
+    let out = '';
+    const done = () => {
+      s.destroy();
+      resolve(out);
+    };
+    s.on('data', (d) => {
+      out += d.toString('latin1');
+      if (until?.test(out)) done();
+    });
+    s.on('close', done);
+    s.on('error', done);
+    s.write(data);
+    setTimeout(done, 3000);
+  });
+}
+
+const get = (port: number, url: string, a = auth()) =>
+  raw(
+    port,
+    `GET ${url} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: ${a}\r\nConnection: close\r\n\r\n`
+  );
+const connect = (port: number, authority: string, a = auth(), after = '') =>
+  raw(
+    port,
+    `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nProxy-Authorization: ${a}\r\n\r\n${after}`,
+    /\r\n\r\n[\s\S]*\}|HTTP\/1\.1 [45]\d\d[\s\S]*\r\n\r\n/
+  );
+const status = (r: string) => Number(/^HTTP\/1\.1 (\d{3})/.exec(r)?.[1]);
+
+describe('proxy username', () => {
+  it.each<[string, object | null]>([
+    ['auto', {}],
+    ['', {}],
+    ['groups-RESIDENTIAL+SHADER,session-abc_1,country-US', { session: 'abc_1', country: 'US' }],
+    ['session-s.1~x', { session: 's.1~x' }],
+    ['whatever,other-1', {}],
+    ['session-a:b', null],
+    ['session-' + 'a'.repeat(51), null],
+    ['session-', null],
+    ['country-USA', null],
+    ['country-u1', null],
+  ])('%s', (u, want) => expect(parseProxyUsername(u)).toEqual(want));
+
+  it('reads Basic auth', () => {
+    expect(parseBasicAuth(auth('a', 'b:c'))).toEqual({ user: 'a', pass: 'b:c' });
+    expect(parseBasicAuth('Bearer x')).toBeNull();
+    expect(parseBasicAuth(undefined)).toBeNull();
+  });
+
+  it('fills placeholders from the decoded URL part', () => {
+    const u = new URL('http://user-{session}-c-{country}:pw@a.example');
+    expect(fillPlaceholders(u.username, { session: 's1', country: 'DE' })).toBe('user-s1-c-DE');
+    expect(fillPlaceholders(u.username, {})).toBe('user--c-');
+  });
+});
+
+describe('upstream choice', () => {
+  const ups = ['http://a.example', 'http://b.example', 'http://c.example'].map((s) => new URL(s));
+  it('sticks a session to one upstream', () => {
+    const p = new UpstreamPicker(ups);
+    const first = p.pick('sess-1');
+    for (let i = 0; i < 20; i++) expect(p.pick('sess-1')).toBe(first);
+    // and the choice does not depend on the picker instance
+    expect(new UpstreamPicker(ups).pick('sess-1')).toBe(first);
+  });
+  it('spreads sessions', () => {
+    const p = new UpstreamPicker(ups);
+    const seen = new Set(Array.from({ length: 50 }, (_, i) => p.pick(`s${i}`).hostname));
+    expect(seen.size).toBe(3);
+  });
+  it('round-robins without a session', () => {
+    const p = new UpstreamPicker(ups);
+    expect([0, 1, 2, 3].map(() => p.pick(undefined).hostname)).toEqual([
+      'a.example',
+      'b.example',
+      'c.example',
+      'a.example',
+    ]);
+  });
+});
+
+describe('parseAuthority', () => {
+  it.each<[string, object | null]>([
+    ['a.example:443', { host: 'a.example', port: 443 }],
+    ['A.Example.:443', { host: 'a.example', port: 443 }],
+    ['[::1]:8080', { host: '::1', port: 8080 }],
+    ['a.example', null],
+    ['a.example:0', null],
+    ['a.example:70000', null],
+    ['u@a.example:443', null],
+    ['a.example:443/x', null],
+    ['[a.example]:443', null],
+  ])('%s', (s, want) => expect(parseAuthority(s)).toEqual(want));
+});
+
+describe('ProxyGateway direct mode', () => {
+  it('forwards plain HTTP to the checked address, without the proxy credentials', async () => {
+    const tp = await target();
+    const { gw, port } = await gateway();
+    const r = await get(port, `http://site.example:${tp}/a?b=1`);
+    expect(status(r)).toBe(200);
+    const body = JSON.parse(r.slice(r.indexOf('\r\n\r\n') + 4)) as Record<string, unknown>;
+    expect(body).toEqual({ url: '/a?b=1', host: `site.example:${tp}`, pa: null });
+    expect(gw.stats.requests).toBe(1);
+  });
+
+  it('tunnels CONNECT', async () => {
+    const tp = await target();
+    const { gw, port } = await gateway();
+    const r = await connect(
+      port,
+      `site.example:${tp}`,
+      auth(),
+      'GET /t HTTP/1.1\r\nHost: site.example\r\nConnection: close\r\n\r\n'
+    );
+    expect(r).toMatch(/^HTTP\/1\.1 200 Connection Established/);
+    expect(r).toContain('"url":"/t"');
+    expect(gw.stats.tunnels).toBe(1);
+  });
+
+  it('answers the status host for plain HTTP, with or without a port, in any case', async () => {
+    const { gw, port } = await gateway();
+    for (const u of [
+      'http://proxy-status.invalid/?format=json',
+      'http://PROXY-STATUS.invalid:80/',
+    ]) {
+      const r = await get(port, u);
+      expect(status(r)).toBe(200);
+      expect(r.endsWith(STATUS_BODY)).toBe(true);
+    }
+    expect(gw.stats.status).toBe(2);
+  });
+
+  it('answers the status host inside a CONNECT tunnel', async () => {
+    const { gw, port } = await gateway();
+    const r = await connect(
+      port,
+      'proxy-status.invalid:443',
+      auth(),
+      'GET /?format=json HTTP/1.1\r\nHost: proxy-status.invalid\r\n\r\n'
+    );
+    expect(r).toMatch(/^HTTP\/1\.1 200 Connection Established/);
+    expect(r).toContain(STATUS_BODY);
+    expect(gw.stats.status).toBe(1);
+  });
+
+  it.each([
+    ['a missing password', undefined],
+    ['a wrong password', auth('auto', 'nope')],
+    ['a password of the right length', auth('auto', 'q'.repeat(43))],
+  ])('asks for auth on %s', async (_n, a) => {
+    const { gw, port } = await gateway();
+    const head = a ? `Proxy-Authorization: ${a}\r\n` : '';
+    const r1 = await raw(
+      port,
+      `GET http://proxy-status.invalid/ HTTP/1.1\r\nHost: x\r\n${head}\r\n`,
+      /\r\n\r\n/
+    );
+    expect(status(r1)).toBe(407);
+    expect(r1).toMatch(/proxy-authenticate: Basic realm="proxy"/i);
+    const r2 = await raw(port, `CONNECT site.example:443 HTTP/1.1\r\n${head}\r\n`, /\r\n\r\n/);
+    expect(status(r2)).toBe(407);
+    expect(gw.stats.authFailed).toBe(2);
+  });
+
+  it('accepts any username', async () => {
+    const { port } = await gateway();
+    expect(
+      status(await get(port, 'http://proxy-status.invalid/', auth('groups-X,session-s1')))
+    ).toBe(200);
+  });
+
+  it('refuses a malformed session', async () => {
+    const tp = await target();
+    const { port } = await gateway();
+    expect(status(await get(port, `http://site.example:${tp}/`, auth('session-a b')))).toBe(400);
+  });
+
+  it.each([
+    ['a private literal', '10.1.2.3'],
+    ['loopback through the real rule', '127.0.0.2'],
+    ['the metadata address', '169.254.169.254'],
+    ['a name resolving to a private address', 'rebind.example'],
+    ['a name with one bad address among good ones', 'mixed.example'],
+    ['the control-plane host', 'cp.example'],
+    ['the control-plane address', '8.8.4.4'],
+    ['the control-plane host with a trailing dot', 'CP.example.'],
+    ['IPv6 loopback', '[::1]'],
+    ['an IPv4-mapped private address', '[::ffff:192.168.0.1]'],
+  ])('refuses %s, for plain HTTP and CONNECT', async (_n, host) => {
+    const { gw, port } = await gateway();
+    expect(status(await get(port, `http://${host}:80/`))).toBe(403);
+    expect(status(await connect(port, `${host}:443`))).toBe(403);
+    expect(gw.stats.refused).toBe(2);
+  });
+
+  it('refuses the control plane by address, too', async () => {
+    const tp = await target();
+    const { port } = await gateway({ controlPlaneHost: 'api.example' });
+    // site.example resolves to the same address as api.example
+    expect(status(await get(port, `http://site.example:${tp}/`))).toBe(403);
+  });
+
+  it('answers 502 when the destination cannot be resolved or reached', async () => {
+    const { gw, port } = await gateway();
+    expect(status(await get(port, 'http://nowhere.example/'))).toBe(502);
+    const closed = net.createServer();
+    await new Promise<void>((r) => closed.listen(0, '127.0.0.1', r));
+    const dead = (closed.address() as net.AddressInfo).port;
+    await new Promise<void>((r) => closed.close(() => r()));
+    expect(status(await connect(port, `site.example:${dead}`))).toBe(502);
+    expect(gw.stats.failed).toBe(2);
+  });
+
+  it('refuses requests that are not absolute http URLs', async () => {
+    const { port } = await gateway();
+    expect(status(await get(port, '/relative'))).toBe(400);
+    expect(status(await get(port, 'https://site.example/'))).toBe(400);
+    expect(status(await connect(port, 'site.example'))).toBe(400);
+  });
+
+  it('drops connections from addresses that are not allowed, and all of them until set', async () => {
+    const gw = new ProxyGateway({
+      host: '127.0.0.1',
+      password: PASS,
+      mode: 'direct',
+      lookup,
+      isRefused,
+    });
+    const { port } = await gw.start();
+    closers.push(() => gw.close());
+    expect(await get(port, 'http://proxy-status.invalid/')).toBe('');
+    gw.setAllowedClients(['10.9.9.9']);
+    expect(await get(port, 'http://proxy-status.invalid/')).toBe('');
+    expect(gw.stats.clientsDropped).toBe(2);
+    gw.setAllowedClients(['127.0.0.1']);
+    expect(status(await get(port, 'http://proxy-status.invalid/'))).toBe(200);
+  });
+
+  it('caps concurrent connections', async () => {
+    const { port } = await gateway({ maxConnections: 1 });
+    const held = net.connect(port, '127.0.0.1');
+    await new Promise<void>((r) => held.once('connect', () => r()));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await get(port, 'http://proxy-status.invalid/')).toBe('');
+    held.destroy();
+  });
+
+  it('closes open tunnels on close, logs counts only, and stops listening', async () => {
+    const tp = await target();
+    const logs: string[] = [];
+    const { gw, port } = await gateway({ log: (m) => logs.push(m) });
+    const s = net.connect(port, '127.0.0.1');
+    s.write(
+      `CONNECT site.example:${tp} HTTP/1.1\r\nProxy-Authorization: ${auth('session-secret1')}\r\n\r\n`
+    );
+    await new Promise<void>((r) => s.once('data', () => r()));
+    const closed = new Promise<void>((r) => s.once('close', () => r()));
+    await gw.close();
+    await closed;
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/^proxy gateway closed: requests=0 tunnels=1 /);
+    expect(logs.join()).not.toMatch(/site|secret|127\.0\.0\.1|p{10}/);
+    await expect(
+      new Promise((resolve, reject) =>
+        net.connect(port, '127.0.0.1').on('connect', resolve).on('error', reject)
+      )
+    ).rejects.toThrow();
+    await gw.close();
+  });
+});
+
+/** An HTTP CONNECT upstream that records the credentials it was given. */
+async function httpUpstream(): Promise<{ port: number; seen: string[] }> {
+  const seen: string[] = [];
+  const s = http.createServer((_q, r) => r.end());
+  s.on('connect', (req, sock: net.Socket, head) => {
+    seen.push(
+      Buffer.from(
+        String(req.headers['proxy-authorization']).replace('Basic ', ''),
+        'base64'
+      ).toString()
+    );
+    const [h, p] = String(req.url).split(':');
+    const up = net.connect(Number(p), h === 'site.example' ? '127.0.0.1' : String(h), () => {
+      sock.write('HTTP/1.1 200 OK\r\n\r\n');
+      up.write(head);
+      up.pipe(sock);
+      sock.pipe(up);
+    });
+    up.on('error', () => sock.destroy());
+  });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  closers.push(() => {
+    s.closeAllConnections();
+    return new Promise<void>((r) => s.close(() => r()));
+  });
+  return { port: (s.address() as net.AddressInfo).port, seen };
+}
+
+/** A SOCKS5 upstream with user/password auth. */
+async function socksUpstream(): Promise<{ port: number; seen: string[] }> {
+  const seen: string[] = [];
+  const s = net.createServer((c) => {
+    c.once('data', (greet) => {
+      expect(greet[0]).toBe(5);
+      c.write(Buffer.from([5, 2]));
+      c.once('data', (a) => {
+        const ul = a[1] ?? 0;
+        const user = a.subarray(2, 2 + ul).toString();
+        const pl = a[2 + ul] ?? 0;
+        const pass = a.subarray(3 + ul, 3 + ul + pl).toString();
+        seen.push(`${user}:${pass}`);
+        c.write(Buffer.from([1, 0]));
+        c.once('data', (req) => {
+          expect(req[3]).toBe(3);
+          const hl = req[4] ?? 0;
+          seen.push(req.subarray(5, 5 + hl).toString());
+          const port = req.readUInt16BE(5 + hl);
+          const up = net.connect(port, '127.0.0.1', () => {
+            c.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+            up.pipe(c);
+            c.pipe(up);
+          });
+          up.on('error', () => c.destroy());
+        });
+      });
+    });
+    c.on('error', () => c.destroy());
+  });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  closers.push(() => new Promise<void>((r) => s.close(() => r())));
+  return { port: (s.address() as net.AddressInfo).port, seen };
+}
+
+describe('ProxyGateway upstream mode', () => {
+  it('tunnels through an HTTP upstream with the session and country filled in', async () => {
+    const tp = await target();
+    const up = await httpUpstream();
+    const { port } = await gateway({
+      mode: 'upstream',
+      upstreams: [new URL(`http://user-{session}-{country}:pw@up.example:${up.port}`)],
+    });
+    const r = await get(port, `http://site.example:${tp}/x`, auth('session-s9,country-DE'));
+    expect(status(r)).toBe(200);
+    expect(r).toContain('"url":"/x"');
+    const c = await connect(
+      port,
+      `site.example:${tp}`,
+      auth('auto'),
+      'GET /y HTTP/1.1\r\nHost: site.example\r\nConnection: close\r\n\r\n'
+    );
+    expect(c).toContain('"url":"/y"');
+    expect(up.seen).toEqual(['user-s9-DE:pw', 'user--:pw']);
+  });
+
+  it('tunnels through a SOCKS5 upstream, sending the name', async () => {
+    const tp = await target();
+    const up = await socksUpstream();
+    const { port } = await gateway({
+      mode: 'upstream',
+      upstreams: [new URL(`socks5://u-{session}:p%2Bw@up.example:${up.port}`)],
+    });
+    const r = await get(port, `http://site.example:${tp}/s`, auth('session-k'));
+    expect(status(r)).toBe(200);
+    expect(r).toContain('"url":"/s"');
+    expect(up.seen).toEqual(['u-k:p+w', 'site.example']);
+  });
+
+  it('lets the upstream resolve a name it cannot resolve here, but refuses one that resolves privately', async () => {
+    const up = await httpUpstream();
+    const { port } = await gateway({
+      mode: 'upstream',
+      upstreams: [new URL(`http://up.example:${up.port}`)],
+    });
+    expect(status(await connect(port, 'rebind.example:443'))).toBe(403);
+    expect(status(await connect(port, '10.0.0.1:443'))).toBe(403);
+    // unknown here: handed to the upstream, which cannot reach it either
+    expect(status(await connect(port, 'only-upstream.example:443'))).toBe(502);
+  });
+
+  it('answers 502 when the upstream address is refused or the upstream fails', async () => {
+    const { gw, port } = await gateway({
+      mode: 'upstream',
+      upstreams: [new URL('http://private-up.example:3128')],
+    });
+    expect(status(await get(port, 'http://site.example/'))).toBe(502);
+    const dead = await gateway({
+      mode: 'upstream',
+      upstreams: [new URL('http://up.example:1')],
+    });
+    expect(status(await connect(dead.port, 'site.example:443'))).toBe(502);
+    expect(gw.stats.failed).toBe(1);
+  });
+
+  it('still answers the status host locally', async () => {
+    const { port } = await gateway({
+      mode: 'upstream',
+      upstreams: [new URL('http://private-up.example:3128')],
+    });
+    expect(status(await get(port, 'http://proxy-status.invalid/'))).toBe(200);
+  });
+});
