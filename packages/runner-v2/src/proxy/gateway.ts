@@ -9,7 +9,7 @@
  *  - `proxy-status.invalid` is answered here, for plain requests and for CONNECT, and never forwarded.
  *  - Destinations are resolved here and refused when any address is loopback, private, link-local, ULA, metadata,
  *    multicast or reserved. The control plane is refused by its host name only: it sits behind a CDN, and its
- *    anycast addresses are shared by much of the public web. The connection goes to the checked address, never to a
+ *    anycast addresses are shared by much of the public web. Given as an IP literal, its address is refused too. The connection goes to the checked address, never to a
  *    name resolved again (no DNS rebinding window). In upstream mode the upstream proxy's own address is checked too.
  *  - Limits: concurrent client connections and, separately, concurrent destination connections (503 past the cap);
  *    an idle timeout on both sides; a lookup (c-ares, never getaddrinfo) that takes over 5 s counts as
@@ -155,6 +155,8 @@ export class ProxyGateway {
   private readonly lookup: LookupFn;
   private readonly refused: (ip: string) => boolean;
   private readonly cpHost: string | null;
+  /** The control plane's address when it is given as an IP literal (no CDN then): refused in any spelling. */
+  private readonly cpAddress: string | null;
   private closed = false;
   private addr: { host: string; port: number } | null = null;
 
@@ -168,6 +170,7 @@ export class ProxyGateway {
     this.lookup = o.lookup ?? defaultLookup;
     this.refused = o.isRefused ?? isRefusedAddress;
     this.cpHost = o.controlPlaneHost ? normalizeHost(o.controlPlaneHost) : null;
+    this.cpAddress = this.cpHost && ipKind(this.cpHost) !== 0 ? addressKey(this.cpHost) : null;
     this.server = http.createServer();
     this.server.maxConnections = o.maxConnections ?? 256;
     this.server.on('connection', (s: net.Socket) => this.onConnection(s));
@@ -451,9 +454,10 @@ export class ProxyGateway {
     this.plain(res, 502);
   }
 
-  /** Refused by range, or one of this machine's own addresses. */
+  /** Refused by range, the control plane's literal address, or one of this machine's own addresses. */
   private blocked(ip: string): boolean {
     if (this.refused(ip)) return true;
+    if (this.cpAddress && addressKey(ip) === this.cpAddress) return true;
     const own = this.o.localAddresses?.();
     if (!own) return false;
     const key = addressKey(ip);

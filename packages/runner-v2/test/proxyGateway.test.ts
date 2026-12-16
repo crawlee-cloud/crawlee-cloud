@@ -272,6 +272,30 @@ describe('ProxyGateway direct mode', () => {
     expect(gw.stats.refused).toBe(2);
   });
 
+  it.each([
+    [
+      'IPv6',
+      '[2606:4700::1]',
+      ['[2606:4700:0:0::1]', '[2606:4700:0000::0001]', '[2606:4700::0:1]'],
+    ],
+    ['IPv4', '1.2.3.4', ['1.2.3.4']],
+  ])(
+    'an %s literal control plane is refused by its address, in any spelling or behind any name',
+    async (_n, cp, spellings) => {
+      const plain = cp.replace(/^\[|\]$/g, '');
+      const { gw, port } = await gateway({
+        controlPlaneHost: new URL(`https://${cp}/`).hostname,
+        lookup: async (h) => (h === 'alias.example' ? [plain] : lookup(h)),
+        isRefused: () => false,
+      });
+      for (const h of [...spellings, 'alias.example']) {
+        expect(status(await get(port, `http://${h}:80/`))).toBe(403);
+        expect(status(await connect(port, `${h}:443`))).toBe(403);
+      }
+      expect(gw.stats.refused).toBe(2 * (spellings.length + 1));
+    }
+  );
+
   it('refuses the control plane by name only: another name on its (CDN) address is allowed', async () => {
     const tp = await target();
     const { port } = await gateway({ controlPlaneHost: 'api.example' });
