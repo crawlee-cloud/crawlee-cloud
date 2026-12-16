@@ -1780,6 +1780,33 @@ describe('RunManager: the proxy gateway after a restart', () => {
     rm.dispose();
   });
 
+  it('a revoke while the gateway is being restored: the restored gateway is closed, not left listening', async () => {
+    await before({ mode: 'direct' });
+    // hold the restore at its first docker call until the revoke has been handled, and let the network outlive the
+    // cleanup (a failed removal), so the restore can still bind once it goes on
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    const list = docker.listNetworks.bind(docker);
+    let first = true;
+    docker.listNetworks = async (l) => {
+      if (first) {
+        first = false;
+        await gate;
+      }
+      return list(l);
+    };
+    docker.removeNetwork = () => Promise.reject(new Error('network in use'));
+    const rm = makeP();
+    expect(await rm.recover()).toBe(1);
+    rm.onRevoked('run1', 0);
+    await until(() => docker.containers.size === 0);
+    await new Promise((r) => setTimeout(r, 20));
+    go();
+    await until(() => made.length === 1);
+    await until(() => isClosed(made[0].g));
+    rm.dispose();
+  });
+
   it('upstream: the run is failed (the upstreams are never stored), and its network removed', async () => {
     await before({ mode: 'upstream', upstreams: [UP] });
     const rm = makeP();

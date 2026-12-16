@@ -546,7 +546,11 @@ export class RunManager {
               `the runner restarted and could not restore the run's proxy gateway (${why})`
             );
           }
-          if (run.revoked || !run.active) return;
+          // revoked or ended while it was restored: whatever let go of the run found no gateway to close yet
+          if (run.revoked || !run.active) {
+            await run.proxy.gateway.close().catch(() => {});
+            return;
+          }
           this.log(`run ${runId}: proxy gateway restored`);
         }
         await this.supervise(run, c, true);
