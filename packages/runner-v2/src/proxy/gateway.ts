@@ -24,6 +24,7 @@ import type { Duplex } from 'node:stream';
 import {
   ipKind,
   isRefusedAddress,
+  expandV6,
   normalizeHost,
   plainAddress,
 } from '@crawlee-cloud/runner-protocol';
@@ -324,7 +325,7 @@ export class ProxyGateway {
       up.on('error', () => res.destroy());
       // the destination closed mid-body: the client must not wait for the rest
       up.once('close', () => {
-        if (!up.complete) res.destroy();
+        if (!up.complete && !res.writableEnded) res.destroy();
       });
       try {
         if (!passableStatus(up.statusCode)) {
@@ -418,8 +419,8 @@ export class ProxyGateway {
     if (this.refused(ip)) return true;
     const own = this.o.localAddresses?.();
     if (!own) return false;
-    const plain = plainAddress(ip);
-    for (const a of own) if (plainAddress(a) === plain) return true;
+    const key = addressKey(ip);
+    for (const a of own) if (addressKey(a) === key) return true;
     return false;
   }
 
@@ -478,25 +479,44 @@ export class ProxyGateway {
     if (!this.picker) {
       if (!ips.length) throw new UpstreamError('unresolvable');
       // every checked address, in order, until one answers
-      return firstOf(ips, (ip) => connectDirect(ip, t.port, deadline - Date.now()));
+      return firstOf(ips, (ip, ms) => connectDirect(ip, t.port, ms), deadline);
     }
     // the upstream resolves the destination itself; it was still checked here when it resolved
     const upstream = this.picker.pick(who.session);
     const upIps = await this.resolve(normalizeHost(upstream.hostname));
     if (!upIps.length) throw new UpstreamError('upstream unresolvable');
     if (upIps.some((ip) => this.blocked(ip))) throw new UpstreamError('upstream refused');
-    return firstOf(upIps, (ip) =>
-      openUpstreamTunnel(upstream, ip, t, who, Math.max(1, deadline - Date.now()))
-    );
+    return firstOf(upIps, (ip, ms) => openUpstreamTunnel(upstream, ip, t, who, ms), deadline);
   }
 }
 
-/** The first of `items` for which `f` succeeds, tried in order; the last error when none does. */
-async function firstOf<T, R>(items: readonly T[], f: (x: T) => Promise<R>): Promise<R> {
+/** One spelling per address: IPv4-mapped as IPv4, IPv6 fully expanded, no zone. */
+function addressKey(ip: string): string {
+  const plain = plainAddress(ip);
+  if (!plain.includes(':')) return plain;
+  const h = expandV6(plain);
+  return h ? h.map((x) => x.toString(16)).join(':') : plain;
+}
+
+/**
+ * The first of `items` for which `f` succeeds, tried in order; the last error when none does.
+ * Each attempt gets an equal share of the time left, so one that hangs cannot use up the others'.
+ * @internal exported for tests
+ */
+export async function firstOf<T, R>(
+  items: readonly T[],
+  f: (x: T, ms: number) => Promise<R>,
+  deadline: number
+): Promise<R> {
   let last: unknown = new UpstreamError('unresolvable');
-  for (const x of items) {
+  for (let i = 0; i < items.length; i++) {
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      last = new UpstreamError('connect timeout');
+      break;
+    }
     try {
-      return await f(x);
+      return await f(items[i] as T, Math.max(1, Math.floor(left / (items.length - i))));
     } catch (e) {
       last = e;
     }

@@ -1583,6 +1583,26 @@ describe('RunManager: the proxy gateway', () => {
     expect(nets[0]?.labels.stale).toBeUndefined();
   });
 
+  it('a same-name network another container is on is left alone; only that run fails', async () => {
+    const logs: string[] = [];
+    await docker.createNetwork('ccrun-run1-1-px', { stale: '1' });
+    const [held] = [...docker.networks.values()];
+    held?.members.set('someone-else', '10.0.0.9');
+    const rm = makeP(cfg(), false, undefined, (m) => logs.push(m));
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.calls).not.toContain('removeNetwork ccrun-run1-1-px');
+    expect(docker.networks.get(held?.id ?? '')?.members.has('someone-else')).toBe(true);
+    const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+    expect(m).toContain("could not create the run's network");
+    expect(m).not.toContain('pools');
+    expect(logs.join('\n')).not.toContain('default-address-pools');
+    rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+    expect(declined()).toBeUndefined();
+  });
+
   it("the gateway refuses the host's own addresses and the run network's gateway", async () => {
     const rm = makeP();
     await startRun(rm, spec({ proxy: { mode: 'direct' } }));

@@ -4,6 +4,7 @@ import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isRefusedAddress } from '@crawlee-cloud/runner-protocol';
 import {
+  firstOf,
   ProxyGateway,
   parseAuthority,
   STATUS_BODY,
@@ -659,6 +660,32 @@ describe('ProxyGateway: the review probes', () => {
     const { port } = await gateway({ localAddresses: () => ['127.0.0.1'] });
     expect(status(await get(port, `http://site.example:${tp}/`))).toBe(403);
     expect(status(await connect(port, `127.0.0.1:${tp}`))).toBe(403);
+  });
+
+  it('I2: an own IPv6 address is refused however it is written', async () => {
+    const { port } = await gateway({
+      localAddresses: () => ['2001:db8::1'],
+      isRefused: () => false,
+    });
+    expect(status(await connect(port, '[2001:DB8:0:0:0:0:0:1]:80'))).toBe(403);
+    expect(status(await connect(port, '[2001:db8:0::1]:80'))).toBe(403);
+  });
+
+  it('M3: a hanging first address leaves the next one its share of the deadline', async () => {
+    const given: number[] = [];
+    const t0 = Date.now();
+    const r = await firstOf(
+      ['hang', 'ok'],
+      (x, ms) => {
+        given.push(ms);
+        if (x === 'ok') return Promise.resolve(x);
+        return new Promise<string>((_, rej) => setTimeout(() => rej(new Error('timeout')), ms));
+      },
+      t0 + 400
+    );
+    expect(r).toBe('ok');
+    expect(given[0]).toBeLessThanOrEqual(200);
+    expect(given[1]).toBeGreaterThanOrEqual(150);
   });
 
   it('M2: a lookup that does not answer gets 502 after the DNS timeout', async () => {
