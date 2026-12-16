@@ -381,9 +381,37 @@ export function decideUpdate(input: {
 
 /** The vetted proxy part of a job spec. */
 export interface JobSpecProxy {
-  mode: 'direct' | 'upstream';
+  mode: 'direct' | 'upstream' | 'apify';
   /** `upstream` mode only: 1 to {@link MAX_PROXY_UPSTREAMS} proxy URLs (http, https or socks5). */
   upstreams?: string[];
+  /**
+   * `apify` mode only: the account's own Apify Proxy password. It lives in the sealed spec and in the runner's
+   * memory; the Actor container never sees it. After a check it is always accompanied by `hostname` and `port`.
+   */
+  apifyPassword?: string;
+  /** `apify` mode only: {@link DEFAULT_APIFY_PROXY_HOST} unless the runner was told otherwise (see the check). */
+  hostname?: string;
+  /** `apify` mode only: {@link DEFAULT_APIFY_PROXY_PORT} unless the runner was told otherwise. */
+  port?: number;
+}
+
+export const DEFAULT_APIFY_PROXY_HOST = 'proxy.apify.com';
+export const DEFAULT_APIFY_PROXY_PORT = 8000;
+export const MAX_APIFY_PASSWORD_LENGTH = 200;
+
+/** Printable ASCII, 1..200, and no `:` `@` or whitespace (it goes into Basic auth and a proxy URL). */
+export function isApifyProxyPassword(v: unknown): v is string {
+  return (
+    typeof v === 'string' &&
+    /^[\x21-\x7e]+$/.test(v) &&
+    v.length <= MAX_APIFY_PASSWORD_LENGTH &&
+    !/[:@]/.test(v)
+  );
+}
+
+export interface ApifyUpstreamOverride {
+  hostname: string;
+  port: number;
 }
 
 export type JobSpecProxyRefusal =
@@ -391,11 +419,14 @@ export type JobSpecProxyRefusal =
   | 'unknown_field'
   | 'proxy_mode'
   | 'proxy_upstreams'
-  | 'proxy_upstream_url';
+  | 'proxy_upstream_url'
+  | 'proxy_apify_password'
+  | 'proxy_apify_host';
 
 export const MAX_PROXY_UPSTREAMS = 50;
 export const MAX_PROXY_URL_LENGTH = 2048;
 const PROXY_FIELDS = new Set(['mode', 'upstreams']);
+const APIFY_PROXY_FIELDS = new Set(['mode', 'apifyPassword', 'hostname', 'port']);
 const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:']);
 
 /** The WHATWG URL parser (Node, browsers, Workers): the same one the runner's gateway parses upstreams with. */
@@ -499,14 +530,23 @@ export interface JobSpecProxyCheck {
 /**
  * Checks the `proxy` field of a job spec (call it only when the field is
  * present). Refusals are codes only: they are logged and sent to the control
- * plane, and an upstream URL carries credentials.
+ * plane, and an upstream URL or an Apify Proxy password is a credential.
+ *
+ * `apify` mode names the proxy host and port only to be explicit: the only accepted ones are the defaults
+ * (`proxy.apify.com:8000`). A runner started with an explicit override (`RUNNER_APIFY_PROXY_HOST`, for tests and
+ * local setups) passes it as `opts.apifyUpstream`: the spec may then name the override as well, and a vetted
+ * spec always carries the host and port the gateway must connect to, which is the override when there is one.
  */
-export function checkJobSpecProxy(input: unknown): JobSpecProxyCheck {
+export function checkJobSpecProxy(
+  input: unknown,
+  opts: { apifyUpstream?: ApifyUpstreamOverride | null } = {}
+): JobSpecProxyCheck {
   if (!isObj(input)) return { ok: false, refusals: ['not_an_object'] };
   const refusals: JobSpecProxyRefusal[] = [];
-  if (Object.keys(input).some((k) => !PROXY_FIELDS.has(k))) refusals.push('unknown_field');
   const mode = input.mode;
-  if (mode !== 'direct' && mode !== 'upstream') refusals.push('proxy_mode');
+  const fields = mode === 'apify' ? APIFY_PROXY_FIELDS : PROXY_FIELDS;
+  if (Object.keys(input).some((k) => !fields.has(k))) refusals.push('unknown_field');
+  if (mode !== 'direct' && mode !== 'upstream' && mode !== 'apify') refusals.push('proxy_mode');
   const ups = input.upstreams;
   if (mode === 'direct' && ups !== undefined) refusals.push('proxy_upstreams');
   if (mode === 'upstream') {
@@ -514,7 +554,29 @@ export function checkJobSpecProxy(input: unknown): JobSpecProxyCheck {
       refusals.push('proxy_upstreams');
     else if (!ups.every(isProxyUpstreamUrl)) refusals.push('proxy_upstream_url');
   }
+  let apify: { hostname: string; port: number } | null = null;
+  if (mode === 'apify') {
+    if (!isApifyProxyPassword(input.apifyPassword)) refusals.push('proxy_apify_password');
+    const ov = opts.apifyUpstream ?? null;
+    const host = input.hostname ?? DEFAULT_APIFY_PROXY_HOST;
+    const port = input.port ?? DEFAULT_APIFY_PROXY_PORT;
+    const isDefault = host === DEFAULT_APIFY_PROXY_HOST && port === DEFAULT_APIFY_PROXY_PORT;
+    const isOverride = ov !== null && host === ov.hostname && port === ov.port;
+    if (!isDefault && !isOverride) refusals.push('proxy_apify_host');
+    else apify = ov ?? { hostname: DEFAULT_APIFY_PROXY_HOST, port: DEFAULT_APIFY_PROXY_PORT };
+  }
   if (refusals.length) return { ok: false, refusals };
+  if (mode === 'apify' && apify)
+    return {
+      ok: true,
+      refusals: [],
+      vetted: {
+        mode: 'apify',
+        apifyPassword: input.apifyPassword as string,
+        hostname: apify.hostname,
+        port: apify.port,
+      },
+    };
   return {
     ok: true,
     refusals: [],

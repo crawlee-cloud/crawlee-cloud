@@ -34,7 +34,9 @@ const capacity: Check = (v) => obj(v) && int(v.slots) && int(v.memoryMb);
 // What a runner can do beyond the base protocol. Only a known capability's value is checked (a boolean); keys
 // this version does not know are allowed, so a newer runner can sign in to an older host.
 const capabilities: Check = (v) =>
-  obj(v) && (v.proxyGateway === undefined || typeof v.proxyGateway === 'boolean');
+  obj(v) &&
+  (v.proxyGateway === undefined || typeof v.proxyGateway === 'boolean') &&
+  (v.apifyProxy === undefined || typeof v.apifyProxy === 'boolean');
 const claims: Check = (v) =>
   Array.isArray(v) &&
   v.length <= MAX_LIST_LENGTH &&
