@@ -35,6 +35,7 @@ One runner per machine. Add machines to add capacity: the API spreads queued run
 | `RUNNER_DATA_DIR`                                | `/data`                | Where `identity.json` (keys, mode 0600) is kept.                                                                                                                                                                                                                                                                                                                                                                            |
 | `RUNNER_NAME`                                    | host name              | Shown in the dashboard.                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `RUNNER_MEMORY_MB`                               | the machine's memory   | Memory reported to the API.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `RUNNER_SELF_CONTAINER`                          | detected               | The runner's own container (name or id), when it runs in one. Needed only for the proxy gateway, and only when it cannot be found by its host name (see Proxy gateway).                                                                                                                                                                                                                                                     |
 | `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | none                   | Only for an API behind Cloudflare Access. Set both or neither.                                                                                                                                                                                                                                                                                                                                                              |
 
 ## Behaviour
@@ -57,7 +58,7 @@ One runner per machine. Add machines to add capacity: the API spreads queued run
 Set `RUNNER_SLOTS` above 0 and mount the Docker socket. The control plane then offers runs with a sealed job spec.
 
 1. **Open the spec.** The spec travels sealed to this runner's X25519 key (HKDF-SHA256 with salt = ephemeral key + runner key and info `crawlee-cloud-jobspec-v1`, AES-256-GCM, AAD = `<runId>\n<epoch>`). The plaintext is `{spec, sig}`; `sig` is an Ed25519 signature over `crawlee-cloud-jobspec-v1\n` + the spec text. The verifying key is the one the API returned at enrollment (`jobSpecSigningKey`, stored in `identity.json`), so a spec nobody signed is refused.
-2. **Check it.** The shared checks from `@crawlee-cloud/runner-protocol` (`checkJobSpec`) reject anything outside the runner's rules, then this runner's own `RUNNER_ALLOWED_IMAGES` decides which images may run. The protocol check is given only the pinned repository of the image, so it validates shape and digest pinning; the allowlist patterns stay the runner owner's decision. A refusal sends `decline` with a reason (`bad_offer`, `no_spec`, `no_signing_key`, `spec_*`, `refused`, `image_not_pinned`, `image_not_allowed`, `no_slot`, `no_memory`, `draining`, `busy`, `image_not_present`, `volume_exists`).
+2. **Check it.** The shared checks from `@crawlee-cloud/runner-protocol` (`checkJobSpec`) reject anything outside the runner's rules, then this runner's own `RUNNER_ALLOWED_IMAGES` decides which images may run. The protocol check is given only the pinned repository of the image, so it validates shape and digest pinning; the allowlist patterns stay the runner owner's decision. A refusal sends `decline` with a reason (`bad_offer`, `no_spec`, `no_signing_key`, `spec_*` (including `spec_proxy`), `refused`, `image_not_pinned`, `image_not_allowed`, `no_slot`, `no_memory`, `draining`, `busy`, `image_not_present`, `volume_exists`).
 3. **Take the lease.** `accept`, then `run_status RUNNING` with `seq` 1. Nothing touches Docker until the API acks that status.
 4. **Prepare.** Pulls the image by digest and confirms the digest through `RepoDigests`. A local image is never pulled; its image ID must equal the pinned digest, and the machine must hold it under a tag whose repository is the one the spec names and `RUNNER_ALLOWED_IMAGES` allows (otherwise `image_not_allowed`), so a spec cannot run some other image that happens to be present. Volumes are created fresh as `ccrun-<runId>-...` (a name that already exists is declined, never reused). The input is uploaded to the run's default key-value store as `INPUT` through the Apify-compatible API at the API address this runner enrolled with (never an address the spec names), with the run's own token (256 KB max). The access headers go only there; a failed upload fails the run before it starts.
 5. **Run.** The container gets the labels `crawlee-cloud.runner`, `.run` and `.epoch`, starts, and its output goes to the API in `log` frames (a batch each second, or at 60 KB; frames of up to 58,000 characters; one runner-wide budget of 40 frames at once, then 20 a second, well under the API's per-socket limit of 200 then 50 a second, so a chatty Actor cannot get the socket closed with 4429; output waits while the socket is down or has 256 KB queued, and while the API answers `backpressure`; the wait is capped at 1 MB per run, and what is dropped is replaced by one `[runner: log output dropped]` line). Output that is still waiting when the socket is down at the end of a run is lost; the runner sends the `[runner: log output dropped]` line when the socket is back.
@@ -80,7 +81,7 @@ Every container is created by the runner from a fixed set of fields. A job spec 
 - `no-new-privileges` is always set, whatever the spec lists. All capabilities are dropped (`CapDrop: ALL`). `Privileged` is false. The memory and process limits are set by the runner (`RUNNER_PIDS_LIMIT`).
 - The root file system stays **writable**. A read-only root would break Actors built on the Apify SDK, which write to `/tmp` and their storage folders.
 - Registry credentials: the runner reads inline `auths` from its own Docker config only. Credential helpers are not supported.
-- Network: the default bridge network can reach the cloud metadata address (169.254.169.254) and your LAN. Block that on the host (a firewall rule on the bridge, rootless Docker or `userns-remap`, or a dedicated machine with no sensitive neighbours); the runner does not.
+- Network: a run with a `proxy` gets its own proxy gateway (see Proxy gateway); the gateway refuses private and metadata destinations, but it is not a firewall: the container itself is still on the default bridge. The default bridge network can reach the cloud metadata address (169.254.169.254) and your LAN. Block that on the host (a firewall rule on the bridge, rootless Docker or `userns-remap`, or a dedicated machine with no sensitive neighbours); the runner does not.
 - Mounting `/var/run/docker.sock` gives the runner full control of that machine's Docker. Run it on a machine you dedicate to this.
 
 ### Restart and shutdown
@@ -102,7 +103,52 @@ If Docker cannot be reached at start with `RUNNER_SLOTS` above 0, the runner exi
 
 ### Tests
 
-`npm test` runs against an in-memory Docker. `RUNNER_DOCKER_IT=1 npm test` also runs `test/docker.integration.test.ts` against a real daemon (needs a local `node:22-alpine`; everything it creates is named `rv2it-...` and removed).
+`npm test` runs against an in-memory Docker. `RUNNER_DOCKER_IT=1 npm test` also runs `test/docker.integration.test.ts` against a real daemon and `test/proxy.integration.test.ts` (needs a local `node:22-alpine`; everything they create is named `rv2it-...` and removed). The proxy test runs the gateway in a helper container with the Docker socket mounted, once with `--network host` (host mode) and once as an ordinary container (container mode); an Actor container then uses only its `APIFY_PROXY_*` env to reach the status host (plain and CONNECT) and a target, and is refused the metadata address and a wrong password. A second container on the run network and one off it are not served.
+
+## Proxy gateway
+
+A job spec may carry `proxy: { mode: "direct" | "upstream", upstreams?: string[] }` (checked by `checkJobSpecProxy` in `@crawlee-cloud/runner-protocol`; anything wrong declines the offer with `spec_proxy`, and an upstream that fails the check is never replaced by direct traffic). Without it nothing changes: no gateway, no network, and `spec.env` is passed as it is.
+
+With it, the runner starts an HTTP proxy for that run alone and sets, over anything `spec.env` says:
+
+```
+APIFY_PROXY_HOSTNAME=<the gateway address>  APIFY_PROXY_PORT=<port>
+APIFY_PROXY_PASSWORD=<32 random bytes, hex>  APIFY_PROXY_STATUS_URL=http://proxy-status.invalid
+```
+
+so an Actor built on the Apify SDK uses it with no change. `direct` sends traffic out from the runner's machine; `upstream` sends it through the listed upstream proxies (http, https or socks5 with user/password).
+
+**Reachable by the run's own container only.** Each run gets an internal bridge network `ccrun-<runId>-<epoch>-px` (no route out, labelled like the container). The gateway listens on an address on that network and nowhere else:
+
+- _host mode_ (the runner is a plain process): it binds the network's gateway address, which exists on the Docker host;
+- _container mode_ (the runner is a container with the Docker socket, and the Actor containers are its siblings): the runner container joins the run's network and binds its own address there. The runner finds its container through `RUNNER_SELF_CONTAINER`, or, when `/.dockerenv` exists, by its host name (Docker's default is the short container id). If it is in a container and cannot find it, it logs that and falls back to host mode, which will not be reachable: set `RUNNER_SELF_CONTAINER`.
+
+The Actor container is joined to the network before it starts. Between start and inspect, the gateway accepts any address of the run's subnet except the network gateway and its own; once the container's address is known, only that address. Any other client is dropped before a byte is read, and a client that is allowed still needs the password (Basic auth, any username; a wrong one gets 407). Another run's container is on another network and cannot reach the address at all. The default bridge is not used for this, because every container on it could reach the gateway.
+
+**Destinations it refuses.** The gateway resolves the destination itself and refuses it (403) when _any_ of its addresses is loopback, private, CGNAT, link-local (including 169.254.169.254), ULA, multicast, reserved, or the control plane's (the `RUNNER_API_URL` host, by name and by address). It then connects to the address it checked, never to the name again, so a name that resolves to a private address, or that changes its answer in between (DNS rebinding), cannot get through. IPv6 is deny-by-default: only global unicast (`2000::/3`) is allowed, and the forms that carry an IPv4 address (NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo, IPv4-mapped and -translated) are refused outright. In upstream mode the upstream's own address is checked the same way. There is no switch to turn this off.
+
+**The status host.** `proxy-status.invalid` is answered by the gateway itself, for a plain request and for CONNECT (a 200, then plain HTTP inside the tunnel), with `{"connected":true,"connectionError":null,"isManInTheMiddle":false}`. It is never forwarded.
+
+**Upstreams.** The username the SDK sends (`groups-...`, `session-<id>`, `country-<CC>`, comma-joined, or `auto`) is read for its session and country only; a malformed session or country gets 400. `{session}` and `{country}` in an upstream's username or password are replaced by them (an absent one becomes empty). A request with a session always goes to the same upstream (a hash of the session picks it); one without takes the next upstream in turn. HTTP(S) upstreams get CONNECT for every request, plain requests included, with the credentials as `Proxy-Authorization`; socks5 upstreams use RFC 1928 with the RFC 1929 user/password method, written here (no dependency). Upstream credentials must decode to printable ASCII; the spec check refuses anything else.
+
+**Limits.** 256 concurrent client connections per run (more are refused by the socket), 15 s to connect, 300 s without traffic closes a connection or tunnel. Logs carry counts only, once at close (`requests`, `tunnels`, `status`, `refused`, ...); never a URL, a host or a credential.
+
+**Closing.** The gateway is closed and the network removed when the run finishes (after the final status is acked, with the container), and when its lease is revoked or expires, when it is aborted, and when the runner stops all its runs (4401/4403). A failure to set it up fails the run with a message that names no address or password.
+
+**After a restart (decision).** A recovered container whose run has a gateway:
+
+- _direct_: the gateway comes back on the same address, port and password, read from the container's own env, and serves that container's address only. If the address changed (the network or the runner container was replaced), the network is gone, or the settings are missing, the run is failed with "could not restore the run's proxy gateway"; the container is not left running without its proxy.
+- _upstream_: the run is failed. The upstream URLs (with their credentials) are kept only in memory, never on disk or in a label, so there is nothing to restore them from; failing is safer than guessing or sending the traffic direct.
+
+Networks of this runner that no recovered run uses are removed at start.
+
+**Address pools.** Each proxied run uses one Docker network. A default daemon has room for about 31 bridge networks (`172.17.0.0/12` cut into `/16`s and `192.168.0.0/16` cut into `/20`s), so with many slots set `default-address-pools` in `daemon.json` to smaller subnets (for example `{"base":"10.200.0.0/16","size":28}`). When no pool is left the run fails with "could not create the run's network".
+
+**Design notes.**
+
+- The address checks live in `@crawlee-cloud/runner-protocol` (`isRefusedAddress`), and outbound webhooks in the API and `packages/runner` keep their own copy (`isBlockedIp`). They are not shared code: the packages have no runtime dependency on each other. A parity test (`packages/runner/test/address-policy-parity.test.ts`) fails on any address on which the two disagree. Merging them into one module is left for later.
+- The control plane must apply the same rules (`checkJobSpecProxy`) before it signs a spec; the runner checks again and declines.
+- On Docker Desktop the "host" is the VM, so host mode works only for a runner inside the VM; the integration test runs the runner side in a helper container for that reason. Host mode on native Linux is not covered by an automated test.
 
 ## A revoke while a run is still being prepared
 
