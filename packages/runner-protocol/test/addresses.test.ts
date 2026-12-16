@@ -36,16 +36,30 @@ describe('isRefusedAddress', () => {
     'fe80::1%eth0',
     'fec0::1',
     'ff02::1',
+    '::ffff:0:7f00:1',
+    '::ffff:0:1.1.1.1',
+    '64:ff9b::7f00:1',
+    '64:ff9b::101:101',
+    '100::1',
+    '2001::1',
+    '2001:0:4136:e378::1',
+    '2001:1ff::1',
+    '4000::1',
     'not-an-ip',
     '',
     '010.0.0.1',
     '1.2.3',
   ])('refuses %s', (ip) => expect(isRefusedAddress(ip)).toBe(true));
 
-  it.each(['1.1.1.1', '8.8.8.8', '172.32.0.1', '203.0.114.7', '2606:4700::1111', '::ffff:1.1.1.1', '64:ff9b::101:101'])(
-    'allows %s',
-    (ip) => expect(isRefusedAddress(ip)).toBe(false),
-  );
+  it.each([
+    '1.1.1.1',
+    '8.8.8.8',
+    '172.32.0.1',
+    '203.0.114.7',
+    '2606:4700::1111',
+    '2a00:1450:4001::200e',
+    '2001:200::1',
+  ])('allows %s', (ip) => expect(isRefusedAddress(ip)).toBe(false));
 });
 
 describe('address helpers', () => {
@@ -63,8 +77,15 @@ describe('address helpers', () => {
     expect(normalizeHost('Api.Example.COM.')).toBe('api.example.com');
     expect(normalizeHost('[::1]')).toBe('::1');
   });
-  it('strips the mapped prefix', () => {
+  it('turns IPv4-mapped and -translated addresses into dotted IPv4, whatever the spelling', () => {
     expect(plainAddress('::ffff:1.2.3.4')).toBe('1.2.3.4');
+    expect(plainAddress('::ffff:7f00:1')).toBe('127.0.0.1');
+    expect(plainAddress('0:0:0:0:0:FFFF:0A00:0001')).toBe('10.0.0.1');
+    expect(plainAddress('[::ffff:7f00:1]')).toBe('127.0.0.1');
+    expect(plainAddress('::ffff:0:7f00:1')).toBe('127.0.0.1');
+    expect(plainAddress('::ffff:0:10.0.0.1')).toBe('10.0.0.1');
+    expect(plainAddress('FE80::1%eth0')).toBe('fe80::1');
+    expect(plainAddress('2a00::1')).toBe('2a00::1');
     expect(plainAddress('1.2.3.4')).toBe('1.2.3.4');
   });
 });

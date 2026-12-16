@@ -62,7 +62,9 @@ export function expandV6(ip: string): number[] | null {
   const halves = s.split('::');
   if (halves.length > 2) return null;
   const parse = (part: string) =>
-    part === '' ? [] : part.split(':').map((h) => (/^[0-9a-f]{1,4}$/.test(h) ? parseInt(h, 16) : NaN));
+    part === ''
+      ? []
+      : part.split(':').map((h) => (/^[0-9a-f]{1,4}$/.test(h) ? parseInt(h, 16) : NaN));
   const head = parse(halves[0] ?? '');
   const rest = halves.length === 2 ? parse(halves[1] ?? '') : [];
   const want = 8;
@@ -79,34 +81,39 @@ export function expandV6(ip: string): number[] | null {
   return out;
 }
 
+/**
+ * Deny by default: only global unicast (2000::/3) is eligible at all, which alone excludes ::/8 (unspecified,
+ * loopback, IPv4-compatible, -mapped and -translated), 64:ff9b::/96 NAT64, 100::/64, fc00::/7, fe80::/10, fec0::/10
+ * and ff00::/8. Every form that embeds an IPv4 address is refused outright rather than judged by that address
+ * (NAT64, 6to4, Teredo, mapped, translated): a run has no business reaching IPv4 through them, and judging the
+ * embedded address would trust a translator this side does not control.
+ *
+ * The same policy, rule for rule, as `isBlockedIp` in the two safe-http copies (packages/runner and packages/api);
+ * test/addresses.test.ts runs both against the same vectors so they cannot drift apart.
+ */
 function refusedV6(h: number[]): boolean {
-  const [h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0] = h;
-  const embedded = (hi: number, lo: number) => refusedV4(hi * 65536 + lo);
-  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0) {
-    if (h5 === 0xffff) return embedded(h6, h7); // IPv4-mapped
-    return true; // ::, ::1, the deprecated IPv4-compatible form
-  }
-  if (h0 === 0x64 && h1 === 0xff9b) {
-    if (h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return embedded(h6, h7); // NAT64
-    return true; // 64:ff9b:1::/48, local-use NAT64
-  }
-  if (h0 === 0x2002) return embedded(h1, h2); // 6to4
-  if (h0 === 0x2001 && h1 === 0) return true; // Teredo
-  if (h0 === 0x2001 && h1 === 0xdb8) return true; // documentation
-  if (h0 === 0x100 && h1 === 0 && h2 === 0 && h3 === 0) return true; // discard
-  if ((h0 & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
-  if ((h0 & 0xffc0) === 0xfe80) return true; // link-local
-  if ((h0 & 0xffc0) === 0xfec0) return true; // site-local (deprecated)
-  if ((h0 & 0xff00) === 0xff00) return true; // multicast
+  const [h0 = 0, h1 = 0, , , h4 = 0, h5 = 0] = h;
+  const zero = (n: number) => h.slice(0, n).every((x) => x === 0);
+  if (zero(5) && (h5 === 0 || h5 === 0xffff)) return true; // ::/96 and IPv4-mapped ::ffff:0:0/96
+  if (zero(4) && h4 === 0xffff && h5 === 0) return true; // IPv4-translated (SIIT) ::ffff:0:0:0/96
+  if ((h0 & 0xe000) !== 0x2000) return true; // outside global unicast 2000::/3
+  if (h0 === 0x2002) return true; // 6to4
+  if (h0 === 0x2001 && h1 < 0x0200) return true; // 2001::/23 IETF protocol assignments (Teredo 2001::/32 included)
+  if (h0 === 0x2001 && h1 === 0x0db8) return true; // documentation
   return false;
 }
 
-/** True for an address the gateway must not connect to (anything that is not an IP is refused too). */
+/**
+ * True for an address the gateway must not connect to. Accepts brackets and a zone id; anything that is not a
+ * well-formed IP literal is refused (fail closed).
+ */
 export function isRefusedAddress(ip: string): boolean {
-  const n = v4(ip);
+  let s = ip.trim();
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  const n = v4(s);
   if (n !== null) return refusedV4(n);
-  if (!ip.includes(':')) return true;
-  const h = expandV6(ip);
+  if (!s.includes(':')) return true;
+  const h = expandV6(s);
   return h === null || refusedV6(h);
 }
 
@@ -125,8 +132,20 @@ export function normalizeHost(host: string): string {
   return h;
 }
 
-/** `::ffff:10.0.0.1` -> `10.0.0.1`, for comparing a peer address with an allowed client. */
+/**
+ * The form a peer address is compared in: an IPv4-mapped (`::ffff:a.b.c.d`, `::ffff:7f00:1`, any spelling) or
+ * IPv4-translated (`::ffff:0:a.b.c.d`) address becomes its dotted IPv4; other IPv6 addresses are lower case, zone
+ * dropped, without brackets; anything else is returned lower case.
+ */
 export function plainAddress(ip: string): string {
-  const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-  return m?.[1] ?? ip.toLowerCase();
+  const s = normalizeHost(ip);
+  if (!s.includes(':')) return s;
+  const h = expandV6(s);
+  if (!h) return s;
+  const [, , , , h4 = 0, h5 = 0, h6 = 0, h7 = 0] = h;
+  const zero = (n: number) => h.slice(0, n).every((x) => x === 0);
+  if ((zero(5) && h5 === 0xffff) || (zero(4) && h4 === 0xffff && h5 === 0))
+    return `${h6 >> 8}.${h6 & 255}.${h7 >> 8}.${h7 & 255}`;
+  const zone = s.indexOf('%');
+  return zone === -1 ? s : s.slice(0, zone);
 }
