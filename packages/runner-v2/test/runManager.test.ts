@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
+import { hostname } from 'node:os';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
 import type { Identity } from '../src/identity.js';
@@ -1690,6 +1691,45 @@ describe('RunManager: the proxy gateway', () => {
     rm.onAck('run1', sent.filter((m) => m.type === 'run_status').at(-1)?.seq as number);
     await until(() => docker.networks.size === 0);
     expect(docker.calls).toContain(`disconnectNetwork ${net?.id} self1`);
+  });
+
+  it('container mode by host name: a daemon error is not "on the host"; the next run asks again', async () => {
+    docker.external.set('self1', { name: hostname() });
+    const inspect = docker.inspectContainer.bind(docker);
+    let fail = 1;
+    docker.inspectContainer = (c) =>
+      c === hostname() && fail-- > 0 ? Promise.reject(new Error('daemon busy')) : inspect(c);
+    const rm = makeP(cfg(), true);
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(sent.find((m) => m.status === 'FAILED')?.statusMessage).toContain(
+      'could not look up the runner container'
+    );
+    rm.onAck('run1', sent.filter((m) => m.type === 'run_status').at(-1)?.seq as number);
+    await until(() => docker.networks.size === 0);
+    sent = [];
+    await startRun(rm, spec({ runId: 'run2', proxy: { mode: 'direct' } }));
+    const [net] = [...docker.networks.values()];
+    expect(made.at(-1)?.o.host).toBe(net?.members.get('self1'));
+  });
+
+  it('pin: an inspect that fails once after the start is asked again; the run goes on', async () => {
+    const inspect = docker.inspectContainer.bind(docker);
+    let fail = 1;
+    docker.inspectContainer = (c) =>
+      docker.calls.some((x) => x.startsWith('startContainer')) && fail-- > 0
+        ? Promise.reject(new Error('daemon busy'))
+        : inspect(c);
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    await until(() => made[0] !== undefined && allowed(made[0].g).length === 1);
+    const [net] = [...docker.networks.values()];
+    expect(allowed(made[0].g)).toEqual([net?.members.get(docker.first)]);
+    expect(fail).toBeLessThan(0);
+    expect(statuses()).not.toContain('FAILED');
+    rm.dispose();
   });
 
   it('killAll removes every run network of this runner', async () => {

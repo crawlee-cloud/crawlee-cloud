@@ -7,6 +7,7 @@ import {
   firstOf,
   ProxyGateway,
   parseAuthority,
+  resolverLookup,
   STATUS_BODY,
   type GatewayOptions,
 } from '../src/proxy/gateway.js';
@@ -705,6 +706,44 @@ describe('ProxyGateway: the review probes', () => {
       isRefused: (ip) => ip !== '127.0.0.1' && ip !== '::1',
     });
     expect(status(await get(port, `http://dual.example:${tp}/`))).toBe(200);
+  });
+
+  it('a chunked body on a GET, DELETE or OPTIONS reaches the destination framed', async () => {
+    const got: string[] = [];
+    const s = http.createServer((req, res) => {
+      let b = '';
+      req.on('data', (d: Buffer) => (b += d.toString()));
+      req.on('end', () => {
+        got.push(`${req.method} ${b}`);
+        res.writeHead(200, { 'content-length': 0 });
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    closers.push(() => new Promise<void>((r) => s.close(() => r())));
+    const tp = (s.address() as net.AddressInfo).port;
+    const { port } = await gateway();
+    for (const m of ['GET', 'DELETE', 'OPTIONS']) {
+      const r = await raw(
+        port,
+        `${m} http://site.example:${tp}/ HTTP/1.1\r\nHost: x\r\nProxy-Authorization: ${auth()}\r\n` +
+          'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\n{"a":1}\r\n0\r\n\r\n'
+      );
+      expect(status(r)).toBe(200);
+    }
+    expect(got).toEqual(['GET {"a":1}', 'DELETE {"a":1}', 'OPTIONS {"a":1}']);
+  });
+
+  it('the default lookup asks DNS for A and AAAA (no getaddrinfo), IPv4 first', async () => {
+    const r = (a: string[] | null, aaaa: string[] | null) =>
+      resolverLookup({
+        resolve4: () => (a ? Promise.resolve(a) : Promise.reject(new Error('ENODATA'))),
+        resolve6: () => (aaaa ? Promise.resolve(aaaa) : Promise.reject(new Error('ENODATA'))),
+      })('x.example');
+    expect(await r(['1.1.1.1'], ['2606:4700::1111'])).toEqual(['1.1.1.1', '2606:4700::1111']);
+    expect(await r(null, ['2606:4700::1111'])).toEqual(['2606:4700::1111']);
+    expect(await r(['1.1.1.1'], null)).toEqual(['1.1.1.1']);
+    await expect(r(null, null)).rejects.toThrow();
   });
 
   it('M4: a session holds only what the SDK allows', () => {

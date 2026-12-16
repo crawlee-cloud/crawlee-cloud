@@ -47,6 +47,8 @@ const NAME_TAKEN = /already exists/i;
 
 /** How long the list of this machine's own addresses is reused. */
 const OWN_ADDRESSES_MS = 30_000;
+/** `pin`: the waits before asking Docker again after a failed inspect (then the run fails). */
+const PIN_RETRIES_MS = [250, 1_000, 3_000];
 
 export type GatewayFactory = (o: GatewayOptions) => ProxyGateway;
 
@@ -108,8 +110,11 @@ export class RunProxies {
     }
     const inContainer = this.o.inContainer ?? (() => existsSync('/.dockerenv'));
     if (!inContainer()) return null;
-    // Docker sets a container's host name to its short id unless told otherwise
-    const c = await this.docker.inspectContainer(hostname()).catch(() => null);
+    // Docker sets a container's host name to its short id unless told otherwise. Only "no such container" (null) is
+    // an answer; a daemon error rejects, so `selfId` asks again rather than settle on host mode until a restart
+    const c = await this.docker.inspectContainer(hostname()).catch(() => {
+      throw new ProxySetupError('could not look up the runner container');
+    });
     if (!c) {
       this.o.log(
         'the runner seems to run in a container but cannot find it by its host name; set RUNNER_SELF_CONTAINER'
@@ -261,7 +266,17 @@ export class RunProxies {
    * (Docker clears it): nothing is served, and the run ends with the container's own exit.
    */
   async pin(h: ProxyHandle, containerId: string): Promise<void> {
-    const c = await this.docker.inspectContainer(containerId).catch(() => null);
+    // a daemon hiccup is not "no address": ask again before failing a container that is running
+    let c: ContainerInfo | null | undefined;
+    for (let i = 0; c === undefined; i++) {
+      try {
+        c = await this.docker.inspectContainer(containerId);
+      } catch {
+        if (i >= PIN_RETRIES_MS.length)
+          throw new ProxySetupError("could not look up the container's address");
+        await new Promise((r) => setTimeout(r, PIN_RETRIES_MS[i]));
+      }
+    }
     if (c && !c.running) return h.gateway.setAllowedClients([]);
     const ip = c?.networks?.[h.networkId];
     if (!ip) throw new ProxySetupError("the container has no address on the run's network");

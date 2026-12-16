@@ -12,8 +12,9 @@
  *    anycast addresses are shared by much of the public web. The connection goes to the checked address, never to a
  *    name resolved again (no DNS rebinding window). In upstream mode the upstream proxy's own address is checked too.
  *  - Limits: concurrent client connections and, separately, concurrent destination connections (503 past the cap);
- *    an idle timeout on both sides; a lookup that takes over 5 s counts as unresolvable. The host's own addresses
- *    (`localAddresses`) are refused too. A plain-HTTP Upgrade gets 501; a destination's 1xx or malformed status, 502.
+ *    an idle timeout on both sides; a lookup (c-ares, never getaddrinfo) that takes over 5 s counts as
+ *    unresolvable. The host's own addresses (`localAddresses`) are refused too. A plain-HTTP Upgrade gets 501; a
+ *    destination's 1xx or malformed status, 502.
  *  - Logs: counts only, at close. Never a URL, a host or a credential.
  */
 import { timingSafeEqual } from 'node:crypto';
@@ -94,8 +95,36 @@ const HOP_BY_HOP = new Set([
   'upgrade',
 ]);
 
-const defaultLookup: LookupFn = async (host) =>
-  (await dns.lookup(host, { all: true, verbatim: true })).map((a) => a.address);
+/** What `resolverLookup` needs of a resolver: a `dns.promises.Resolver`. */
+export interface DnsResolver {
+  resolve4(host: string): Promise<string[]>;
+  resolve6(host: string): Promise<string[]>;
+}
+
+/**
+ * All A and AAAA addresses of a name, IPv4 first, asked of DNS through c-ares (`dns.Resolver`), never `dns.lookup`.
+ * getaddrinfo runs on libuv's shared thread pool (4 threads) and is not cancelled by our timeout: a run asking for
+ * names whose servers never answer would hold those threads, stalling every other run's lookups and the runner's own
+ * file and DNS work. c-ares holds no thread. It also reads only DNS names: `3405803781` or `0xCB007105` are not
+ * taken for an IPv4 address, as getaddrinfo would.
+ * @internal exported for tests
+ */
+export function resolverLookup(r: DnsResolver): LookupFn {
+  return async (host) => {
+    const [a, aaaa] = await Promise.allSettled([r.resolve4(host), r.resolve6(host)]);
+    const ips = [
+      ...(a.status === 'fulfilled' ? a.value : []),
+      ...(aaaa.status === 'fulfilled' ? aaaa.value : []),
+    ];
+    if (!ips.length) throw new Error('unresolvable');
+    return ips;
+  };
+}
+
+let sharedLookup: LookupFn | null = null;
+/** One resolver for every gateway; it gives up on its own (2 s, 2 tries) as well as at `dnsTimeoutMs`. */
+const defaultLookup: LookupFn = (host) =>
+  (sharedLookup ??= resolverLookup(new dns.Resolver({ timeout: 2_000, tries: 2 })))(host);
 
 class Refused extends Error {}
 class Full extends Error {}
@@ -313,6 +342,13 @@ export class ProxyGateway {
     }
     headers.host = url.host;
     headers.connection = 'close';
+    // a chunked body arrives de-chunked: frame it again. Node chunks a body on its own only for methods that
+    // usually carry one; a GET, DELETE or OPTIONS body would otherwise go out with no length at all.
+    if (
+      req.headers['transfer-encoding'] !== undefined &&
+      req.headers['content-length'] === undefined
+    )
+      headers['transfer-encoding'] = 'chunked';
     const out = http.request({
       method: req.method,
       path: `${url.pathname}${url.search}`,
