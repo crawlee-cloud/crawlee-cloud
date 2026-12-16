@@ -510,3 +510,178 @@ describe('ProxyGateway upstream mode', () => {
     expect(status(await get(port, 'http://proxy-status.invalid/'))).toBe(200);
   });
 });
+
+// ── review fix round 1: the probes, as tests ──
+
+/** A raw destination on 127.0.0.1 that runs `onData` with the first bytes of each connection. */
+async function rawTarget(
+  onData: (s: net.Socket) => void
+): Promise<{ port: number; open: () => number }> {
+  let open = 0;
+  const s = net.createServer((c) => {
+    open++;
+    c.on('close', () => open--);
+    c.on('error', () => c.destroy());
+    c.once('data', () => onData(c));
+  });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  closers.push(() => {
+    return new Promise<void>((r) => s.close(() => r()));
+  });
+  return { port: (s.address() as net.AddressInfo).port, open: () => open };
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const untilTrue = async (f: () => boolean, ms = 3000) => {
+  const end = Date.now() + ms;
+  while (!f()) {
+    if (Date.now() > end) return false;
+    await sleep(10);
+  }
+  return true;
+};
+
+describe('ProxyGateway: the review probes', () => {
+  it.each(['099', '000', '101', '100'])(
+    'C1: a destination status line of %s gets 502 and the gateway stays up',
+    async (code) => {
+      const d = await rawTarget((c) => c.end(`HTTP/1.1 ${code} X\r\nContent-Length: 0\r\n\r\n`));
+      const { port } = await gateway();
+      expect(status(await get(port, `http://site.example:${d.port}/`))).toBe(502);
+      expect(status(await get(port, 'http://proxy-status.invalid/'))).toBe(200);
+    }
+  );
+
+  it('C1: has an error listener on its servers', async () => {
+    const { gw } = await gateway();
+    const servers = gw as unknown as { server: http.Server; statusServer: http.Server };
+    expect(servers.server.listenerCount('error')).toBeGreaterThan(0);
+    expect(servers.statusServer.listenerCount('error')).toBeGreaterThan(0);
+  });
+
+  it('M9: refuses an Upgrade over plain HTTP with 501', async () => {
+    const tp = await target();
+    const { port } = await gateway();
+    const r = await raw(
+      port,
+      `GET http://site.example:${tp}/ HTTP/1.1\r\nHost: x\r\nProxy-Authorization: ${auth()}\r\n` +
+        'Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+      /\r\n\r\n/
+    );
+    expect(status(r)).toBe(501);
+  });
+
+  it('I1: destination sockets close with their client, and count against the cap (40 aborts, cap 4)', async () => {
+    const d = await rawTarget((c) => {
+      c.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n');
+      c.write('400\r\n' + 'x'.repeat(1024) + '\r\n');
+      const t = setInterval(() => c.write('1\r\ny\r\n'), 200);
+      c.on('close', () => clearInterval(t));
+    });
+    const { gw, port } = await gateway({ maxConnections: 4 });
+    for (let i = 0; i < 40; i++) {
+      await new Promise<void>((resolve) => {
+        const req = http.request({
+          host: '127.0.0.1',
+          port,
+          path: `http://site.example:${d.port}/`,
+          headers: { 'proxy-authorization': auth() },
+          agent: false,
+        });
+        req.on('response', (res) =>
+          res.once('data', () => {
+            req.destroy();
+            resolve();
+          })
+        );
+        req.on('error', () => resolve());
+        req.end();
+      });
+    }
+    expect(await untilTrue(() => d.open() === 0)).toBe(true);
+    expect((gw as unknown as { outbound: number }).outbound).toBe(0);
+    expect((gw as unknown as { sockets: Set<unknown> }).sockets.size).toBe(0);
+  });
+
+  it('I1: a destination that stays silent is closed at the idle timeout', async () => {
+    const d = await rawTarget(() => {});
+    const { port } = await gateway({ idleTimeoutMs: 300 });
+    const t0 = Date.now();
+    await get(port, `http://site.example:${d.port}/`);
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(await untilTrue(() => d.open() === 0)).toBe(true);
+  });
+
+  it('I1: the idle timeout holds for a second request on a kept-alive connection', async () => {
+    const d = await rawTarget(() => {});
+    const { port } = await gateway({ idleTimeoutMs: 300 });
+    const s = net.connect(port, '127.0.0.1');
+    let n = 0;
+    const closed = new Promise<boolean>((resolve) => {
+      s.on('close', () => resolve(true));
+      setTimeout(() => resolve(false), 2500);
+    });
+    s.on('data', () => {
+      if (n++ === 0)
+        s.write(
+          `GET http://site.example:${d.port}/ HTTP/1.1\r\nHost: d\r\nProxy-Authorization: ${auth()}\r\n\r\n`
+        );
+    });
+    s.on('error', () => {});
+    s.write(
+      `GET http://proxy-status.invalid/ HTTP/1.1\r\nHost: x\r\nProxy-Authorization: ${auth()}\r\n\r\n`
+    );
+    expect(await closed).toBe(true);
+    s.destroy();
+  });
+
+  it('I1: refuses a new destination socket over the cap with 503', async () => {
+    const { gw, port } = await gateway({ maxConnections: 4 });
+    (gw as unknown as { outbound: number }).outbound = 4;
+    expect(status(await get(port, 'http://site.example:1/'))).toBe(503);
+    expect(status(await connect(port, 'site.example:1'))).toBe(503);
+    (gw as unknown as { outbound: number }).outbound = 0;
+  });
+
+  it('M1: a destination that closes mid-body closes the client too', async () => {
+    const d = await rawTarget((c) => {
+      c.write('HTTP/1.1 200 X\r\nContent-Length: 1000\r\n\r\nabc');
+      setTimeout(() => c.destroy(), 50);
+    });
+    const { port } = await gateway();
+    const t0 = Date.now();
+    const r = await get(port, `http://site.example:${d.port}/`);
+    expect(status(r)).toBe(200);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it("I2: refuses the host's own addresses", async () => {
+    const tp = await target();
+    const { port } = await gateway({ localAddresses: () => ['127.0.0.1'] });
+    expect(status(await get(port, `http://site.example:${tp}/`))).toBe(403);
+    expect(status(await connect(port, `127.0.0.1:${tp}`))).toBe(403);
+  });
+
+  it('M2: a lookup that does not answer gets 502 after the DNS timeout', async () => {
+    const { port } = await gateway({
+      lookup: () => new Promise<string[]>(() => {}),
+      dnsTimeoutMs: 100,
+    });
+    const t0 = Date.now();
+    expect(status(await get(port, 'http://slow.example/'))).toBe(502);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it('M3: tries every checked address in order', async () => {
+    const tp = await target();
+    const { port } = await gateway({
+      lookup: async () => ['::1', '127.0.0.1'],
+      isRefused: (ip) => ip !== '127.0.0.1' && ip !== '::1',
+    });
+    expect(status(await get(port, `http://dual.example:${tp}/`))).toBe(200);
+  });
+
+  it('M4: a session holds only what the SDK allows', () => {
+    expect(parseProxyUsername('session-a-country-ru')).toBeNull();
+    expect(parseProxyUsername('session-a.b~c_d')).toEqual({ session: 'a.b~c_d' });
+  });
+});

@@ -8,7 +8,7 @@ export interface ProxyUsername {
   country?: string;
 }
 
-export const SESSION_RE = /^[\w.~-]{1,50}$/;
+export const SESSION_RE = /^[\w.~]{1,50}$/;
 export const COUNTRY_RE = /^[A-Za-z]{2}$/;
 
 /** Returns null when a session or country is malformed. */

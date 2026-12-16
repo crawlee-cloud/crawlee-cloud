@@ -11,6 +11,9 @@
  *    multicast or reserved. The control plane is refused by its host name only: it sits behind a CDN, and its
  *    anycast addresses are shared by much of the public web. The connection goes to the checked address, never to a
  *    name resolved again (no DNS rebinding window). In upstream mode the upstream proxy's own address is checked too.
+ *  - Limits: concurrent client connections and, separately, concurrent destination connections (503 past the cap);
+ *    an idle timeout on both sides; a lookup that takes over 5 s counts as unresolvable. The host's own addresses
+ *    (`localAddresses`) are refused too. A plain-HTTP Upgrade gets 501; a destination's 1xx or malformed status, 502.
  *  - Logs: counts only, at close. Never a URL, a host or a credential.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -48,7 +51,7 @@ export interface GatewayOptions {
   upstreams?: readonly URL[];
   /** The control plane's host name, refused as a destination (by name only, never by its addresses). */
   controlPlaneHost?: string;
-  /** Concurrent client connections. Default 256. */
+  /** Concurrent client connections, and separately concurrent destination connections. Default 256. */
   maxConnections?: number;
   /** Default 15 s. */
   connectTimeoutMs?: number;
@@ -56,6 +59,13 @@ export interface GatewayOptions {
   idleTimeoutMs?: number;
   /** All addresses of a name. Default: the system resolver. */
   lookup?: LookupFn;
+  /** A lookup that has not answered by then counts as unresolvable. Default 5 s. */
+  dnsTimeoutMs?: number;
+  /**
+   * Addresses of the machine itself (its interfaces, the Docker bridges, the run network's gateway), refused as
+   * destinations on top of the fixed ranges. Called on every check; the caller caches.
+   */
+  localAddresses?: () => Iterable<string>;
   /** Tests only: which addresses are refused. Default `isRefusedAddress`. */
   isRefused?: (ip: string) => boolean;
   log?: (msg: string) => void;
@@ -87,6 +97,11 @@ const defaultLookup: LookupFn = async (host) =>
   (await dns.lookup(host, { all: true, verbatim: true })).map((a) => a.address);
 
 class Refused extends Error {}
+class Full extends Error {}
+
+/** A status line the gateway passes on: a final response. 1xx (101 included) and malformed codes get 502. */
+const passableStatus = (code: number | undefined): code is number =>
+  Number.isInteger(code) && (code as number) >= 200 && (code as number) <= 999;
 
 export class ProxyGateway {
   readonly stats: GatewayStats = {
@@ -101,6 +116,8 @@ export class ProxyGateway {
   private readonly server: http.Server;
   private readonly statusServer: http.Server;
   private readonly sockets = new Set<Duplex>();
+  /** Destination connections open or being opened, capped at maxConnections. */
+  private outbound = 0;
   private allowed: Set<string> | null = null;
   private allowedNet: { list: net.BlockList; except: Set<string> } | null = null;
   private readonly passDigest: Buffer;
@@ -124,11 +141,24 @@ export class ProxyGateway {
     this.server = http.createServer();
     this.server.maxConnections = o.maxConnections ?? 256;
     this.server.on('connection', (s: net.Socket) => this.onConnection(s));
-    this.server.on('request', (req, res) => void this.onRequest(req, res));
-    this.server.on('connect', (req, s, head) => void this.onConnect(req, s, head));
+    this.server.on('request', (req: http.IncomingMessage, res: http.ServerResponse) =>
+      this.onRequest(req, res).catch(() => {
+        this.stats.failed++;
+        res.destroy();
+      })
+    );
+    this.server.on('connect', (req: http.IncomingMessage, s: Duplex, head: Buffer) =>
+      this.onConnect(req, s, head).catch(() => {
+        this.stats.failed++;
+        s.destroy();
+      })
+    );
     this.server.on('clientError', (_e, s: Duplex) => s.destroy());
+    // last resort: no gateway error may take the runner down (a listen error still rejects start())
+    this.server.on('error', () => this.stats.failed++);
     this.statusServer = http.createServer((_req, res) => this.sendStatus(res));
     this.statusServer.on('clientError', (_e, s: Duplex) => s.destroy());
+    this.statusServer.on('error', () => this.stats.failed++);
   }
 
   async start(): Promise<{ host: string; port: number }> {
@@ -207,8 +237,13 @@ export class ProxyGateway {
       s.destroy();
       return;
     }
-    s.setTimeout(this.o.idleTimeoutMs ?? 300_000, () => s.destroy());
+    s.on('timeout', () => s.destroy());
+    s.setTimeout(this.idleMs);
     this.track(s);
+  }
+
+  private get idleMs(): number {
+    return this.o.idleTimeoutMs ?? 300_000;
   }
 
   private authorized(header: string | undefined): ProxyUsername | 'auth' | 'bad_user' {
@@ -229,6 +264,10 @@ export class ProxyGateway {
   }
 
   private async onRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    // node clears a kept-alive socket's timeout when the next request starts; arm it again for this one
+    req.socket.setTimeout(this.idleMs);
+    req.on('error', () => res.destroy());
+    res.on('error', () => res.destroy());
     const who = this.authorized(req.headers['proxy-authorization']);
     if (who === 'auth') {
       this.stats.authFailed++;
@@ -245,6 +284,8 @@ export class ProxyGateway {
     const host = normalizeHost(url.hostname);
     if (host === STATUS_HOST) return void this.sendStatus(res);
     if (who === 'bad_user') return void this.plain(res, 400);
+    // protocol switches are not proxied over plain HTTP (a WebSocket goes through CONNECT)
+    if (req.headers.upgrade !== undefined) return void this.plain(res, 501);
     this.stats.requests++;
     const port = url.port ? Number(url.port) : 80;
     let sock: net.Socket;
@@ -253,7 +294,12 @@ export class ProxyGateway {
     } catch (e) {
       return void this.fail(res, e);
     }
+    if (res.destroyed) return void sock.destroy();
     this.track(sock);
+    sock.on('timeout', () => sock.destroy());
+    sock.setTimeout(this.idleMs);
+    // the client went away (or the response is done): the destination goes too
+    res.once('close', () => sock.destroy());
     const headers: http.OutgoingHttpHeaders = {};
     const named = new Set(
       String(req.headers.connection ?? '')
@@ -275,12 +321,28 @@ export class ProxyGateway {
     // a tunnel comes back paused, holding any bytes read past the handshake; let it flow once the parser is on it
     out.once('socket', (s) => setImmediate(() => s.resume()));
     out.on('response', (up) => {
-      const h: http.OutgoingHttpHeaders = {};
-      for (const [k, v] of Object.entries(up.headers)) {
-        if (!HOP_BY_HOP.has(k) && k !== 'connection' && v !== undefined) h[k] = v;
+      up.on('error', () => res.destroy());
+      // the destination closed mid-body: the client must not wait for the rest
+      up.once('close', () => {
+        if (!up.complete) res.destroy();
+      });
+      try {
+        if (!passableStatus(up.statusCode)) {
+          this.stats.failed++;
+          sock.destroy();
+          return void this.plain(res, 502);
+        }
+        const h: http.OutgoingHttpHeaders = {};
+        for (const [k, v] of Object.entries(up.headers)) {
+          if (!HOP_BY_HOP.has(k) && k !== 'connection' && v !== undefined) h[k] = v;
+        }
+        res.writeHead(up.statusCode, h);
+        up.pipe(res);
+      } catch {
+        this.stats.failed++;
+        sock.destroy();
+        res.destroy();
       }
-      res.writeHead(up.statusCode ?? 502, h);
-      up.pipe(res);
     });
     out.on('error', () => {
       this.stats.failed++;
@@ -322,12 +384,13 @@ export class ProxyGateway {
         this.stats.refused++;
         return reply(403, 'Forbidden');
       }
+      if (e instanceof Full) return reply(503, 'Service Unavailable');
       this.stats.failed++;
       return reply(502, 'Bad Gateway');
     }
     if (client.destroyed) return void up.destroy();
     this.track(up);
-    up.setTimeout(this.o.idleTimeoutMs ?? 300_000, () => up.destroy());
+    up.setTimeout(this.idleMs, () => up.destroy());
     client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head.length) up.write(head);
     up.pipe(client);
@@ -345,56 +408,104 @@ export class ProxyGateway {
 
   private fail(res: http.ServerResponse, e: unknown): void {
     if (e instanceof Refused) return this.plain(res, 403);
+    if (e instanceof Full) return this.plain(res, 503);
     this.stats.failed++;
     this.plain(res, 502);
+  }
+
+  /** Refused by range, or one of this machine's own addresses. */
+  private blocked(ip: string): boolean {
+    if (this.refused(ip)) return true;
+    const own = this.o.localAddresses?.();
+    if (!own) return false;
+    const plain = plainAddress(ip);
+    for (const a of own) if (plainAddress(a) === plain) return true;
+    return false;
+  }
+
+  /** All addresses of a name, or [] when it cannot be resolved in time. */
+  private async resolve(host: string): Promise<string[]> {
+    if (ipKind(host) !== 0) return [host];
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<string[]>((resolve) => {
+      timer = setTimeout(() => resolve([]), this.o.dnsTimeoutMs ?? 5_000);
+    });
+    try {
+      return await Promise.race([this.lookup(host), late]);
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** The checked addresses of a destination, or Refused. Empty when it cannot be resolved here. */
   private async resolveChecked(host: string): Promise<string[]> {
     if (host === STATUS_HOST) throw new Refused();
     if (this.cpHost && host === this.cpHost) throw new Refused();
-    let ips: string[];
-    if (ipKind(host) !== 0) ips = [host];
-    else {
-      try {
-        ips = await this.lookup(host);
-      } catch {
-        return [];
-      }
-    }
-    if (ips.length === 0) return [];
+    const ips = await this.resolve(host);
     for (const ip of ips) {
-      if (this.refused(ip)) throw new Refused();
+      if (this.blocked(ip)) throw new Refused();
     }
     return ips;
   }
 
-  /** A connected socket to the destination: direct, or through an upstream. */
+  /** A connected socket to the destination: direct, or through an upstream. Counts against the cap until closed. */
   private async open(t: TunnelTarget, who: ProxyUsername): Promise<net.Socket> {
     if (this.closed) throw new UpstreamError('closed');
+    if (this.outbound >= (this.o.maxConnections ?? 256)) throw new Full();
+    this.outbound++;
+    let sock: net.Socket;
+    try {
+      sock = await this.openUncounted(t, who);
+    } catch (e) {
+      this.outbound--;
+      throw e;
+    }
+    let counted = true;
+    const release = () => {
+      if (counted) this.outbound--;
+      counted = false;
+    };
+    if (sock.destroyed) release();
+    else sock.once('close', release);
+    return sock;
+  }
+
+  private async openUncounted(t: TunnelTarget, who: ProxyUsername): Promise<net.Socket> {
     const ips = await this.resolveChecked(t.host);
-    const timeout = this.o.connectTimeoutMs ?? 15_000;
+    const deadline = Date.now() + (this.o.connectTimeoutMs ?? 15_000);
     if (!this.picker) {
-      const ip = ips[0];
-      if (!ip) throw new UpstreamError('unresolvable');
-      return connectDirect(ip, t.port, timeout);
+      if (!ips.length) throw new UpstreamError('unresolvable');
+      // every checked address, in order, until one answers
+      return firstOf(ips, (ip) => connectDirect(ip, t.port, deadline - Date.now()));
     }
     // the upstream resolves the destination itself; it was still checked here when it resolved
     const upstream = this.picker.pick(who.session);
-    const upHost = normalizeHost(upstream.hostname);
-    let upIps: string[];
-    try {
-      upIps = ipKind(upHost) !== 0 ? [upHost] : await this.lookup(upHost);
-    } catch {
-      throw new UpstreamError('upstream unresolvable');
-    }
-    const upIp = upIps[0];
-    if (!upIp || upIps.some((ip) => this.refused(ip))) throw new UpstreamError('upstream refused');
-    return openUpstreamTunnel(upstream, upIp, t, who, timeout);
+    const upIps = await this.resolve(normalizeHost(upstream.hostname));
+    if (!upIps.length) throw new UpstreamError('upstream unresolvable');
+    if (upIps.some((ip) => this.blocked(ip))) throw new UpstreamError('upstream refused');
+    return firstOf(upIps, (ip) =>
+      openUpstreamTunnel(upstream, ip, t, who, Math.max(1, deadline - Date.now()))
+    );
   }
 }
 
+/** The first of `items` for which `f` succeeds, tried in order; the last error when none does. */
+async function firstOf<T, R>(items: readonly T[], f: (x: T) => Promise<R>): Promise<R> {
+  let last: unknown = new UpstreamError('unresolvable');
+  for (const x of items) {
+    try {
+      return await f(x);
+    } catch (e) {
+      last = e;
+    }
+  }
+  throw last;
+}
+
 function connectDirect(ip: string, port: number, timeoutMs: number): Promise<net.Socket> {
+  if (timeoutMs <= 0) return Promise.reject(new UpstreamError('connect timeout'));
   return new Promise((resolve, reject) => {
     const s = net.connect({ host: ip, port });
     const timer = setTimeout(() => {
