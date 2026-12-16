@@ -8,8 +8,9 @@
  *  - Auth: Basic, any username, this run's random password (compared in constant time). Failures get 407.
  *  - `proxy-status.invalid` is answered here, for plain requests and for CONNECT, and never forwarded.
  *  - Destinations are resolved here and refused when any address is loopback, private, link-local, ULA, metadata,
- *    multicast or reserved, or is the control plane's. The connection goes to the checked address, never to a name
- *    resolved again (no DNS rebinding window). In upstream mode the upstream proxy's own address is checked too.
+ *    multicast or reserved. The control plane is refused by its host name only: it sits behind a CDN, and its
+ *    anycast addresses are shared by much of the public web. The connection goes to the checked address, never to a
+ *    name resolved again (no DNS rebinding window). In upstream mode the upstream proxy's own address is checked too.
  *  - Logs: counts only, at close. Never a URL, a host or a credential.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -45,7 +46,7 @@ export interface GatewayOptions {
   mode: 'direct' | 'upstream';
   /** Parsed, already accepted by `checkJobSpecProxy`. Required in upstream mode. */
   upstreams?: readonly URL[];
-  /** The control plane's host name, refused as a destination along with its addresses. */
+  /** The control plane's host name, refused as a destination (by name only, never by its addresses). */
   controlPlaneHost?: string;
   /** Concurrent client connections. Default 256. */
   maxConnections?: number;
@@ -107,7 +108,6 @@ export class ProxyGateway {
   private readonly lookup: LookupFn;
   private readonly refused: (ip: string) => boolean;
   private readonly cpHost: string | null;
-  private cpIps = new Set<string>();
   private closed = false;
   private addr: { host: string; port: number } | null = null;
 
@@ -131,15 +131,7 @@ export class ProxyGateway {
     this.statusServer.on('clientError', (_e, s: Duplex) => s.destroy());
   }
 
-  /** Listens, and resolves the control plane's addresses (best effort: its name is refused anyway). */
   async start(): Promise<{ host: string; port: number }> {
-    if (this.cpHost && ipKind(this.cpHost) === 0) {
-      try {
-        this.cpIps = new Set((await this.lookup(this.cpHost)).map(plainAddress));
-      } catch {
-        // unresolvable now: the name is still refused
-      }
-    } else if (this.cpHost) this.cpIps.add(plainAddress(this.cpHost));
     await new Promise<void>((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen({ host: this.o.host, port: this.o.port ?? 0, exclusive: true }, () => {
@@ -372,7 +364,7 @@ export class ProxyGateway {
     }
     if (ips.length === 0) return [];
     for (const ip of ips) {
-      if (this.refused(ip) || this.cpIps.has(plainAddress(ip))) throw new Refused();
+      if (this.refused(ip)) throw new Refused();
     }
     return ips;
   }

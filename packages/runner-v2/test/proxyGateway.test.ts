@@ -260,7 +260,6 @@ describe('ProxyGateway direct mode', () => {
     ['a name resolving to a private address', 'rebind.example'],
     ['a name with one bad address among good ones', 'mixed.example'],
     ['the control-plane host', 'cp.example'],
-    ['the control-plane address', '8.8.4.4'],
     ['the control-plane host with a trailing dot', 'CP.example.'],
     ['IPv6 loopback', '[::1]'],
     ['an IPv4-mapped private address', '[::ffff:192.168.0.1]'],
@@ -271,11 +270,21 @@ describe('ProxyGateway direct mode', () => {
     expect(gw.stats.refused).toBe(2);
   });
 
-  it('refuses the control plane by address, too', async () => {
+  it('refuses the control plane by name only: another name on its (CDN) address is allowed', async () => {
     const tp = await target();
     const { port } = await gateway({ controlPlaneHost: 'api.example' });
+    expect(status(await get(port, `http://api.example:${tp}/`))).toBe(403);
+    expect(status(await connect(port, `api.example:${tp}`))).toBe(403);
     // site.example resolves to the same address as api.example
-    expect(status(await get(port, `http://site.example:${tp}/`))).toBe(403);
+    expect(status(await get(port, `http://site.example:${tp}/`))).toBe(200);
+    expect(
+      await connect(
+        port,
+        `site.example:${tp}`,
+        auth(),
+        'GET /t HTTP/1.1\r\nHost: site.example\r\nConnection: close\r\n\r\n'
+      )
+    ).toMatch(/^HTTP\/1\.1 200 Connection Established/);
   });
 
   it('answers 502 when the destination cannot be resolved or reached', async () => {
