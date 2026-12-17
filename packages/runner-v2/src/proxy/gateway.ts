@@ -35,7 +35,7 @@ import {
   UpstreamPicker,
   type TunnelTarget,
 } from './upstream.js';
-import { APIFY_STATUS_DOWN, fetchApifyStatus } from './apify.js';
+import { APIFY_STATUS_DOWN, APIFY_STATUS_HOST, fetchApifyStatus } from './apify.js';
 import {
   parseApifyUsername,
   parseBasicAuth,
@@ -391,7 +391,8 @@ export class ProxyGateway {
     }
     if (url.protocol !== 'http:' || url.username || url.password) return void this.plain(res, 400);
     const host = normalizeHost(url.hostname);
-    if (host === STATUS_HOST)
+    // apify mode: Apify's own status host is answered here too, filtered, never forwarded with the customer password
+    if (host === STATUS_HOST || (this.apify && host === APIFY_STATUS_HOST))
       return void (await this.sendStatus(res, who === 'bad_user' ? undefined : who.apify));
     if (who === 'bad_user') return void this.plain(res, 400);
     // protocol switches are not proxied over plain HTTP (a WebSocket goes through CONNECT)
@@ -572,6 +573,7 @@ export class ProxyGateway {
   /** The checked addresses of a destination, or Refused. Empty when it cannot be resolved here. */
   private async resolveChecked(host: string): Promise<string[]> {
     if (host === STATUS_HOST) throw new Refused();
+    if (this.apify && host === APIFY_STATUS_HOST) throw new Refused();
     if (this.cpHost && host === this.cpHost) throw new Refused();
     const ips = await this.resolve(host);
     for (const ip of ips) {
@@ -614,7 +616,13 @@ export class ProxyGateway {
       const user = who.apify;
       if (user === undefined) throw new UpstreamError('no username');
       if (!ips.length) throw new UpstreamError('unresolvable');
-      const upIps = await this.resolve(normalizeHost(a.hostname));
+      const upHost = normalizeHost(a.hostname);
+      const upIps = await this.resolve(upHost);
+      // Apify's status host under another name or as a bare address: refused like the name itself
+      const statusIps =
+        upHost === APIFY_STATUS_HOST ? upIps : await this.resolve(APIFY_STATUS_HOST);
+      const statusKeys = new Set(statusIps.map(addressKey));
+      if (ips.some((ip) => statusKeys.has(addressKey(ip)))) throw new Refused();
       if (!upIps.length) throw new UpstreamError('upstream unresolvable');
       if (!a.allowLocalUpstream && upIps.some((ip) => this.blocked(ip)))
         throw new UpstreamError('upstream refused');

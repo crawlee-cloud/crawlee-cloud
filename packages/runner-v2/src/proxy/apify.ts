@@ -7,7 +7,12 @@ import http from 'node:http';
 import type { Duplex } from 'node:stream';
 
 /** The page the Apify SDK asks for (through the proxy) before it trusts a proxy configuration. */
-export const APIFY_STATUS_URL = 'http://proxy.apify.com/?format=json';
+/**
+ * Apify's own status host. Asked through the customer's account it answers with account fields, so in apify mode the
+ * gateway never forwards anything to it: a plain request gets the filtered status, anything else is refused.
+ */
+export const APIFY_STATUS_HOST = 'proxy.apify.com';
+export const APIFY_STATUS_URL = `http://${APIFY_STATUS_HOST}/?format=json`;
 /** What the Actor is told when the upstream cannot be reached. */
 export const APIFY_STATUS_DOWN =
   '{"connected":false,"connectionError":"Apify Proxy is not reachable from the runner"}';

@@ -837,6 +837,70 @@ describe('ProxyGateway apify mode', () => {
     }
   );
 
+  describe("Apify's real status host", () => {
+    const LEAKY = JSON.stringify({
+      connected: true,
+      connectionError: null,
+      isManInTheMiddle: false,
+      userId: 'u123',
+      username: 'auto',
+    });
+    // as in production: proxy.apify.com resolves (here to an address of its own, apart from the sites)
+    const real = (upPort: number) =>
+      apifyGateway(upPort, {
+        isRefused: (ip: string) => ip !== '127.0.0.2' && isRefused(ip),
+        lookup: async (h: string) =>
+          h === 'proxy.apify.com' || h === 'alias.example' ? ['127.0.0.2'] : lookup(h),
+      });
+
+    it('a plain request to it gets the filtered status, never the upstream answer as-is', async () => {
+      const up = await fakeApify({ statusBody: LEAKY });
+      const { port } = await real(up.port);
+      const r = await get(port, 'http://proxy.apify.com/?format=json', auth('auto'));
+      expect(status(r)).toBe(200);
+      expect(JSON.parse(r.slice(r.indexOf('{')))).toEqual({
+        connected: true,
+        connectionError: null,
+        isManInTheMiddle: false,
+      });
+      expect(r).not.toContain('u123');
+      expect(up.forwards).toEqual([]);
+    });
+
+    it.each([
+      ['by name', 'proxy.apify.com:80'],
+      ['by name, another port', 'proxy.apify.com:8000'],
+      ['by another name for its address', 'alias.example:80'],
+      ['by its address', '127.0.0.2:80'],
+    ])(
+      'a CONNECT to it is refused (%s), never tunnelled with the customer password',
+      async (_n, t) => {
+        const up = await fakeApify({ statusBody: LEAKY });
+        const { port } = await real(up.port);
+        expect(status(await connect(port, t, auth('auto')))).toBe(403);
+        expect(up.connects).toEqual([]);
+      }
+    );
+
+    it('a CONNECT to its IPv6 address written another way is refused', async () => {
+      const up = await fakeApify({ statusBody: LEAKY });
+      const { port } = await apifyGateway(up.port, {
+        isRefused: (ip: string) => !ip.startsWith('2001:') && isRefused(ip),
+        lookup: async (h: string) => (h === 'proxy.apify.com' ? ['2001:db8::7'] : lookup(h)),
+      });
+      expect(status(await connect(port, '[2001:0db8:0:0::0007]:80', auth('auto')))).toBe(403);
+      expect(up.connects).toEqual([]);
+    });
+
+    it('a plain request to another name for its address is refused', async () => {
+      const up = await fakeApify({ statusBody: LEAKY });
+      const { port } = await real(up.port);
+      expect(status(await get(port, 'http://alias.example/?format=json', auth('auto')))).toBe(403);
+      expect(up.forwards).toEqual([]);
+      expect(up.plain).toEqual([]);
+    });
+  });
+
   it("answers the status host inside a CONNECT tunnel, with the CONNECT's username", async () => {
     const up = await fakeApify();
     const { port } = await apifyGateway(up.port);
