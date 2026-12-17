@@ -25,7 +25,7 @@ cd crawlee-cloud
 docker compose up -d --build
 ```
 
-> **Important:** The stock `docker-compose.yml` does **not** read a `.env` file — it hard-codes dev admin credentials (`ADMIN_EMAIL=admin@crawlee.cloud`, `ADMIN_PASSWORD=crawlee.cloud`), so that is the login for this flow. Setting `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env` applies to the non-Docker flow below and to `deploy/vps/docker-compose.prod.yml` (which does substitute `${ADMIN_EMAIL}`). Note that `.env.example` does not include `ADMIN_EMAIL`, `ADMIN_PASSWORD`, or `CORS_ORIGINS` — add these keys yourself where needed.
+> **Note:** The stock `docker-compose.yml` reads `.env` for substitution. `ADMIN_EMAIL` / `ADMIN_PASSWORD` default to the dev credentials (`admin@crawlee.cloud` / `crawlee.cloud`) when unset, so set them in `.env` to change the login for this flow. The same applies to `API_SECRET`. The MinIO and Postgres credentials are not read from `.env`: MinIO and Postgres apply them only when their data volume is first created, so changing them later would break existing volumes. Note that `.env.example` does not include `ADMIN_EMAIL`, `ADMIN_PASSWORD`, or `CORS_ORIGINS` — add these keys yourself where needed.
 
 This brings up the full stack — API (which also runs the cron scheduler), Runner, Dashboard, PostgreSQL, Redis, and MinIO (which creates the storage bucket on first start). Once running:
 
