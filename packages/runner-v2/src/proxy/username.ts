@@ -6,6 +6,8 @@
 export interface ProxyUsername {
   session?: string;
   country?: string;
+  /** Apify mode only: the whole username, already checked by `parseApifyUsername`. */
+  apify?: string;
 }
 
 export const SESSION_RE = /^[\w.~]{1,50}$/;
@@ -29,6 +31,36 @@ export function parseProxyUsername(user: string): ProxyUsername | null {
     }
   }
   return out;
+}
+
+const GROUP_RE = /^[\w.~]+(?:\+[\w.~]+)*$/;
+export const MAX_APIFY_USERNAME_LENGTH = 200;
+
+/**
+ * Apify mode: the username goes to the Apify Proxy as it is, so it is checked strictly for exactly what the SDK
+ * builds: `auto`, or `groups-A+B`, `session-<id>` and `country-<CC>` joined with commas, each at most once, with
+ * the character sets above. Returns the username when it is acceptable, null otherwise (the caller answers 407).
+ */
+export function parseApifyUsername(user: string): string | null {
+  if (!user || user.length > MAX_APIFY_USERNAME_LENGTH) return null;
+  if (user === 'auto') return user;
+  const seen = new Set<string>();
+  for (const part of user.split(',')) {
+    const dash = part.indexOf('-');
+    if (dash < 1) return null;
+    const key = part.slice(0, dash);
+    const value = part.slice(dash + 1);
+    if (seen.has(key)) return null;
+    seen.add(key);
+    if (key === 'session') {
+      if (!SESSION_RE.test(value)) return null;
+    } else if (key === 'country') {
+      if (!COUNTRY_RE.test(value)) return null;
+    } else if (key === 'groups') {
+      if (!GROUP_RE.test(value)) return null;
+    } else return null;
+  }
+  return user;
 }
 
 /** Splits a `Basic` Proxy-Authorization header; null when it is not one. */

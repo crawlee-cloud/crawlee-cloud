@@ -12,7 +12,7 @@ import {
   type GatewayOptions,
 } from '../src/proxy/gateway.js';
 import { fillPlaceholders, UpstreamPicker } from '../src/proxy/upstream.js';
-import { parseBasicAuth, parseProxyUsername } from '../src/proxy/username.js';
+import { parseApifyUsername, parseBasicAuth, parseProxyUsername } from '../src/proxy/username.js';
 
 const PASS = 'p'.repeat(43);
 const auth = (user = 'auto', pass = PASS) =>
@@ -537,6 +537,569 @@ describe('ProxyGateway upstream mode', () => {
   });
 });
 
+/**
+ * A fake Apify Proxy: an HTTP proxy that records the Basic credentials of every request (forward-proxy requests in
+ * `forwards`, its own status page in `plain`, CONNECTs in `connects`) and answers its status page.
+ * `drip` sends the status headers and then one byte every 100 ms; `huge` sends 100 KiB of status body.
+ */
+async function fakeApify(
+  o: { statusBody?: string; statusCode?: number; drip?: boolean; huge?: boolean } = {}
+): Promise<{
+  port: number;
+  connects: string[];
+  plain: { auth: string; url: string }[];
+  forwards: { auth: string; url: string }[];
+  live: () => number;
+  accepted: () => number;
+}> {
+  const connects: string[] = [];
+  const plain: { auth: string; url: string }[] = [];
+  const forwards: { auth: string; url: string }[] = [];
+  const open = new Set<net.Socket>();
+  let accepted = 0;
+  const dec = (h: unknown) => Buffer.from(String(h).replace('Basic ', ''), 'base64').toString();
+  const s = http.createServer((req, res) => {
+    const entry = { auth: dec(req.headers['proxy-authorization']), url: String(req.url) };
+    if (!entry.url.startsWith('http://proxy.apify.com/')) {
+      forwards.push(entry);
+      const u = new URL(entry.url);
+      const out = http.request(
+        {
+          host: u.hostname === 'site.example' ? '127.0.0.1' : u.hostname,
+          port: u.port,
+          path: u.pathname + u.search,
+          method: req.method,
+          headers: { host: u.host },
+        },
+        (r) => {
+          res.writeHead(r.statusCode ?? 502, r.headers);
+          r.pipe(res);
+        }
+      );
+      out.on('error', () => res.destroy());
+      req.pipe(out);
+      return;
+    }
+    plain.push(entry);
+    if (o.huge) {
+      const big = `{"connected":true,"connectionError":"${'x'.repeat(100 * 1024)}"}`;
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(big),
+      });
+      return void res.end(big);
+    }
+    if (o.drip) {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': 1_000_000 });
+      const t = setInterval(() => res.write(' '), 100);
+      res.on('close', () => clearInterval(t));
+      return;
+    }
+    const body =
+      o.statusBody ?? '{"connected":true,"connectionError":null,"isManInTheMiddle":false}';
+    res.writeHead(o.statusCode ?? 200, {
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(body);
+  });
+  s.on('connection', (c: net.Socket) => {
+    accepted++;
+    open.add(c);
+    c.on('close', () => open.delete(c));
+  });
+  s.on('connect', (req, sock: net.Socket, head) => {
+    connects.push(`${dec(req.headers['proxy-authorization'])} ${String(req.url).split(':')[0]}`);
+    const [h, p] = String(req.url).split(':');
+    const up = net.connect(Number(p), h === 'site.example' ? '127.0.0.1' : String(h), () => {
+      sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      up.write(head);
+      up.pipe(sock);
+      sock.pipe(up);
+    });
+    up.on('error', () => sock.destroy());
+    sock.on('error', () => up.destroy());
+  });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  closers.push(() => {
+    s.closeAllConnections();
+    return new Promise<void>((r) => s.close(() => r()));
+  });
+  return {
+    port: (s.address() as net.AddressInfo).port,
+    connects,
+    plain,
+    forwards,
+    live: () => open.size,
+    accepted: () => accepted,
+  };
+}
+
+const APIFY_PASS = 'fake-pw';
+const apifyGateway = (port: number, o: Partial<GatewayOptions> = {}) =>
+  gateway({
+    mode: 'apify',
+    apify: { password: APIFY_PASS, hostname: 'up.example', port },
+    ...o,
+  });
+
+describe('ProxyGateway apify mode', () => {
+  it('forwards plain HTTP through the upstream with the actor username and the customer password', async () => {
+    const tp = await target();
+    const up = await fakeApify();
+    const { port } = await apifyGateway(up.port);
+    const r = await get(
+      port,
+      `http://site.example:${tp}/x`,
+      auth('groups-RESIDENTIAL+SHADER,session-abc_1,country-DE')
+    );
+    expect(status(r)).toBe(200);
+    expect(r).toContain('"url":"/x"');
+    // the gateway's own password never reaches the upstream, nor the destination
+    expect(r).not.toContain(PASS);
+    // plain HTTP is an ordinary forward-proxy request to the upstream (absolute URI), not a tunnel
+    expect(up.connects).toEqual([]);
+    expect(up.forwards).toEqual([
+      {
+        auth: `groups-RESIDENTIAL+SHADER,session-abc_1,country-DE:${APIFY_PASS}`,
+        url: `http://site.example:${tp}/x`,
+      },
+    ]);
+  });
+
+  it('tunnels CONNECT through the upstream', async () => {
+    const tp = await target();
+    const up = await fakeApify();
+    const { port } = await apifyGateway(up.port);
+    const c = await connect(
+      port,
+      `site.example:${tp}`,
+      auth('auto'),
+      'GET /y HTTP/1.1\r\nHost: site.example\r\nConnection: close\r\n\r\n'
+    );
+    expect(c).toContain('"url":"/y"');
+    expect(up.connects).toEqual([`auto:${APIFY_PASS} site.example`]);
+  });
+
+  it('sends a password with / # ? % intact, over HTTP and CONNECT', async () => {
+    const tp = await target();
+    const up = await fakeApify();
+    const odd = 'p/w#x?y%41z!~';
+    const { port } = await apifyGateway(up.port, {
+      apify: { password: odd, hostname: 'up.example', port: up.port },
+    });
+    const user = 'groups-A+B,session-s1,country-DE';
+    expect(status(await get(port, `http://site.example:${tp}/`, auth(user)))).toBe(200);
+    const c = await connect(
+      port,
+      `site.example:${tp}`,
+      auth(user),
+      'GET /y HTTP/1.1\r\nHost: site.example\r\nConnection: close\r\n\r\n'
+    );
+    expect(c).toContain('"url":"/y"');
+    expect(up.forwards.map((f) => f.auth)).toEqual([`${user}:${odd}`]);
+    expect(up.connects).toEqual([`${user}:${odd} site.example`]);
+  });
+
+  it.each([
+    'auto',
+    'groups-A',
+    'groups-RESIDENTIAL+GOOGLE_SERP',
+    'session-abc123',
+    'country-US',
+    'country-us',
+    'groups-A+B,session-s.1~x,country-DE',
+    'session-x,country-DE',
+    'country-DE,session-x',
+    `session-${'a'.repeat(50)}`,
+  ])('passes the username %s through', async (user) => {
+    const tp = await target();
+    const up = await fakeApify();
+    const { port } = await apifyGateway(up.port);
+    const r = await get(port, `http://site.example:${tp}/`, auth(user));
+    expect(status(r)).toBe(200);
+    expect(up.forwards.map((f) => f.auth)).toEqual([`${user}:${APIFY_PASS}`]);
+  });
+
+  it.each([
+    '',
+    'bogus',
+    'auto,session-a',
+    'session-',
+    'session-a b',
+    'session-a:b',
+    'session-a@b',
+    `session-${'a'.repeat(51)}`,
+    'session-a,session-b',
+    'country-DEU',
+    'country-1',
+    'groups-',
+    'groups-A++B',
+    'groups-A+B C',
+    'groups-A,groups-B',
+    'groups-{x}',
+    'session-a\r\nX: y',
+    'proxy-x',
+    `groups-${'A'.repeat(300)}`,
+  ])('answers 407 for the username %j, before anything is forwarded', async (user) => {
+    const tp = await target();
+    const up = await fakeApify();
+    const { gw, port } = await apifyGateway(up.port);
+    expect(status(await get(port, `http://site.example:${tp}/`, auth(user)))).toBe(407);
+    expect(status(await connect(port, `site.example:${tp}`, auth(user)))).toBe(407);
+    expect(status(await get(port, 'http://proxy-status.invalid/', auth(user)))).toBe(407);
+    expect(up.connects).toEqual([]);
+    expect(up.plain).toEqual([]);
+    expect(gw.stats.requests).toBe(0);
+  });
+
+  it('answers 407 for a wrong gateway password, and never tries the customer password as one', async () => {
+    const tp = await target();
+    const up = await fakeApify();
+    const { port } = await apifyGateway(up.port);
+    expect(status(await get(port, `http://site.example:${tp}/`, auth('auto', APIFY_PASS)))).toBe(
+      407
+    );
+    expect(up.connects).toEqual([]);
+  });
+
+  it("answers the status host by fetching Apify's page through the upstream and returning it as-is", async () => {
+    const body =
+      '{"connected":false,"connectionError":"Invalid proxy password","isManInTheMiddle":false}';
+    const up = await fakeApify({ statusBody: body });
+    const { port, gw } = await apifyGateway(up.port);
+    const r = await get(
+      port,
+      'http://proxy-status.invalid/',
+      auth('groups-RESIDENTIAL,country-FR')
+    );
+    expect(status(r)).toBe(200);
+    expect(r.split('\r\n\r\n')[1]).toBe(body);
+    expect(r.toLowerCase()).toContain('content-type: application/json');
+    expect(up.plain).toEqual([
+      {
+        auth: `groups-RESIDENTIAL,country-FR:${APIFY_PASS}`,
+        url: 'http://proxy.apify.com/?format=json',
+      },
+    ]);
+    expect(up.connects).toEqual([]);
+    expect(gw.stats.status).toBe(1);
+    expect(r).not.toContain(STATUS_BODY);
+  });
+
+  it("shows Apify's own error text for a wrong password or group, as a failed status", async () => {
+    const up = await fakeApify({
+      statusCode: 407,
+      statusBody:
+        '{"connected":false,"connectionError":"Invalid password provided: User not found."}',
+    });
+    const { port } = await apifyGateway(up.port);
+    const r = await get(port, 'http://proxy-status.invalid/');
+    expect(status(r)).toBe(200);
+    expect(JSON.parse(r.slice(r.indexOf('{')))).toEqual({
+      connected: false,
+      connectionError: 'Invalid password provided: User not found.',
+      isManInTheMiddle: false,
+    });
+  });
+
+  it('returns only connected, connectionError and isManInTheMiddle from the status answer', async () => {
+    const up = await fakeApify({
+      statusBody: JSON.stringify({
+        connected: true,
+        connectionError: null,
+        isManInTheMiddle: false,
+        userId: 'u123',
+        username: 'auto',
+        passwordValid: true,
+        rejectUrl: 'https://x.example/reject',
+        clientIp: '203.0.113.9',
+      }),
+    });
+    const { port } = await apifyGateway(up.port);
+    const r = await get(port, 'http://proxy-status.invalid/');
+    const body = r.slice(r.indexOf('{'));
+    expect(JSON.parse(body)).toEqual({
+      connected: true,
+      connectionError: null,
+      isManInTheMiddle: false,
+    });
+    for (const leak of ['u123', 'userId', 'username', 'passwordValid', 'rejectUrl', '203.0.113'])
+      expect(r).not.toContain(leak);
+  });
+
+  it.each(['not json', '[1]', '{"x":1}'])(
+    'answers the failure shape for the status answer %s',
+    async (b) => {
+      const up = await fakeApify({ statusBody: b });
+      const { port } = await apifyGateway(up.port);
+      expect(await get(port, 'http://proxy-status.invalid/')).toContain('not reachable');
+    }
+  );
+
+  describe("Apify's real status host", () => {
+    const LEAKY = JSON.stringify({
+      connected: true,
+      connectionError: null,
+      isManInTheMiddle: false,
+      userId: 'u123',
+      username: 'auto',
+    });
+    // as in production: proxy.apify.com resolves (here to an address of its own, apart from the sites)
+    const real = (upPort: number) =>
+      apifyGateway(upPort, {
+        isRefused: (ip: string) => ip !== '127.0.0.2' && isRefused(ip),
+        lookup: async (h: string) =>
+          h === 'proxy.apify.com' || h === 'alias.example' ? ['127.0.0.2'] : lookup(h),
+      });
+
+    it('a plain request to it gets the filtered status, never the upstream answer as-is', async () => {
+      const up = await fakeApify({ statusBody: LEAKY });
+      const { port } = await real(up.port);
+      const r = await get(port, 'http://proxy.apify.com/?format=json', auth('auto'));
+      expect(status(r)).toBe(200);
+      expect(JSON.parse(r.slice(r.indexOf('{')))).toEqual({
+        connected: true,
+        connectionError: null,
+        isManInTheMiddle: false,
+      });
+      expect(r).not.toContain('u123');
+      expect(up.forwards).toEqual([]);
+    });
+
+    it.each([
+      ['by name', 'proxy.apify.com:80'],
+      ['by name, another port', 'proxy.apify.com:8000'],
+      ['by another name for its address', 'alias.example:80'],
+      ['by its address', '127.0.0.2:80'],
+    ])(
+      'a CONNECT to it is refused (%s), never tunnelled with the customer password',
+      async (_n, t) => {
+        const up = await fakeApify({ statusBody: LEAKY });
+        const { port } = await real(up.port);
+        expect(status(await connect(port, t, auth('auto')))).toBe(403);
+        expect(up.connects).toEqual([]);
+      }
+    );
+
+    it('a CONNECT to its IPv6 address written another way is refused', async () => {
+      const up = await fakeApify({ statusBody: LEAKY });
+      const { port } = await apifyGateway(up.port, {
+        isRefused: (ip: string) => !ip.startsWith('2001:') && isRefused(ip),
+        lookup: async (h: string) => (h === 'proxy.apify.com' ? ['2001:db8::7'] : lookup(h)),
+      });
+      expect(status(await connect(port, '[2001:0db8:0:0::0007]:80', auth('auto')))).toBe(403);
+      expect(up.connects).toEqual([]);
+    });
+
+    it('a plain request to another name for its address is refused', async () => {
+      const up = await fakeApify({ statusBody: LEAKY });
+      const { port } = await real(up.port);
+      expect(status(await get(port, 'http://alias.example/?format=json', auth('auto')))).toBe(403);
+      expect(up.forwards).toEqual([]);
+      expect(up.plain).toEqual([]);
+    });
+  });
+
+  it("answers the status host inside a CONNECT tunnel, with the CONNECT's username", async () => {
+    const up = await fakeApify();
+    const { port } = await apifyGateway(up.port);
+    const c = await connect(
+      port,
+      'proxy-status.invalid:80',
+      auth('session-zz'),
+      'GET /?format=json HTTP/1.1\r\nHost: proxy-status.invalid\r\nConnection: close\r\n\r\n'
+    );
+    expect(c).toContain('200 Connection Established');
+    expect(c).toContain('"connected":true');
+    expect(up.plain.map((p) => p.auth)).toEqual([`session-zz:${APIFY_PASS}`]);
+  });
+
+  it('answers the failure shape when the upstream is down', async () => {
+    const { port, gw } = await apifyGateway(1);
+    const r = await get(port, 'http://proxy-status.invalid/');
+    expect(status(r)).toBe(200);
+    expect(JSON.parse(r.split('\r\n\r\n')[1] ?? '')).toEqual({
+      connected: false,
+      connectionError: 'Apify Proxy is not reachable from the runner',
+    });
+    expect(gw.stats.failed).toBe(1);
+  });
+
+  it('answers the failure shape when the upstream returns something that is not a page, or hangs', async () => {
+    const bad = await apifyGateway((await fakeApify({ statusCode: 100 })).port);
+    expect(await get(bad.port, 'http://proxy-status.invalid/')).toContain('not reachable');
+    const hang = http.createServer(() => undefined);
+    await new Promise<void>((r) => hang.listen(0, '127.0.0.1', r));
+    closers.push(() => {
+      hang.closeAllConnections();
+      return new Promise<void>((r) => hang.close(() => r()));
+    });
+    const h = await apifyGateway((hang.address() as net.AddressInfo).port, {
+      connectTimeoutMs: 300,
+    });
+    expect(await get(h.port, 'http://proxy-status.invalid/')).toContain('not reachable');
+  });
+
+  it('still refuses destinations before forwarding anything', async () => {
+    const tp = await target();
+    const up = await fakeApify();
+    const { gw, port } = await apifyGateway(up.port);
+    for (const t of [
+      'rebind.example',
+      '10.0.0.1',
+      '169.254.169.254',
+      'mixed.example',
+      'cp.example',
+    ]) {
+      expect(status(await get(port, `http://${t}:80/`))).toBe(403);
+      expect(status(await connect(port, `${t}:443`))).toBe(403);
+    }
+    expect(up.connects).toEqual([]);
+    expect(gw.stats.refused).toBe(10);
+    // a public destination still goes
+    expect(status(await get(port, `http://site.example:${tp}/`))).toBe(200);
+  });
+
+  it('answers 502 when the upstream is down, and 403 first for a refused destination even then', async () => {
+    const { port } = await apifyGateway(1);
+    expect(status(await get(port, 'http://site.example:80/'))).toBe(502);
+    expect(status(await connect(port, 'site.example:443'))).toBe(502);
+    expect(status(await connect(port, 'rebind.example:443'))).toBe(403);
+  });
+
+  it('refuses an upstream that resolves to a private address, unless the local-upstream test switch is on', async () => {
+    const up = await fakeApify();
+    const closed = await apifyGateway(up.port, {
+      apify: { password: APIFY_PASS, hostname: 'private-up.example', port: up.port },
+    });
+    expect(status(await get(closed.port, 'http://site.example:80/'))).toBe(502);
+    expect(await get(closed.port, 'http://proxy-status.invalid/')).toContain('not reachable');
+    expect(up.connects).toEqual([]);
+    expect(up.plain).toEqual([]);
+    const tp = await target();
+    const open = await apifyGateway(up.port, {
+      apify: {
+        password: APIFY_PASS,
+        hostname: 'up.example',
+        port: up.port,
+        allowLocalUpstream: true,
+      },
+      isRefused: () => true,
+      lookup: async (h) => (h === 'up.example' ? ['127.0.0.1'] : ['127.0.0.1']),
+    });
+    // the destination is refused by the (all-refusing) test rule, the upstream address is not checked
+    expect(status(await get(open.port, `http://site.example:${tp}/`))).toBe(403);
+    expect(await get(open.port, 'http://proxy-status.invalid/')).toContain('"connected":true');
+  });
+
+  describe('the upstream and the status fetch', () => {
+    const REFUSE_LOOPBACK = {
+      isRefused: (ip: string) => ip === '127.0.0.1',
+      lookup: async (h: string) => (h === 'dest.example' ? ['93.184.216.34'] : ['127.0.0.1']),
+    };
+    const refusedUpstream = (upPort: number, allowLocalUpstream = false) =>
+      apifyGateway(upPort, {
+        ...REFUSE_LOOPBACK,
+        apify: { password: APIFY_PASS, hostname: 'up.example', port: upPort, allowLocalUpstream },
+      });
+
+    it('never connects to an upstream that resolves to a refused address (forward, CONNECT and status)', async () => {
+      const up = await fakeApify();
+      const { port } = await refusedUpstream(up.port);
+      expect(status(await get(port, 'http://dest.example/', auth('auto')))).toBe(502);
+      expect(status(await connect(port, 'dest.example:443', auth('auto')))).toBe(502);
+      expect(await get(port, 'http://proxy-status.invalid/')).toContain('not reachable');
+      expect(up.accepted()).toBe(0);
+    });
+
+    it('does connect when the same upstream address is allowed (control for the test above)', async () => {
+      const up = await fakeApify();
+      const { port } = await refusedUpstream(up.port, true);
+      await get(port, 'http://dest.example/', auth('auto'));
+      expect(await get(port, 'http://proxy-status.invalid/')).toContain('"connected":true');
+      expect(up.accepted()).toBeGreaterThan(0);
+    });
+
+    it('refuses a status answer over 64 KiB', async () => {
+      const up = await fakeApify({ huge: true });
+      const { port } = await apifyGateway(up.port);
+      expect(await get(port, 'http://proxy-status.invalid/')).toContain('not reachable');
+    });
+
+    it('gives up on a status answer that drips in, within the overall time limit', async () => {
+      const up = await fakeApify({ drip: true });
+      const { port } = await apifyGateway(up.port, { connectTimeoutMs: 400 });
+      const t0 = Date.now();
+      expect(await get(port, 'http://proxy-status.invalid/')).toContain('not reachable');
+      expect(Date.now() - t0).toBeLessThan(3000);
+    });
+
+    it('counts a status fetch as an outbound connection and cuts it when the gateway closes', async () => {
+      const up = await fakeApify({ drip: true });
+      const { gw, port } = await apifyGateway(up.port, { connectTimeoutMs: 10_000 });
+      const pending = get(port, 'http://proxy-status.invalid/');
+      const outbound = () => (gw as unknown as { outbound: number }).outbound;
+      for (let i = 0; i < 50 && up.live() === 0; i++) await new Promise((r) => setTimeout(r, 20));
+      expect(up.live()).toBe(1);
+      expect(outbound()).toBe(1);
+      await gw.close();
+      for (let i = 0; i < 50 && up.live() > 0; i++) await new Promise((r) => setTimeout(r, 20));
+      expect(up.live()).toBe(0);
+      expect(outbound()).toBe(0);
+      await pending;
+    });
+
+    it('answers the failure shape when the status fetch is over the outbound cap', async () => {
+      const up = await fakeApify();
+      const { gw, port } = await apifyGateway(up.port, { maxConnections: 4 });
+      (gw as unknown as { outbound: number }).outbound = 4;
+      expect(await get(port, 'http://proxy-status.invalid/')).toContain('not reachable');
+      expect(up.accepted()).toBe(0);
+    });
+  });
+
+  it('is built only with a password and an upstream', () => {
+    expect(() => new ProxyGateway({ host: '127.0.0.1', password: PASS, mode: 'apify' })).toThrow();
+  });
+
+  it('never logs the passwords, usernames or hosts', async () => {
+    const tp = await target();
+    const up = await fakeApify();
+    const logs: string[] = [];
+    const { gw, port } = await apifyGateway(up.port, { log: (m) => logs.push(m) });
+    await get(port, `http://site.example:${tp}/`, auth('session-topsecret9,groups-GRP'));
+    await connect(port, `site.example:${tp}`, auth('session-topsecret9'));
+    await get(port, 'http://proxy-status.invalid/', auth('session-topsecret9'));
+    await get(port, 'http://site.example:80/', auth('session-badbad', 'wrong'));
+    await get(port, 'http://rebind.example:80/', auth('session-topsecret9'));
+    await gw.close();
+    expect(logs).toHaveLength(1);
+    const all = logs.join('\n');
+    for (const secret of [
+      APIFY_PASS,
+      PASS,
+      'topsecret9',
+      'GRP',
+      'badbad',
+      'site.example',
+      'up.example',
+      'rebind',
+      '127.0.0.1',
+      String(up.port),
+    ])
+      expect(all).not.toContain(secret);
+    expect(all).toMatch(/^proxy gateway closed: requests=\d+ tunnels=\d+ status=1 /);
+  });
+
+  it('leaves direct and upstream usernames as they were (any username, 400 for a bad session)', async () => {
+    const tp = await target();
+    const d = await gateway();
+    expect(status(await get(d.port, `http://site.example:${tp}/`, auth('whatever')))).toBe(200);
+    expect(status(await get(d.port, `http://site.example:${tp}/`, auth('session-a b')))).toBe(400);
+  });
+});
+
 // ── review fix round 1: the probes, as tests ──
 
 /** A raw destination on 127.0.0.1 that runs `onData` with the first bytes of each connection. */
@@ -774,4 +1337,33 @@ describe('ProxyGateway: the review probes', () => {
     expect(parseProxyUsername('session-a-country-ru')).toBeNull();
     expect(parseProxyUsername('session-a.b~c_d')).toEqual({ session: 'a.b~c_d' });
   });
+});
+
+describe('parseApifyUsername', () => {
+  it.each([
+    'auto',
+    'groups-RESIDENTIAL',
+    'groups-A+B',
+    'session-abc_1.2~3',
+    'country-DE',
+    'groups-RESIDENTIAL,session-s1,country-us',
+    'country-DE,groups-A',
+  ])('accepts %s as it is', (u) => expect(parseApifyUsername(u)).toBe(u));
+  it.each([
+    '',
+    'auto,session-1',
+    'groups-',
+    'groups-A++B',
+    'groups-A B',
+    'session-',
+    `session-${'a'.repeat(51)}`,
+    'country-DEU',
+    'country-1',
+    'session-a,session-b',
+    'foo-bar',
+    'session',
+    'groups-A,,country-DE',
+    'a'.repeat(201),
+    'groups-A\r\nX: y',
+  ])('refuses %j', (u) => expect(parseApifyUsername(u)).toBeNull());
 });

@@ -6,6 +6,8 @@ import {
   MAX_PROXY_UPSTREAMS,
   MAX_PROXY_URL_LENGTH,
   PROXY_GATEWAY_CAPABILITY,
+  PROXY_GATEWAY_APIFY_CAPABILITY,
+  isApifyProxyPassword,
   validateMessage,
 } from '../src/index.js';
 
@@ -214,5 +216,120 @@ describe('runner.hello capabilities', () => {
   );
   it('names the proxy gateway capability', () => {
     expect(PROXY_GATEWAY_CAPABILITY).toBe('proxyGateway');
+  });
+});
+
+describe('checkJobSpecProxy: apify mode', () => {
+  const pw = 'apify_api_Abc123-XYZ.~!#$%';
+  it('accepts a password and fills in the default host and port', () => {
+    expect(checkJobSpecProxy({ mode: 'apify', apifyPassword: pw })).toEqual({
+      ok: true,
+      refusals: [],
+      vetted: { mode: 'apify', apifyPassword: pw, hostname: 'proxy.apify.com', port: 8000 },
+    });
+    const r = checkJobSpecProxy({
+      mode: 'apify',
+      apifyPassword: pw,
+      hostname: 'proxy.apify.com',
+      port: 8000,
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  it.each<[string, unknown]>([
+    ['missing', undefined],
+    ['empty', ''],
+    ['not a string', 12],
+    ['a colon', 'ab:cd'],
+    ['an at sign', 'ab@cd'],
+    ['a space', 'ab cd'],
+    ['a newline', 'ab\ncd'],
+    ['a tab', 'ab\tcd'],
+    ['non-ASCII', 'abé'],
+    ['too long', 'a'.repeat(201)],
+  ])('refuses a password that is %s', (_n, apifyPassword) => {
+    const r = checkJobSpecProxy({ mode: 'apify', apifyPassword });
+    expect(r.ok).toBe(false);
+    expect(r.refusals).toContain('proxy_apify_password');
+    expect(JSON.stringify(r)).not.toContain('ab');
+  });
+
+  it('accepts the longest password (200)', () => {
+    expect(isApifyProxyPassword('a'.repeat(200))).toBe(true);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['another host', { hostname: 'proxy.example.com' }],
+    ['a loopback host', { hostname: '127.0.0.1' }],
+    ['another port', { port: 8001 }],
+    ['a string port', { port: '8000' }],
+  ])('refuses %s without an override', (_n, extra) => {
+    const r = checkJobSpecProxy({ mode: 'apify', apifyPassword: pw, ...extra });
+    expect(r.refusals).toEqual(['proxy_apify_host']);
+  });
+
+  it('accepts the override host and port, and vetted names the override even when the spec is silent', () => {
+    const apifyUpstream = { hostname: '127.0.0.1', port: 9999 };
+    const named = checkJobSpecProxy(
+      { mode: 'apify', apifyPassword: pw, hostname: '127.0.0.1', port: 9999 },
+      { apifyUpstream }
+    );
+    expect(named.vetted).toMatchObject({ hostname: '127.0.0.1', port: 9999 });
+    const silent = checkJobSpecProxy({ mode: 'apify', apifyPassword: pw }, { apifyUpstream });
+    expect(silent.vetted).toMatchObject({ hostname: '127.0.0.1', port: 9999 });
+    const other = checkJobSpecProxy(
+      { mode: 'apify', apifyPassword: pw, hostname: 'evil.example' },
+      { apifyUpstream }
+    );
+    expect(other.refusals).toEqual(['proxy_apify_host']);
+  });
+
+  it('refuses an explicit null hostname or port (a malformed spec, not an absent field)', () => {
+    for (const extra of [{ hostname: null }, { port: null }]) {
+      const r = checkJobSpecProxy({ mode: 'apify', apifyPassword: pw, ...extra });
+      expect(r.ok).toBe(false);
+      expect(r.refusals).toEqual(['proxy_apify_host']);
+    }
+  });
+
+  it('refuses unknown fields, upstreams, and apify fields in other modes', () => {
+    expect(checkJobSpecProxy({ mode: 'apify', apifyPassword: pw, extra: 1 }).refusals).toContain(
+      'unknown_field'
+    );
+    expect(
+      checkJobSpecProxy({ mode: 'apify', apifyPassword: pw, upstreams: ['http://a.example'] })
+        .refusals
+    ).toContain('unknown_field');
+    expect(checkJobSpecProxy({ mode: 'direct', apifyPassword: pw }).refusals).toContain(
+      'unknown_field'
+    );
+    expect(
+      checkJobSpecProxy({ mode: 'upstream', upstreams: ['http://a.example'], hostname: 'x' })
+        .refusals
+    ).toContain('unknown_field');
+  });
+
+  it('never echoes the password in a refusal', () => {
+    const r = checkJobSpecProxy({ mode: 'apify', apifyPassword: 'sec:ret', hostname: 'x.example' });
+    expect(JSON.stringify(r)).not.toContain('sec');
+  });
+
+  it('has a capability for it, checked as a boolean in hello', () => {
+    expect(PROXY_GATEWAY_APIFY_CAPABILITY).toBe('apifyProxy');
+    const hello = {
+      type: 'runner.hello',
+      runnerId: 'r',
+      connectionId: 'c',
+      instanceId: 'i',
+      capacity: { slots: 1, memoryMb: 1024 },
+      labels: [],
+      leases: [],
+    };
+    expect(
+      validateMessage({ ...hello, capabilities: { proxyGateway: true, apifyProxy: true } })
+    ).toBeNull();
+    expect(validateMessage({ ...hello, capabilities: { apifyProxy: 'yes' } })).toMatch(
+      /capabilities/
+    );
   });
 });

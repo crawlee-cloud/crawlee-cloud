@@ -59,3 +59,9 @@ export const CHALLENGE_CONTEXT = 'crawlee-cloud-runner-v2';
 
 /** The `runner.hello` capability a runner sets to `true` when it runs the per-run proxy gateway (upstream mode included). */
 export const PROXY_GATEWAY_CAPABILITY = 'proxyGateway';
+
+/**
+ * The `runner.hello` capability for the gateway's `apify` mode. The control plane turns it into its own runner
+ * label; the runner never sends a label.
+ */
+export const PROXY_GATEWAY_APIFY_CAPABILITY = 'apifyProxy';

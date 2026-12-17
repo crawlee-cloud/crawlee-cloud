@@ -278,6 +278,8 @@ export interface RunnerHelloMessage {
 
 export interface RunnerCapabilities {
   proxyGateway?: boolean;
+  /** The gateway also serves `apify` mode (the account's own Apify Proxy). The control plane maps it to its own runner label. */
+  apifyProxy?: boolean;
 }
 
 /** For hosts that route pings through the machine. Hosts that answer pings with an auto-response pass observed pings instead. */

@@ -16,11 +16,15 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { hostname, networkInterfaces } from 'node:os';
-import type { JobSpecProxy } from '@crawlee-cloud/runner-protocol';
+import {
+  DEFAULT_APIFY_PROXY_HOST,
+  DEFAULT_APIFY_PROXY_PORT,
+  type JobSpecProxy,
+} from '@crawlee-cloud/runner-protocol';
 import type { ContainerInfo, DockerEngine } from '../docker.js';
 import { ProxyGateway, STATUS_HOST, type GatewayOptions } from './gateway.js';
 
-/** On the Actor container: `direct` or `upstream`. Absent when the run has no gateway. */
+/** On the Actor container: `direct`, `upstream` or `apify`. Absent when the run has no gateway. */
 export const LABEL_PROXY = 'crawlee-cloud.proxy';
 
 export const PROXY_ENV_NAMES = [
@@ -50,6 +54,24 @@ const OWN_ADDRESSES_MS = 30_000;
 /** `pin`: the waits before asking Docker again after a failed inspect (then the run fails). */
 const PIN_RETRIES_MS = [250, 1_000, 3_000];
 
+/**
+ * The upstream may be a local address only when the runner was started with the test override
+ * (`RUNNER_APIFY_PROXY_HOST`) and the spec names exactly that host and port: never on the spec's word alone.
+ */
+function apifyOptions(
+  p: JobSpecProxy,
+  override: { hostname: string; port: number } | null
+): NonNullable<GatewayOptions['apify']> {
+  const host = p.hostname ?? DEFAULT_APIFY_PROXY_HOST;
+  const port = p.port ?? DEFAULT_APIFY_PROXY_PORT;
+  return {
+    password: p.apifyPassword ?? '',
+    hostname: host,
+    port,
+    allowLocalUpstream: override !== null && host === override.hostname && port === override.port,
+  };
+}
+
 export type GatewayFactory = (o: GatewayOptions) => ProxyGateway;
 
 export interface ProxyHandle {
@@ -57,7 +79,7 @@ export interface ProxyHandle {
   networkId: string;
   /** The runner's own container, joined to the network (container mode), or null (host mode). */
   selfId: string | null;
-  mode: 'direct' | 'upstream';
+  mode: 'direct' | 'upstream' | 'apify';
   /** The address the gateway listens on, as the Actor is told. */
   host: string;
   /** What the Actor container gets; overrides the spec's env. */
@@ -70,6 +92,8 @@ export interface RunProxiesOptions {
   selfContainer: string | null;
   /** The control plane's host name, refused as a destination. */
   controlPlaneHost: string;
+  /** `RUNNER_APIFY_PROXY_HOST`: the only Apify upstream that may be a local address. Null or absent: none may. */
+  apifyUpstream?: { hostname: string; port: number } | null;
   factory?: GatewayFactory;
   /** This machine's interface addresses. Default: `os.networkInterfaces()`. */
   interfaceAddresses?: () => string[];
@@ -154,6 +178,7 @@ export class RunProxies {
       password,
       mode: p.mode,
       ...(p.mode === 'upstream' ? { upstreams: (p.upstreams ?? []).map((u) => new URL(u)) } : {}),
+      ...(p.mode === 'apify' ? { apify: apifyOptions(p, this.o.apifyUpstream ?? null) } : {}),
       controlPlaneHost: this.o.controlPlaneHost,
       // the host itself: its interfaces (the Docker bridges among them) and this run network's gateway
       localAddresses: () => {
@@ -284,10 +309,14 @@ export class RunProxies {
   }
 
   /**
-   * After a restart: brings back the gateway of a running direct-mode container, on the same address, port and
-   * password (read from the container's env). Anything that does not match throws: the run is then failed.
+   * After a restart: brings back the gateway of a running container labelled `direct` (any other label throws), on
+   * the same address, port and password (read from the container's env). Anything that does not match throws: the
+   * run is then failed.
    */
   async restore(labels: Record<string, string>, c: ContainerInfo): Promise<ProxyHandle> {
+    // only a direct gateway holds nothing that was not written down: any other mode would come back as direct
+    if (c.labels[LABEL_PROXY] !== 'direct')
+      throw new ProxySetupError("the run's proxy is not a direct gateway");
     const env = c.env ?? {};
     const host = env.APIFY_PROXY_HOSTNAME;
     const port = Number(env.APIFY_PROXY_PORT);

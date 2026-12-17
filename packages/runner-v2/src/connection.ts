@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto';
 import {
   METRICS_INTERVAL_MS,
   PING_INTERVAL_MS,
+  PROXY_GATEWAY_APIFY_CAPABILITY,
   PROXY_GATEWAY_CAPABILITY,
 } from '@crawlee-cloud/runner-protocol';
 import WebSocket from 'ws';
@@ -234,7 +235,10 @@ export class RunnerConnection {
           // shown to the account's users so they can see what this machine may run; the API never changes it
           allowedImages: this.cfg.allowedImages.map((p) => p.source),
           // the API sends upstream proxy mode only to runners that say they run the gateway
-          capabilities: { [PROXY_GATEWAY_CAPABILITY]: true },
+          capabilities: {
+            [PROXY_GATEWAY_CAPABILITY]: true,
+            [PROXY_GATEWAY_APIFY_CAPABILITY]: true,
+          },
         });
         return;
       case 'welcome':

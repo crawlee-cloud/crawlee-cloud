@@ -169,6 +169,7 @@ export class RunManager {
       runnerId: id.runnerId,
       selfContainer: cfg.selfContainer,
       controlPlaneHost: new URL(cfg.apiUrl).hostname,
+      apifyUpstream: cfg.apifyProxyUpstream ?? null,
       ...(deps.proxyGateway ? { factory: deps.proxyGateway } : {}),
       ...(deps.inContainer ? { inContainer: deps.inContainer } : {}),
       log: (m) => this.log(m),
@@ -307,7 +308,9 @@ export class RunManager {
     let proxy: JobSpecProxy | null = null;
     if (spec.proxy !== undefined) {
       // codes only: an upstream URL holds credentials
-      const pc = checkJobSpecProxy(spec.proxy);
+      const pc = checkJobSpecProxy(spec.proxy, {
+        apifyUpstream: this.cfg.apifyProxyUpstream ?? null,
+      });
       if (!pc.ok || !pc.vetted) return decline('spec_proxy', pc.refusals.join(','));
       proxy = pc.vetted;
       if (check.vetted.networkMode !== 'none' && Date.now() < this.noNetworkUntil)
@@ -525,13 +528,17 @@ export class RunManager {
         continue;
       }
       const proxyMode = c.labels[LABEL_PROXY];
-      // a finished container needs no gateway: it only reports how it ended
-      if (c.running && proxyMode === 'upstream') {
-        // the upstream URLs were never written anywhere, so this gateway cannot come back
-        void this.finishFailed(
-          run,
-          "the runner restarted and cannot restore the run's upstream proxy"
-        );
+      // a finished container needs no gateway: it only reports how it ended. Only a direct gateway can come back:
+      // the upstream URLs and the Apify Proxy password were never written anywhere, and a mode this runner does not
+      // know (labelled by a later image) must never be served as direct
+      if (c.running && proxyMode && proxyMode !== 'direct') {
+        const what =
+          proxyMode === 'apify'
+            ? 'Apify proxy'
+            : proxyMode === 'upstream'
+              ? 'upstream proxy'
+              : 'proxy';
+        void this.finishFailed(run, `the runner restarted and cannot restore the run's ${what}`);
         continue;
       }
       void (async () => {
