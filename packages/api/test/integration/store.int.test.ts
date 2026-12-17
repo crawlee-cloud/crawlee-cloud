@@ -1,8 +1,8 @@
 /**
  * GET /v2/store over the real wire (#119).
  *
- * apify-client `store().list()` is what the Apify MCP `search-actors` tool
- * calls (with `includeInputSchema` added to the client's params). Covers user
+ * apify-client `store().list()` (2.x) / `store().search()` (3.x) is what the
+ * Apify MCP `search-actors` tool calls (with `includeInputSchema` added to the client's params). Covers user
  * isolation, literal `%` / `_` / `\` search, the username filter, ordering
  * and the default build's input schema against Postgres.
  */
@@ -51,6 +51,23 @@ describe('GET /v2/store (integration)', () => {
     const res = await api(token, 'POST', '/acts', { name, ...payload });
     expect(res.status).toBe(201);
     return ((await res.json()) as { data: { id: string } }).data.id;
+  }
+
+  // apify-client 3 moved text search from `store().list({ search })` to
+  // `store().search({ search })`, which sends the same GET /v2/store?search=
+  // request but returns only `{ items, limit }`. Use whichever the installed
+  // client has, so this suite runs against both majors.
+  type SearchOptions = { search: string; limit?: number };
+  type SearchPage = { items: StoreItem[]; limit: number };
+  async function searchStore(
+    storeClient: ReturnType<ApifyClient['store']>,
+    options: SearchOptions
+  ): Promise<SearchPage> {
+    const sc = storeClient as unknown as {
+      search?: (o: SearchOptions) => Promise<SearchPage>;
+      list: (o: SearchOptions) => Promise<SearchPage>;
+    };
+    return typeof sc.search === 'function' ? sc.search(options) : sc.list(options);
   }
 
   async function store(token: string, qs: string): Promise<StoreList> {
@@ -114,11 +131,18 @@ describe('GET /v2/store (integration)', () => {
     await app.close();
   });
 
-  it("client.store().list({ search: 'echo' }) returns the caller's actors, exact name first", async () => {
-    const list = await client.store().list({ search: 'echo' });
+  it("client.store() search for 'echo' returns the caller's actors, exact name first", async () => {
+    const list = await searchStore(client.store(), { search: 'echo' });
 
     expect(list.items.map((i) => i.name)).toEqual(['echo', 'echo-plus']);
-    expect(list).toMatchObject({ total: 2, count: 2, offset: 0, limit: 10 });
+    expect(list).toMatchObject({ limit: 10 });
+    // apify-client 3's search() drops the paging fields; check them on the wire.
+    expect(await store(alice.token, 'search=echo')).toMatchObject({
+      total: 2,
+      count: 2,
+      offset: 0,
+      limit: 10,
+    });
     expect(list.items[0]).toMatchObject({
       id: ids.echo,
       name: 'echo',
@@ -127,21 +151,24 @@ describe('GET /v2/store (integration)', () => {
       description: 'Echoes its input',
       currentPricingInfo: { pricingModel: 'FREE' },
       url: null,
-      stats: { totalRuns: 2, lastRunStartedAt: new Date('2026-07-02T00:00:00Z') },
+      stats: { totalRuns: 2 },
     });
+    // apify-client 2 turns dates into Date objects, 3 leaves them as strings.
+    const { lastRunStartedAt } = list.items[0].stats as { lastRunStartedAt: string | Date };
+    expect(new Date(lastRunStartedAt).toISOString()).toBe('2026-07-02T00:00:00.000Z');
     expect(list.items[0]).not.toHaveProperty('inputSchema');
   });
 
   it('includeInputSchema (as the MCP server sends it) adds the default build schema', async () => {
     const storeClient = client.store();
     storeClient.params = { ...storeClient.params, includeInputSchema: true };
-    const list = await storeClient.list({ search: 'echo', limit: 5, offset: 0 });
+    const list = await searchStore(storeClient, { search: 'echo', limit: 5 });
 
-    const items = list.items as unknown as StoreItem[];
+    const items = list.items;
     expect(items.map((i) => i.name)).toEqual(['echo', 'echo-plus']);
     expect(items[0].inputSchema).toEqual(inputSchema);
-    // No build → null, not absent.
-    expect(items[1].inputSchema).toBeNull();
+    // No build → no key (the spec types inputSchema as an optional object).
+    expect(items[1]).not.toHaveProperty('inputSchema');
   });
 
   it('caps limit at 10 with includeInputSchema', async () => {
@@ -194,7 +221,7 @@ describe('GET /v2/store (integration)', () => {
       'echo-plus',
     ]);
     expect(names(await store(alice.token, 'search=ALICE119%2FEcho-Plus'))).toEqual(['echo-plus']);
-    expect(names(await client.store().list({ search: 'alice119/echo' }))).toEqual([
+    expect(names(await searchStore(client.store(), { search: 'alice119/echo' }))).toEqual([
       'echo',
       'echo-plus',
     ]);
@@ -231,7 +258,13 @@ describe('GET /v2/store (integration)', () => {
     // `echo` is the oldest, so it lands on the last page with its runs counted.
     expect(paged.at(-1)).toMatchObject({ name: 'echo', stats: { totalRuns: 2 } });
     for (const item of paged.filter((i) => i.name !== 'echo')) {
-      expect(item.stats).toEqual({ totalRuns: 0, lastRunStartedAt: null });
+      expect(item.stats).toEqual({
+        totalRuns: 0,
+        totalUsers: 0,
+        actorReviewCount: 0,
+        actorReviewRating: 0,
+        lastRunStartedAt: null,
+      });
     }
   });
 
@@ -256,7 +289,7 @@ describe('GET /v2/store (integration)', () => {
       description: 'A test actor that returns its input',
     });
     try {
-      expect(names(await client.store().list({ search: 'echo input actor' }))).toEqual([
+      expect(names(await searchStore(client.store(), { search: 'echo input actor' }))).toEqual([
         'echo-mcp',
       ]);
       expect(
@@ -302,9 +335,12 @@ describe('GET /v2/store (integration)', () => {
     );
     try {
       const [started] = (await store(alice.token, 'search=started-runs')).items;
-      expect(started.stats).toEqual({ totalRuns: 3, lastRunStartedAt: '2026-08-02T00:01:00.000Z' });
+      expect(started.stats).toMatchObject({
+        totalRuns: 3,
+        lastRunStartedAt: '2026-08-02T00:01:00.000Z',
+      });
       const [never] = (await store(alice.token, 'search=never-started')).items;
-      expect(never.stats).toEqual({ totalRuns: 1, lastRunStartedAt: null });
+      expect(never.stats).toMatchObject({ totalRuns: 1, lastRunStartedAt: null });
     } finally {
       await pool.query('DELETE FROM runs WHERE actor_id = ANY($1)', [[id, neverStarted]]);
       await pool.query('DELETE FROM actors WHERE id = ANY($1)', [[id, neverStarted]]);

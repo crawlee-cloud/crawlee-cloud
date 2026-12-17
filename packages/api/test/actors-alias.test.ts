@@ -30,7 +30,13 @@ import { configureHttp } from '../src/http-setup.js';
 const mockQuery = vi.fn();
 vi.mock('../src/db/index.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  query: (...args: unknown[]) => mockQuery(...args),
+  // The actor object's versions and stats (loadActorDetails) are answered
+  // here as "none", so the ordered mockQuery queues only see the SQL each
+  // test is about.
+  query: (...args: unknown[]) =>
+    String(args[0]).startsWith('/* actor-details */')
+      ? Promise.resolve({ rows: [], rowCount: 0 })
+      : mockQuery(...args),
   getClient: vi.fn().mockImplementation(async () => ({
     query: async (text: string, params?: unknown[]) => {
       if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') {
@@ -226,6 +232,7 @@ const cases: AliasCase[] = [
     setup: () => {
       mockQuery
         .mockResolvedValueOnce({ rows: [actorRow()] }) // resolve actor
+        .mockResolvedValueOnce({ rows: [{ total: '1' }] }) // count
         .mockResolvedValueOnce({ rows: [buildRow] });
     },
     expectedStatus: 200,

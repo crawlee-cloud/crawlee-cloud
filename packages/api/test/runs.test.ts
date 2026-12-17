@@ -351,6 +351,41 @@ describe('Actor Runs Routes', () => {
       expect(body.data.status).toBe('RUNNING');
     });
 
+    it('keeps executionStartedAt null for a run aborted before any runner started it', async () => {
+      const created = new Date('2026-01-01T10:00:00Z');
+      mockQuery.mockResolvedValueOnce({
+        rows: [
+          createRunRow({
+            status: 'ABORTED',
+            started_at: null,
+            created_at: created,
+            finished_at: new Date('2026-01-01T10:10:00Z'),
+          }),
+        ],
+      });
+
+      const response = await app.inject({ method: 'GET', url: '/v2/actor-runs/run-1' });
+
+      const run = JSON.parse(response.body).data;
+      // Apify's required startedAt falls back to the creation time...
+      expect(run.startedAt).toBe(created.toISOString());
+      // ...while the real execution start stays empty.
+      expect(run.executionStartedAt).toBeNull();
+    });
+
+    it('reports the recorded start as both startedAt and executionStartedAt', async () => {
+      const started = new Date('2026-01-01T10:05:00Z');
+      mockQuery.mockResolvedValueOnce({
+        rows: [createRunRow({ started_at: started, created_at: new Date('2026-01-01T10:00:00Z') })],
+      });
+
+      const response = await app.inject({ method: 'GET', url: '/v2/actor-runs/run-1' });
+
+      const run = JSON.parse(response.body).data;
+      expect(run.startedAt).toBe(started.toISOString());
+      expect(run.executionStartedAt).toBe(started.toISOString());
+    });
+
     it('should return 404 for non-existent run', async () => {
       mockQuery.mockResolvedValueOnce({ rows: [] });
 

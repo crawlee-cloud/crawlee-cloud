@@ -327,6 +327,11 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS retry_count INTEGER DEFAULT 0;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS origin_run_id VARCHAR(21);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS run_after TIMESTAMPTZ;
 
+-- Apify's run meta.origin (API, SCHEDULER, ACTOR, ...), stamped when the run
+-- is created. NULL for older rows and the runner's automatic retries; the
+-- API reports those as API (routes/runs.ts formatRun).
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS origin TEXT;
+
 -- Run cost attribution (see docs/superpowers/specs/2026-07-15-run-cost-analysis-design.md).
 -- Stamped by the runner at claim time (packages/runner/src/queue.ts):
 --   runner_id           — runner identity (DO droplet id, hostname fallback)

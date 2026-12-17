@@ -390,6 +390,8 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
         count: pageResult.rows.length,
         offset,
         limit,
+        // Newest first, always (see ORDER BY above).
+        desc: true,
         items: pageResult.rows.map(formatWebhook),
       },
     };
@@ -875,14 +877,19 @@ function formatWebhook(row: WebhookRow) {
     // debugging delivery can see which run a webhook belongs to without
     // hitting the database directly. Always null for admin webhooks.
     runId: row.run_id,
-    // Apify shape of the same scope; null for a global webhook (a Crawlee
-    // Cloud extension: Apify always has a condition).
+    // Apify shape of the same scope; `{}` (no condition) for a global
+    // webhook, a Crawlee Cloud extension that fires for every run of the
+    // user. The spec requires an object.
     condition: row.run_id
       ? { actorRunId: row.run_id }
       : row.actor_id
         ? { actorId: row.actor_id }
-        : null,
+        : {},
     isAdHoc: row.run_id !== null,
+    // Deliveries always verify TLS certificates (lib/safe-http.ts) ...
+    ignoreSslErrors: false,
+    // ... and failed ones are retried (webhook_deliveries.max_attempts).
+    doNotRetry: false,
     headers: row.headers,
     headersTemplate: row.headers ? JSON.stringify(row.headers) : null,
     description: row.description,

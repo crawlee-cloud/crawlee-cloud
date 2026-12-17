@@ -205,14 +205,16 @@ describe('actor resolution by username~name (integration)', () => {
     const items = r.json().data.items as Array<{
       name: string;
       username: string;
-      stats: { lastRunStartedAt: string | null };
+      stats: { lastRunStartedAt?: string };
     }>;
     expect(items.map((i) => i.name).sort()).toEqual(['no-run', 'with-run']);
     for (const i of items) expect(i.username).toBe('alice');
     expect(items.find((i) => i.name === 'with-run').stats.lastRunStartedAt).toEqual(
       expect.any(String)
     );
-    expect(items.find((i) => i.name === 'no-run').stats.lastRunStartedAt).toBeNull();
+    // Never run: the key is left out (Apify's spec types it as a date-time
+    // string, not nullable), so apify-client 3 accepts the listing.
+    expect(items.find((i) => i.name === 'no-run').stats).toEqual({});
   });
 
   it('apify-client 2.26: client.actor("alice/my-actor").get() returns the actor', async () => {
