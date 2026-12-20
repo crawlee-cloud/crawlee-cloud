@@ -29,8 +29,9 @@ jobs:
     if: github.repository == 'crawlee-cloud/crawlee-cloud'
     runs-on: ubuntu-latest
     # Keep the services, env and setup steps identical to the
-    # `integration-tests` job in ci.yml — the only difference is the client
-    # version, so a failure here is attributable to the client.
+    # `integration-tests` job in ci.yml — the differences are the client
+    # version and Node 22 (below), so a failure here is attributable to the
+    # client.
     services:
       postgres:
         image: postgres:16-alpine
@@ -71,7 +72,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # apify-client 3 needs Node.js >= 22.15 (it imports zstdCompress
+          # from node:zlib); on Node 20 every test file failed to load.
+          node-version: 22
           cache: npm
       - run: npm ci
       - name: Install the newest apify-client
@@ -79,7 +82,10 @@ jobs:
       - name: Print the version under test
         # Not `npm ls`: with --no-save the manifest still says ^2.x, so a new
         # major would be reported as invalid and fail here, before any test ran.
-        run: node -p "'apify-client ' + require('apify-client/package.json').version"
+        # Resolve from packages/api: a new major is installed in the api
+        # workspace's own node_modules, while the root copy stays the pinned one.
+        run: |
+          node -p "'apify-client ' + require(require.resolve('apify-client/package.json', { paths: ['packages/api'] })).version"
       - run: npm run build
       - name: Run integration tests
         env:

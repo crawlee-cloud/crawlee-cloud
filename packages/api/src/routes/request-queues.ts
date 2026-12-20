@@ -21,6 +21,7 @@ import {
   isLocked as _isLocked,
 } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
+import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
 import { zBoolQuery } from '@crawlee-cloud/contract';
 import {
   CreateQueueSchema,
@@ -100,7 +101,9 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
         count: pageResult.rows.length,
         offset,
         limit,
-        items: pageResult.rows.map(formatQueue),
+        // Newest first, always (see ORDER BY above).
+        desc: true,
+        items: pageResult.rows.map((row) => formatQueue(row, publicUrls(request))),
       },
     };
   });
@@ -120,7 +123,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
           [name, request.user!.id]
         );
         if (existing.rows[0]) {
-          return { data: formatQueue(existing.rows[0]) };
+          return { data: formatQueue(existing.rows[0], publicUrls(request)) };
         }
       }
 
@@ -136,7 +139,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
         reply.status(500);
         return { error: { message: 'Failed to create queue' } };
       }
-      return { data: formatQueue(queue) };
+      return { data: formatQueue(queue, publicUrls(request)) };
     }
   );
 
@@ -162,7 +165,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
         result.rows[0].id,
       ]);
 
-      return { data: formatQueue(result.rows[0]) };
+      return { data: formatQueue(result.rows[0], publicUrls(request)) };
     }
   );
 
@@ -222,6 +225,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
       data: {
         limit,
         queueModifiedAt: queue.rows[0].modified_at,
+        hadMultipleClients: queue.rows[0].had_multiple_clients,
         items: requests.rows.map(formatRequest),
       },
     };
@@ -919,7 +923,7 @@ function computeUniqueKey(url: string, method: string, payload?: string): string
   return normalizedUrl;
 }
 
-function formatQueue(row: QueueRow) {
+function formatQueue(row: QueueRow, urls: PublicUrls) {
   return {
     id: row.id,
     name: row.name,
@@ -931,6 +935,7 @@ function formatQueue(row: QueueRow) {
     handledRequestCount: row.handled_request_count,
     pendingRequestCount: row.pending_request_count,
     hadMultipleClients: row.had_multiple_clients,
+    consoleUrl: consoleUrl(urls, 'request-queues', row.id),
   };
 }
 

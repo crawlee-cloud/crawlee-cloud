@@ -15,6 +15,7 @@ import {
   deleteKVStoreS3Prefix,
 } from '../storage/s3.js';
 import { authenticate } from '../auth/middleware.js';
+import { publicUrls, consoleUrl, recordUrl, type PublicUrls } from '../lib/public-urls.js';
 import { CreateKeyValueStoreSchema } from '@crawlee-cloud/contract';
 
 interface KVStoreRow {
@@ -65,7 +66,9 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
         count: pageResult.rows.length,
         offset,
         limit,
-        items: pageResult.rows.map(formatStore),
+        // Newest first, always (see ORDER BY above).
+        desc: true,
+        items: pageResult.rows.map((row) => formatStore(row, publicUrls(request))),
       },
     };
   });
@@ -85,7 +88,7 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
           [name, request.user!.id]
         );
         if (existing.rows[0]) {
-          return { data: formatStore(existing.rows[0]) };
+          return { data: formatStore(existing.rows[0], publicUrls(request)) };
         }
       }
 
@@ -96,7 +99,7 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
       );
 
       reply.status(201);
-      return { data: formatStore(result.rows[0]!) };
+      return { data: formatStore(result.rows[0]!, publicUrls(request)) };
     }
   );
 
@@ -122,7 +125,7 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
         result.rows[0].id,
       ]);
 
-      return { data: formatStore(result.rows[0]) };
+      return { data: formatStore(result.rows[0], publicUrls(request)) };
     }
   );
 
@@ -186,15 +189,23 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
       return { error: { type: 'record-not-found', message: 'Key-value store not found' } };
     }
 
-    const result = await listKVKeys(store.rows[0].id, { limit, exclusiveStartKey });
+    const storeIdCanonical = store.rows[0].id;
+    const result = await listKVKeys(storeIdCanonical, { limit, exclusiveStartKey });
+    const urls = publicUrls(request);
 
     return {
       data: {
         count: result.keys.length,
         limit,
+        exclusiveStartKey: exclusiveStartKey ?? null,
         isTruncated: result.isTruncated,
-        nextExclusiveStartKey: result.nextExclusiveStartKey,
-        items: result.keys,
+        // null on the last page, as on Apify: apify-client 3 keeps paging
+        // while this is set.
+        nextExclusiveStartKey: result.isTruncated ? (result.nextExclusiveStartKey ?? null) : null,
+        items: result.keys.map((k) => ({
+          ...k,
+          recordPublicUrl: recordUrl(urls, storeIdCanonical, k.key),
+        })),
       },
     };
   });
@@ -341,7 +352,7 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
   );
 };
 
-function formatStore(row: KVStoreRow) {
+function formatStore(row: KVStoreRow, urls: PublicUrls) {
   return {
     id: row.id,
     name: row.name,
@@ -349,5 +360,6 @@ function formatStore(row: KVStoreRow) {
     createdAt: row.created_at,
     modifiedAt: row.modified_at,
     accessedAt: row.accessed_at,
+    consoleUrl: consoleUrl(urls, 'key-value-stores', row.id),
   };
 }

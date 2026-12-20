@@ -28,7 +28,13 @@ const mockQuery = vi.fn();
 /** BEGIN/COMMIT/ROLLBACK and release() calls on pooled clients, in order. */
 const txLog: string[] = [];
 vi.mock('../src/db/index.js', () => ({
-  query: (...args: unknown[]) => mockQuery(...args),
+  // The actor object's versions and stats (loadActorDetails) are answered
+  // here as "none", so the ordered mockQuery queues only see the SQL each
+  // test is about.
+  query: (...args: unknown[]) =>
+    String(args[0]).startsWith('/* actor-details */')
+      ? Promise.resolve({ rows: [], rowCount: 0 })
+      : mockQuery(...args),
   getClient: vi.fn().mockImplementation(async () => ({
     query: async (text: string, params?: unknown[]) => {
       if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') {
@@ -140,7 +146,8 @@ describe('Actor Routes', () => {
         username: 'alice',
         stats: { lastRunStartedAt: lastRun.toISOString() },
       });
-      expect(items[1].stats).toEqual({ lastRunStartedAt: null });
+      // Never run: no key (the spec types it as a non-null date-time).
+      expect(items[1].stats).toEqual({});
       expect(items[0]).not.toHaveProperty('last_run_started_at');
 
       // my=1 adds no filter; the latest-run lateral filters on user_id too

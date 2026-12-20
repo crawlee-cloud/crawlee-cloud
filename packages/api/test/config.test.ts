@@ -152,3 +152,36 @@ describe('config — run cost analysis', () => {
     expect(config.apifyCuPrice).toBe(0.16);
   });
 });
+
+describe('config — PUBLIC_API_URL / DASHBOARD_URL', () => {
+  it('normalises a trailing slash and a trailing /v2', async () => {
+    process.env.PUBLIC_API_URL = 'https://api.example.com/v2/';
+    process.env.DASHBOARD_URL = 'https://dash.example.com/';
+    const { config } = await import('../src/config.js');
+    expect(config.publicApiUrl).toBe('https://api.example.com');
+    expect(config.dashboardUrl).toBe('https://dash.example.com');
+  });
+
+  it('drops an empty query or fragment delimiter', async () => {
+    process.env.PUBLIC_API_URL = 'https://api.example.com/?';
+    process.env.DASHBOARD_URL = 'https://dash.example.com/#';
+    const { config } = await import('../src/config.js');
+    expect(config.publicApiUrl).toBe('https://api.example.com');
+    expect(config.dashboardUrl).toBe('https://dash.example.com');
+  });
+
+  it('drops empty delimiters before stripping /v2', async () => {
+    process.env.PUBLIC_API_URL = 'https://api.example.com/v2?#';
+    const { config } = await import('../src/config.js');
+    expect(config.publicApiUrl).toBe('https://api.example.com');
+  });
+
+  it('rejects a non-empty query or fragment', async () => {
+    process.env.PUBLIC_API_URL = 'https://api.example.com/?a=1';
+    await expect(import('../src/config.js')).rejects.toThrow(/PUBLIC_API_URL/);
+    vi.resetModules();
+    delete process.env.PUBLIC_API_URL;
+    process.env.DASHBOARD_URL = 'https://dash.example.com/#x';
+    await expect(import('../src/config.js')).rejects.toThrow(/DASHBOARD_URL/);
+  });
+});
