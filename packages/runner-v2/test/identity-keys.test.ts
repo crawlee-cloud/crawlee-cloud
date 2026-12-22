@@ -40,6 +40,45 @@ it('an older API that sends no key leaves the runner unable to run jobs, not bro
   expect((await loadOrEnroll(cfg())).jobSpecSigningKey).toBeUndefined();
 });
 
+const stored = async () =>
+  JSON.parse(await readFile(identityPath(dir), 'utf8')) as Record<string, unknown>;
+
+it('enroll body carries machineId when configured, and identity.json keeps it', async () => {
+  await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't', RUNNER_MACHINE_ID: 'host-1' }));
+  expect(api.enrolls[0].machineId).toBe('host-1');
+  expect((await stored()).machineId).toBe('host-1');
+});
+
+it('enroll body has no machineId when unset', async () => {
+  await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+  expect(api.enrolls[0]).not.toHaveProperty('machineId');
+  expect(await stored()).not.toHaveProperty('machineId');
+});
+
+it('a retried enrollment after a lost 201 sends the same machineId', async () => {
+  api.spendTokens = true;
+  api.dropAnswers = 1;
+  const c = cfg({ RUNNER_ENROLL_TOKEN: 't', RUNNER_MACHINE_ID: 'host-1' });
+  await expect(loadOrEnroll(c)).rejects.toMatchObject({ fatal: false });
+  await loadOrEnroll(c);
+  expect(api.enrolls.map((e) => e.machineId)).toEqual(['host-1', 'host-1']);
+  expect(api.enrolls[1].signingKey).toBe(api.enrolls[0].signingKey);
+});
+
+it.each([
+  ['without a machine id', undefined],
+  ['with another machine id', 'host-1'],
+])('an identity saved %s is reused as it is when the variable changes', async (_, first) => {
+  await loadOrEnroll(
+    cfg({ RUNNER_ENROLL_TOKEN: 't', ...(first ? { RUNNER_MACHINE_ID: first } : {}) })
+  );
+  const before = await readFile(identityPath(dir), 'utf8');
+  const again = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't2', RUNNER_MACHINE_ID: 'host-2' }));
+  expect(again.runnerId).toBe('r1');
+  expect(api.enrolls).toHaveLength(1);
+  expect(await readFile(identityPath(dir), 'utf8')).toBe(before);
+});
+
 it('ignores a malformed key in the enroll answer', async () => {
   api.jobSpecSigningKey = 'not-a-key';
   const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
