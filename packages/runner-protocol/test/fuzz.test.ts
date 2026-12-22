@@ -111,7 +111,7 @@ function checkRun(run: RunRecord, where: () => string): void {
   }
 }
 
-function runSequence(seed: number, steps: number, edges: Set<string>): void {
+function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<string>): void {
   const rnd = mulberry32(seed);
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)];
   const chance = (p: number) => rnd() < p;
@@ -194,6 +194,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
         'drain',
         'resume',
         'enroll',
+        'remove',
         'unrecoverable',
         'prune',
         'hello',
@@ -237,6 +238,13 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
         return { type: 'api.resume', runnerId: pick(RUNNERS) };
       case 'enroll':
         return { type: 'host.runner_enrolled', runnerId: pick(RUNNERS) };
+      case 'remove':
+        // Mostly an enrollment: with removal as common as that, the fleet
+        // stays small and the other invariants see far fewer offers.
+        return {
+          type: chance(0.2) ? 'host.runner_removed' : 'host.runner_enrolled',
+          runnerId: pick(RUNNERS),
+        };
       case 'unrecoverable':
         return { type: 'host.mark_unrecoverable', runId, reason: 'cap' };
       case 'prune':
@@ -244,13 +252,16 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
         return { type: 'host.prune_runs', finishedBefore: Number.MAX_SAFE_INTEGER };
       case 'hello': {
         const runnerId = pick(RUNNERS);
+        const labels = chance(0.3) ? ['browser'] : [];
         return {
           type: 'runner.hello',
           runnerId,
           connectionId: `${runnerId}-${pick(CONNS)}`,
           instanceId: pick(INSTANCES),
           capacity: { slots: pick([0, 1, 2, 3]), memoryMb: pick([1024, 4096]) },
-          labels: chance(0.3) ? ['browser'] : [],
+          labels,
+          // A subset of `labels`; left out half of the time.
+          ...(chance(0.5) ? { exclusiveLabels: labels.filter(() => chance(0.8)) } : {}),
           leases: claims(),
         };
       }
@@ -385,6 +396,29 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
       }
     }
     for (const run of listRuns(next)) checkRun(run, where);
+    // A new offer goes only to a runner whose exclusive labels are all on the
+    // run. Checked on the effect, not on standing offers: a later hello on the
+    // same socket may change the labels without withdrawing the offer.
+    for (const e of result.effects as Effect[]) {
+      if (e.type !== 'send' || e.message.type !== 'offer') continue;
+      const exclusive = next.runners[e.runnerId]!.exclusiveLabels ?? [];
+      const labels = getRun(next, e.message.runId).labels;
+      check(
+        exclusive.every((l) => labels.includes(l)),
+        () => `${where()}: run [${labels.join()}] offered to ${e.runnerId} [${exclusive.join()}]`
+      );
+      if (exclusive.length > 0) seen.add('exclusive offer');
+    }
+    // Every active run that isn't LOST names a runner that exists.
+    for (const id of next.active) {
+      const run = getRun(next, id);
+      check(
+        run.status === 'LOST' || Object.hasOwn(next.runners, run.runnerId),
+        () => `${where()}: ${run.status} run ${id} names missing runner ${run.runnerId}`
+      );
+    }
+    if (result.rejection?.code === 'runner_busy') seen.add('removal refused');
+    if (Object.keys(next.runners).length < Object.keys(prev.runners).length) seen.add('removal');
     for (const r of Object.values(next.runners)) {
       // A live runner always has an armed offline deadline.
       if (r.connectionId !== null && !r.offline && !r.revoked) {
@@ -521,7 +555,9 @@ function runSequence(seed: number, steps: number, edges: Set<string>): void {
 describe('fuzz: random message sequences', () => {
   it('never reach an illegal state; terminal states are absorbing; every lifecycle edge is exercised', () => {
     const edges = new Set<string>();
-    for (let seed = 1; seed <= 1000; seed++) runSequence(seed, 250, edges);
+    const seen = new Set<string>();
+    for (let seed = 1; seed <= 1000; seed++) runSequence(seed, 250, edges, seen);
+    expect([...seen].sort()).toEqual(['exclusive offer', 'removal', 'removal refused']);
     // The generator is not vacuous: across the seeds it walks every edge of
     // the lifecycle, so the invariants above were checked on all of them.
     const all = Object.entries(EDGES).flatMap(([from, tos]) => tos.map((to) => `${from}→${to}`));

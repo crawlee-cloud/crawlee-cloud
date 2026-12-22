@@ -54,7 +54,7 @@ One runner per machine. Add machines to add capacity: the API spreads queued run
 - **Refused enrollment:** a rate limit (429, honouring `Retry-After` between 5 s and 5 minutes) or the workspace's runner limit (403 `plan-limit-reached`, every 5 minutes) leaves the token unspent, so the runner retries the same token until it expires. Any other refusal stops it with "Make a new token in the dashboard".
 - **Before enrolling:** checks that `/data` is writable, so the one-time token is never spent on keys that can't be saved.
 - **Lost answer at enrollment:** the new keys are saved in `/data/enroll-pending.json` (0600, tied to the API and the token's hash) before the token is sent. If the API's answer is lost, the retry sends the same keys and the API answers with the same runner, so the token isn't wasted. Needs an API that replays a spent token for the same keys.
-- **Machine id:** `RUNNER_MACHINE_ID`, when set, goes with the enrollment and is noted in `identity.json`. Changing it later (or setting it for an already enrolled runner) does not enroll again: the saved identity is reused. To send a new id, remove the volume and enroll with a new token.
+- **Machine id:** `RUNNER_MACHINE_ID`, when set, goes with the enrollment and is noted in `identity.json`. Keep it unchanged until enrollment has succeeded: a retry after a lost response reuses the same keys, and a host may bind the token to the first id. Changing it later (or setting it for an already enrolled runner) does not enroll again: the saved identity is reused. To send a new id, remove the volume and enroll with a new token.
 
 ## Running Actors
 

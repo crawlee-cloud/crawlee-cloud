@@ -58,9 +58,10 @@ it('enroll body has no machineId when unset', async () => {
 it('a retried enrollment after a lost 201 sends the same machineId', async () => {
   api.spendTokens = true;
   api.dropAnswers = 1;
-  const c = cfg({ RUNNER_ENROLL_TOKEN: 't', RUNNER_MACHINE_ID: 'host-1' });
-  await expect(loadOrEnroll(c)).rejects.toMatchObject({ fatal: false });
-  await loadOrEnroll(c);
+  // The config is read again, as after a restart.
+  const start = () => loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't', RUNNER_MACHINE_ID: 'host-1' }));
+  await expect(start()).rejects.toMatchObject({ fatal: false });
+  await start();
   expect(api.enrolls.map((e) => e.machineId)).toEqual(['host-1', 'host-1']);
   expect(api.enrolls[1].signingKey).toBe(api.enrolls[0].signingKey);
 });

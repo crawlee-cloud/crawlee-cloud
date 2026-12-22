@@ -56,15 +56,20 @@ if (r.rejection) host.reply(r.rejection.code, r.rejection.message);
 | API    | `api.drain`, `api.resume`            | Drain a runner / undo it                                                                                                                                    |
 | API    | `api.release_queue`                  | Free a named local queue's owner                                                                                                                            |
 | Host   | `host.runner_enrolled`               | A runner key was enrolled or re-enrolled (clears a revocation)                                                                                              |
+| Host   | `host.runner_removed`                | Forget a runner whose machine is being deleted (see below)                                                                                                  |
 | Host   | `host.mark_unrecoverable`            | This run must not be recovered (e.g. a spending cap stopped its renewal)                                                                                    |
 | Host   | `host.prune_runs`                    | Drop runs that finished before `finishedBefore` (not those waiting for a retry)                                                                             |
-| Runner | `runner.hello`                       | After auth: connection, process instance, capacity, labels, held leases                                                                                     |
+| Runner | `runner.hello`                       | After auth: connection, process instance, capacity, labels, `exclusiveLabels` (see below), held leases                                                      |
 | Runner | `runner.ping`, `runner.metrics`      | Liveness; metrics renew every listed lease                                                                                                                  |
 | Runner | `runner.accept`, `runner.decline`    | Answer to an offer                                                                                                                                          |
 | Runner | `runner.run_status`                  | Proposed state change: `epoch`, per-run `seq`, status                                                                                                       |
 | Runner | `runner.queue_open`                  | Open a named local queue                                                                                                                                    |
 | Runner | `runner.drained`                     | Drain finished                                                                                                                                              |
 | Host   | `runner.disconnected`, `timer.fired` | Socket closed; a timer fired                                                                                                                                |
+
+`exclusiveLabels` in `runner.hello` is set by the host, and each entry must be in `labels` (otherwise `invalid_message`). The runner is offered only runs that carry all of them; absent means none. Every hello replaces the previous list.
+
+`host.runner_removed` is rejected (`runner_busy`) while an active run that is not `LOST` names the runner, including one only offered to it. Otherwise it deletes the runner's record, cancels its timer and closes any recorded socket (`close_socket`, reason `runner_removed`). An unknown runner is a no-op. Ownership of named local queues survives removal until `api.release_queue`, so a host that deletes the machine should release them.
 
 ### Effects
 
@@ -119,7 +124,7 @@ Then, on npmjs.com, open the package's settings and add a trusted publisher for 
 
 Where the protocol design is silent or ambiguous, this package decided as follows. Each entry gives the decision, the alternative, and why.
 
-1. **The machine picks the runner.** Dispatch runs inside `step`: FIFO by creation, most free slots first, ties by runner ID. _Alternative:_ the host picks and sends an `offer` message. _Why not:_ that would give two sources of truth for capacity.
+1. **The machine picks the runner.** Dispatch runs inside `step`: FIFO by creation; among the runners that fit a run, those with exclusive labels sort ahead of the others and pack (fewest free slots first), the others keep most free slots first, and ties go by runner ID. _Alternative:_ the host picks and sends an `offer` message. _Why not:_ that would give two sources of truth for capacity.
 2. **A lease starts at accept, not at offer.** `LEASED` is an outstanding offer (10 s); accepting starts the lease (`lease_started`, 180 s TTL). _Alternative:_ start the TTL at offer. _Why not:_ billing would include offers that were never accepted.
 3. **Epoch +1 per offer, unchanged by `LOST`.** Once accepted, a run's epoch never changes. Terminal runs reject every runner message whatever its epoch, and tell the runner to kill the container. _Alternative:_ bump the epoch on `LOST`. _Why not:_ recovery needs "the current epoch" to still match.
 4. **Deadlines live in the state; timers only wake the host.** Every step whose message passes validation first applies due deadlines (a message rejected as `invalid_message` returns the state unchanged, deadlines included) (offer expiry, lease lapse, run timeout, grace end), earliest first, and dates each outcome at its deadline (`run_status_changed.at`, `finishedAt`), not at the step that noticed it, so a host that sleeps through its timers records the same history. _Alternative:_ act only on `timer.fired`. _Why not:_ a message arriving after a missed or delayed timer would be judged against stale state.

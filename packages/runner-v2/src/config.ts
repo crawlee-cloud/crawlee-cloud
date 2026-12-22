@@ -15,8 +15,8 @@ export interface RunnerConfig {
   /** Only needed until the runner has enrolled once. */
   enrollToken: string | null;
   /**
-   * The id of the machine this runner is on (`RUNNER_MACHINE_ID`), sent once at enrollment, for a token bound to
-   * one machine. Absent when unset.
+   * The id of the machine this runner is on (`RUNNER_MACHINE_ID`), sent with every enrollment attempt, for a token
+   * bound to one machine. Absent when unset.
    */
   machineId?: string;
   /** Cloudflare Access service-token headers, for an API behind Access (staging). Empty in production. */
