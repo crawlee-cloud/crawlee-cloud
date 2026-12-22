@@ -239,6 +239,17 @@ export interface RunnerEnrolledMessage {
 }
 
 /**
+ * The host is about to delete a runner's machine: forget the runner. Refused
+ * (`runner_busy`) while it is offered or holds a run, so once accepted no lease
+ * can land on it. A `LOST` run does not count; it keeps its `runnerId` and
+ * resolves as usual. An unknown runner is a no-op.
+ */
+export interface RunnerRemovedMessage {
+  type: 'host.runner_removed';
+  runnerId: string;
+}
+
+/**
  * Drop finished runs from the state. The machine never forgets a run by
  * itself, so without this the state (and what the host persists) grows with
  * history; steps themselves don't scan finished runs. A long-lived host
@@ -367,6 +378,7 @@ export type Message =
   | ResumeMessage
   | ReleaseQueueMessage
   | RunnerEnrolledMessage
+  | RunnerRemovedMessage
   | MarkUnrecoverableMessage
   | PruneRunsMessage
   | RunnerHelloMessage
@@ -480,6 +492,7 @@ export type RejectionCode =
   | 'offer_not_pending'
   | 'not_draining'
   | 'leases_active'
+  | 'runner_busy'
   | 'queue_owned_by_other_runner'
   | 'internal_error';
 

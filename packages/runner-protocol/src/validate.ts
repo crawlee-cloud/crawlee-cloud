@@ -70,6 +70,7 @@ const SHAPES: Record<Message['type'], Record<string, Check>> = {
   'api.resume': { runnerId: str },
   'api.release_queue': { queueName: str },
   'host.runner_enrolled': { runnerId: str },
+  'host.runner_removed': { runnerId: str },
   'host.mark_unrecoverable': { runId: str, reason: message },
   'host.prune_runs': {
     finishedBefore: int,

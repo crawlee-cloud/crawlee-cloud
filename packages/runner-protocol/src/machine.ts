@@ -338,6 +338,13 @@ class Tx {
     this.changed = true;
   }
 
+  deleteRunner(id: string): void {
+    if (this.runners === this.base.runners) this.runners = { ...this.base.runners };
+    delete this.runners[id];
+    this.ownRunners.delete(id);
+    this.changed = true;
+  }
+
   takeOrder(): number {
     this.changed = true;
     return this.nextOrder++;
@@ -971,6 +978,32 @@ function onEnrolled(tx: Tx, runnerId: string): Outcome {
   return {};
 }
 
+function onRemoved(tx: Tx, runnerId: string): Outcome {
+  const r = tx.runner(runnerId);
+  if (!r) return {};
+  // A LOST run doesn't count: its machine has stopped answering. It keeps its
+  // runnerId (lease accounting and the lost message need it).
+  const busy = tx.activeIds().some((id) => {
+    const run = tx.run(id)!;
+    return run.runnerId === runnerId && run.status !== 'LOST';
+  });
+  if (busy) {
+    return reject('runner_busy', `runner ${runnerId} is offered or holds a run`, { runnerId });
+  }
+  // The only timer that belongs to a runner; run timers stay with their runs.
+  tx.cancel({ kind: 'offline', runnerId });
+  if (r.connectionId !== null && !r.offline) {
+    tx.emit({
+      type: 'close_socket',
+      runnerId,
+      connectionId: r.connectionId,
+      reason: 'runner_removed',
+    });
+  }
+  tx.deleteRunner(runnerId);
+  return {};
+}
+
 function onMarkUnrecoverable(tx: Tx, runId: string, reason: string): Outcome {
   const run = tx.run(runId);
   if (!run) return reject('unknown_run', `run ${runId} does not exist`, { runId });
@@ -1369,6 +1402,8 @@ function handle(tx: Tx, m: Message): Outcome {
       return {};
     case 'host.runner_enrolled':
       return onEnrolled(tx, m.runnerId);
+    case 'host.runner_removed':
+      return onRemoved(tx, m.runnerId);
     case 'host.mark_unrecoverable':
       return onMarkUnrecoverable(tx, m.runId, m.reason);
     case 'host.prune_runs':
