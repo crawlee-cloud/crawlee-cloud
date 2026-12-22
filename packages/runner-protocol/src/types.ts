@@ -137,6 +137,11 @@ export interface RunnerRecord {
   instanceId: string | null;
   capacity: RunnerCapacity;
   labels: string[];
+  /**
+   * Labels the runner is reserved for: it is offered only runs carrying all of them, and such runners are packed
+   * (fewest free slots first). Optional so records persisted without it stay valid; absent means none.
+   */
+  exclusiveLabels?: string[];
   lastSeenAt: number | null;
   offline: boolean;
   /** Deadline for the OFFLINE check. */
@@ -268,6 +273,8 @@ export interface RunnerHelloMessage {
   instanceId: string;
   capacity: RunnerCapacity;
   labels: string[];
+  /** Set by the host, on every hello (absent means none). Each must be in `labels`. See `RunnerRecord`. */
+  exclusiveLabels?: string[];
   leases: LeaseClaim[];
   /**
    * What this runner can do beyond the base protocol. Hosts that do not know the field ignore it. Only the literal

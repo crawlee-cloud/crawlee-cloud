@@ -80,6 +80,7 @@ const SHAPES: Record<Message['type'], Record<string, Check>> = {
     instanceId: str,
     capacity,
     labels: strArr,
+    exclusiveLabels: opt(strArr),
     leases: claims,
     capabilities: opt(capabilities),
   },
@@ -118,6 +119,12 @@ export function validateMessage(input: unknown): string | null {
   const shape = SHAPES[type as Message['type']];
   for (const [field, check] of Object.entries(shape)) {
     if (!check(input[field])) return `${type}: invalid or missing field "${field}"`;
+  }
+  if (type === 'runner.hello' && input.exclusiveLabels !== undefined) {
+    // Both passed their checks above.
+    const labels = new Set(input.labels as string[]);
+    if (!(input.exclusiveLabels as string[]).every((l) => labels.has(l)))
+      return `${type}: every entry of "exclusiveLabels" must be in "labels"`;
   }
   return null;
 }

@@ -946,6 +946,7 @@ function onEnrolled(tx: Tx, runnerId: string): Outcome {
       instanceId: null,
       capacity: { slots: 0, memoryMb: 0 },
       labels: [],
+      exclusiveLabels: [],
       lastSeenAt: null,
       offline: false,
       offlineCheckAt: null,
@@ -1060,6 +1061,7 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   r.instanceId = m.instanceId;
   r.capacity = { ...m.capacity };
   r.labels = [...m.labels];
+  r.exclusiveLabels = [...(m.exclusiveLabels ?? [])];
   r.lastSeenAt = tx.now;
   r.offline = false;
   if (wasAway) tx.emit({ type: 'runner_status_changed', runnerId: r.id, status: 'online' });
@@ -1478,7 +1480,8 @@ function dispatch(tx: Tx): void {
       return (
         u.slots < r.capacity.slots &&
         u.memoryMb + q.memoryMb <= r.capacity.memoryMb &&
-        q.labels.every((l) => r.labels.includes(l))
+        q.labels.every((l) => r.labels.includes(l)) &&
+        (r.exclusiveLabels ?? []).every((l) => q.labels.includes(l))
       );
     });
 
@@ -1518,7 +1521,14 @@ function dispatch(tx: Tx): void {
       continue;
     }
     const free = (r: RunnerRecord) => r.capacity.slots - (usage.get(r.id)?.slots ?? 0);
-    candidates.sort((a, b) => free(b) - free(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    // Reserved runners first, packed (fewest free) so idle ones show up; then the others, most free first.
+    const reserved = (r: RunnerRecord) => ((r.exclusiveLabels ?? []).length > 0 ? 1 : 0);
+    candidates.sort(
+      (a, b) =>
+        reserved(b) - reserved(a) ||
+        (reserved(a) ? free(a) - free(b) : free(b) - free(a)) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    );
     const chosen = candidates[0]!;
     run.epoch += 1;
     run.runnerId = chosen.id;
