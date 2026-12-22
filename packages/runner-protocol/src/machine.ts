@@ -992,7 +992,7 @@ function onRemoved(tx: Tx, runnerId: string): Outcome {
   }
   // The only timer that belongs to a runner; run timers stay with their runs.
   tx.cancel({ kind: 'offline', runnerId });
-  if (r.connectionId !== null && !r.offline) {
+  if (r.connectionId !== null) {
     tx.emit({
       type: 'close_socket',
       runnerId,

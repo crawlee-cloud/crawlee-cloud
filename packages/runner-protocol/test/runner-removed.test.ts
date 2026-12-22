@@ -197,7 +197,7 @@ describe('host.runner_removed', () => {
     expect(result.effects.map((e) => e.type)).toEqual(['cancel_timer']);
   });
 
-  it('emits no close_socket for an offline runner whose silent socket was never closed', () => {
+  it('closes the socket of an offline runner that was never disconnected', () => {
     const sim = new Sim();
     sim.enroll('r1');
     sim.advance(DEFAULT_CONFIG.offlineAfterMs);
@@ -206,7 +206,26 @@ describe('host.runner_removed', () => {
     const result = remove(sim, 'r1');
 
     expect(result.rejection).toBeUndefined();
-    expect(result.effects.map((e) => e.type)).toEqual(['cancel_timer']);
+    expect(result.effects).toContainEqual({
+      type: 'close_socket',
+      runnerId: 'r1',
+      connectionId: 'r1-c1',
+      reason: 'runner_removed',
+    });
+  });
+
+  it('aborting a LOST run of a removed runner resolves it', () => {
+    const sim = new Sim();
+    lostRun(sim);
+    remove(sim, 'r1');
+    const mark = sim.mark();
+
+    const result = sim.send({ type: 'api.abort', runId: 'run1' });
+
+    expect(result.rejection).toBeUndefined();
+    expect(sim.run('run1').status).toBe('ABORTED');
+    expect(sim.of('lease_ended', mark)).toMatchObject([{ runId: 'run1', runnerId: 'r1' }]);
+    expect(sim.of('send', mark)).toEqual([]);
   });
 
   it('removal of an unknown runner is a no-op', () => {
