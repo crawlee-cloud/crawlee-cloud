@@ -284,7 +284,12 @@ export interface RunnerHelloMessage {
   instanceId: string;
   capacity: RunnerCapacity;
   labels: string[];
-  /** Set by the host, on every hello (absent means none). Each must be in `labels`. See `RunnerRecord`. */
+  /**
+   * Set by the host, on every hello (absent means none). Each must be in `labels`. See `RunnerRecord`.
+   * The runner never supplies it: a host must set it itself and strip any runner-sent value before calling `step`,
+   * or a runner could reserve itself for runs of its choice. A change on the same connection withdraws offers that
+   * no longer fit; leases already running continue.
+   */
   exclusiveLabels?: string[];
   leases: LeaseClaim[];
   /**

@@ -920,6 +920,22 @@ function withdrawOffersTo(tx: Tx, runnerId: string, reason: string): void {
   }
 }
 
+/**
+ * A hello on the same connection can change labels or exclusive labels. Offers
+ * (LEASED) that the new values no longer fit go back to the queue, not counted
+ * as a decline. Leases already past accept (STARTING, RUNNING, ...) are left alone.
+ */
+function withdrawUnfitOffers(tx: Tx, r: RunnerRecord): void {
+  for (const id of [...tx.activeIds()]) {
+    const run = tx.run(id)!;
+    if (run.status !== 'LEASED' || run.runnerId !== r.id) continue;
+    const fits =
+      run.labels.every((l) => r.labels.includes(l)) &&
+      (r.exclusiveLabels ?? []).every((l) => run.labels.includes(l));
+    if (!fits) withdrawOffer(tx, tx.mutRun(run.id), 'labels_changed', false);
+  }
+}
+
 function onDrain(tx: Tx, runnerId: string): Outcome {
   if (!tx.runner(runnerId))
     return reject('unknown_runner', `runner ${runnerId} is not enrolled`, { runnerId });
@@ -1103,6 +1119,7 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   // ignored as stale, so withdraw them here (to the new socket) rather than
   // let each wait out its timeout and count as a decline.
   if (replaced) withdrawOffersTo(tx, r.id, 'replaced');
+  else withdrawUnfitOffers(tx, r);
   // The current mode, every time: a drain or resume sent while the runner had
   // no socket was dropped, and a runner may keep its mode across reconnects.
   tx.sendToRunner(r.id, { type: r.mode === 'active' ? 'resume' : 'drain' });

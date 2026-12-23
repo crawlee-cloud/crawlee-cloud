@@ -197,3 +197,35 @@ describe('exclusiveLabels validation', () => {
     expect(result.state).toBe(before);
   });
 });
+
+describe('a hello that changes labels on the same connection (I1)', () => {
+  const rehello = (sim: Sim, opts: Parameters<typeof helloMessage>[1]) =>
+    sim.send(helloMessage('a', opts));
+
+  it('withdraws a LEASED offer the new exclusiveLabels no longer fit', () => {
+    const sim = new Sim();
+    join(sim, 'a', { labels: ['region:us'] });
+    expect(create(sim, 'r1')).toMatchObject({ status: 'LEASED', runnerId: 'a' });
+    rehello(sim, us);
+    expect(sim.run('r1')).toMatchObject({ status: 'QUEUED', runnerId: null });
+    expect(sim.run('r1').declinedBy).toEqual([]);
+  });
+
+  it('withdraws a LEASED offer whose label the runner dropped', () => {
+    const sim = new Sim();
+    join(sim, 'a', { labels: ['region:us', 'gpu'] });
+    expect(create(sim, 'r1', ['gpu'])).toMatchObject({ status: 'LEASED', runnerId: 'a' });
+    rehello(sim, { labels: ['region:us'] });
+    expect(sim.run('r1')).toMatchObject({ status: 'QUEUED', runnerId: null });
+  });
+
+  it('keeps an offer that still fits, and a RUNNING lease', () => {
+    const sim = new Sim();
+    join(sim, 'a', { labels: ['region:us'] });
+    const epoch = sim.startRun('r1', 'a');
+    create(sim, 'r2', ['region:us']);
+    sim.send({ ...helloMessage('a', us), leases: [{ runId: 'r1', epoch }] });
+    expect(sim.run('r2')).toMatchObject({ status: 'LEASED', runnerId: 'a' });
+    expect(sim.run('r1')).toMatchObject({ status: 'RUNNING', runnerId: 'a' });
+  });
+});
