@@ -588,7 +588,7 @@ describe('migrate --dry-run hardening', () => {
       {
         default: { apiBaseUrl: src.url, token: SRC_TOKEN },
         t: {
-          apiBaseUrl: `${tgt.url.replace('127.0.0.1', '127.0.0.1')}/`,
+          apiBaseUrl: `${tgt.url.replace('http://', 'HTTP://')}/`,
           token: TGT_PROFILE_TOKEN,
         },
       },
