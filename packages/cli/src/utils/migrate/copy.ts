@@ -46,7 +46,7 @@ const data = (body: unknown): Obj => (body as { data?: Obj } | null)?.data ?? {}
 export async function mapLimit<T>(
   items: T[],
   limit: number,
-  fn: (item: T) => Promise<void>
+  fn: (item: T) => Promise<unknown>
 ): Promise<void> {
   let next = 0;
   let failure: unknown;
