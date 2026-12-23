@@ -214,7 +214,7 @@ export async function runMigrate(
       `Done: ${count('created')} created, ${count('already-copied')} already copied, ` +
       `${count('skipped')} skipped, ${failed.length} failed.`;
     if (options.json) {
-      io.out(formatPlanJson(result, { dryRun: false, results }).replace(/\n$/, ''));
+      io.out(safe(formatPlanJson(result, { dryRun: false, results }).replace(/\n$/, '')));
     }
     progress(summary);
     if (failed.length > 0) {

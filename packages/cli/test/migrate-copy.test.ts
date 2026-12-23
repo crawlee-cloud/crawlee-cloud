@@ -51,7 +51,8 @@ interface Fake {
   intercept?: (req: {
     method: string;
     path: string;
-  }) => { status: number; retryAfter?: string } | undefined;
+    auth: string;
+  }) => { status: number; retryAfter?: string; body?: unknown } | undefined;
   /** Applies a dataset-items POST, then answers with this status instead. */
   failAfterWrite?: () => number | undefined;
   maxRecordsInFlight: number;
@@ -108,8 +109,9 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         return json(200, { data: { items: page, total: all.length, offset, limit } });
       };
       const body = () => (raw.length ? (JSON.parse(raw.toString('utf8')) as unknown) : undefined);
-      const hit = f.intercept?.({ method, path: p });
+      const hit = f.intercept?.({ method, path: p, auth: String(req.headers.authorization ?? '') });
       if (hit) {
+        if (hit.body !== undefined) return json(hit.status, hit.body);
         res.writeHead(hit.status, hit.retryAfter ? { 'retry-after': hit.retryAfter } : {});
         return res.end();
       }
@@ -126,7 +128,10 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         return json(201, { data: { id: `new-${String(b.name)}`, ...b } });
       }
       let m = /^\/v2\/acts\/([^/]+)$/.exec(p);
-      if (m) return json(200, { data: f.acts.find((a) => a.id === m[1] || a.name === m[1]) });
+      if (m) {
+        const found = f.acts.find((a) => a.id === m[1] || a.name === m[1]);
+        return found ? json(200, { data: found }) : json(404, { error: { message: 'not found' } });
+      }
       m = /^\/v2\/acts\/([^/]+)\/versions$/.exec(p);
       if (m) {
         const key = decodeURIComponent(m[1]);
@@ -853,12 +858,21 @@ describe('migrate --yes: output and robustness', () => {
       ],
     });
     const tgt = await fake();
-    tgt.intercept = ({ method, path: p }) =>
-      method === 'POST' && p === '/v2/webhooks' ? { status: 400 } : undefined;
+    const echo = (auth: string) => ({
+      status: 400,
+      body: { error: { type: 'bad', message: `rejected ${SECRET} with ${auth}` } },
+    });
+    tgt.intercept = ({ method, path: p, auth }) =>
+      method === 'POST' && p === '/v2/webhooks' ? echo(auth) : undefined;
     const { mod, state } = await setup(src.url);
     for (const json of [false, true]) {
       const c = capture();
-      await mod.runMigrate({ yes: true, json, to: tgt.url, toToken: TGT_TOKEN, state }, c.io);
+      const code = await mod.runMigrate(
+        { yes: true, json, to: tgt.url, toToken: TGT_TOKEN, state },
+        c.io
+      );
+      expect(code).toBe(1);
+      expect(everything(c)).toContain('Failed:'); // the 4xx really was reported
       for (const t of [SRC_TOKEN, TGT_TOKEN, SECRET]) expect(everything(c)).not.toContain(t);
     }
     expect(await fs.readFile(state, 'utf8')).not.toContain(SECRET);
@@ -954,5 +968,33 @@ describe('migrate --yes: output and robustness', () => {
     const c = capture();
     await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io);
     expect(everything(c)).toContain('is trusted');
+  });
+});
+
+describe('migrate --yes: recorded id gone from the target', () => {
+  it('skips an Actor and a key-value store whose recorded id is gone', async () => {
+    const src = await fake({
+      acts: [{ id: 'a', name: 'x' }],
+      versions: { a: [{ versionNumber: '1' }] },
+      stores: [{ id: 'k', name: 'kv', records: { r: [Buffer.from('s'), 'text/plain'] } }],
+    });
+    const tgt = await fake({
+      acts: [{ id: 'other', name: 'x' }],
+      stores: [{ id: 'other-kv', name: 'kv' }],
+    });
+    const { mod, state } = await setup(src.url);
+    await writeState(
+      state,
+      { created: { 'actors:x': 'vanished-act', 'keyValueStores:kv': 'vanished-kv' } },
+      src.url,
+      tgt.url
+    );
+    const c = capture();
+    expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
+      0
+    );
+    expect(nonGet(tgt)).toHaveLength(0);
+    expect(everything(c)).toContain('the Actor this migration created is gone');
+    expect(everything(c)).toContain('the store this migration created is gone');
   });
 });
