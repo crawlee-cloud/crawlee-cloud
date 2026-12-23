@@ -13,7 +13,7 @@
  * first. Every object it creates is named `rv2it-...` and removed.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,13 +25,16 @@ const socket = process.env.RUNNER_DOCKER_SOCKET ?? '/var/run/docker.sock';
 const SDK = process.env.RUNNER_DOCKER_IT_SDK ?? 'apify@3.8.0';
 const P = String(process.pid);
 const img = `rv2it-shim:${P}`;
+/** No docker call may hang the run: a build or a pull is the slow one. */
+const DOCKER_MS = 300_000;
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = resolve(here, '..');
 const protocol = resolve(pkg, '../runner-protocol');
-const sh = (...a: string[]) => execFileSync('docker', a, { encoding: 'utf8' }).trim();
+const sh = (...a: string[]) =>
+  execFileSync('docker', a, { encoding: 'utf8', timeout: DOCKER_MS }).trim();
 const quiet = (...a: string[]) => {
   try {
-    execFileSync('docker', a, { stdio: 'ignore' });
+    execFileSync('docker', a, { stdio: 'ignore', timeout: DOCKER_MS });
   } catch {
     /* already gone */
   }
@@ -179,11 +182,11 @@ describe.skipIf(!enabled)('API shim against a real daemon', () => {
   let dir = '';
 
   beforeAll(() => {
-    execFileSync('npx', ['tsc', '-p', protocol], { stdio: 'inherit' });
-    execFileSync('npx', ['tsc', '-p', pkg], { stdio: 'inherit' });
+    execFileSync('npx', ['tsc', '-p', protocol], { stdio: 'inherit', timeout: DOCKER_MS });
+    execFileSync('npx', ['tsc', '-p', pkg], { stdio: 'inherit', timeout: DOCKER_MS });
     dir = mkdtempSync(join(tmpdir(), 'rv2it-shim-'));
     const app = join(dir, 'app');
-    execFileSync('mkdir', ['-p', app]);
+    mkdirSync(app, { recursive: true });
     writeFileSync(
       join(app, 'package.json'),
       '{"name":"rv2it-actor","private":true,"type":"module"}'
@@ -191,6 +194,7 @@ describe.skipIf(!enabled)('API shim against a real daemon', () => {
     execFileSync('npm', ['install', SDK, '--no-audit', '--no-fund', '--ignore-scripts'], {
       cwd: app,
       stdio: 'inherit',
+      timeout: DOCKER_MS,
     });
     writeFileSync(join(app, 'actor.mjs'), ACTOR);
     writeFileSync(join(dir, 'harness.mjs'), HARNESS);

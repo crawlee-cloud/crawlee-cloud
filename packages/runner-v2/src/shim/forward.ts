@@ -18,7 +18,7 @@
  */
 import http from 'node:http';
 import https from 'node:https';
-import { pipeline, Transform, type Readable } from 'node:stream';
+import { pipeline, PassThrough, Transform, type Readable } from 'node:stream';
 import { createBrotliDecompress } from 'node:zlib';
 import { errorBody } from './server.js';
 
@@ -26,6 +26,10 @@ import { errorBody } from './server.js';
 export const MAX_DECODED_BYTES = 64 * 1024 * 1024;
 /** How long a request body may stall before the request is cut. */
 export const BODY_IDLE_MS = 60_000;
+/** How long the rest of an over-cap body is read and dropped after the 413 went out, before the connection is cut. */
+const OVERSIZE_DRAIN_MS = 300;
+/** ... or this many more bytes, whichever comes first. */
+const OVERSIZE_DRAIN_BYTES = 1024 * 1024;
 
 export interface ForwardOptions {
   /** The enrolled origin. */
@@ -245,7 +249,9 @@ export function forward(
     // a body that stalls is cut, whoever is slow
     const idleMs = o.bodyIdleMs ?? BODY_IDLE_MS;
     let idle: NodeJS.Timeout | undefined;
+    let overCap = false;
     const arm = () => {
+      if (overCap) return;
       clearTimeout(idle);
       idle = setTimeout(() => {
         if (!res.headersSent) {
@@ -269,7 +275,18 @@ export function forward(
       req.once('end', () => clearTimeout(idle));
     }
     res.once('close', () => clearTimeout(idle));
-    const source: Readable = req;
+    // the decode path reads through a buffer stream of its own: a stage failing destroys the pipeline's streams, and
+    // destroying the request itself would reset the connection before the answer reaches a client that is still sending
+    let source: Readable = req;
+    if (decoding) {
+      const pt = new PassThrough();
+      req.on('error', (e) => pt.destroy(e));
+      req.once('close', () => {
+        if (!req.complete) pt.destroy(new Error('request aborted'));
+      });
+      req.pipe(pt);
+      source = pt;
+    }
     let first: 'source' | 'stage' | 'up' | undefined;
     const note = (who: 'source' | 'stage' | 'up') => () => {
       first ??= who;
@@ -293,10 +310,38 @@ export function forward(
         res.destroy();
       } else if (first === 'stage' && !res.headersSent) {
         up.destroy();
-        res.setHeader('connection', 'close');
-        if (e.code === 'ERR_DECODED_TOO_LARGE')
+        if (e.code === 'ERR_DECODED_TOO_LARGE') {
+          // Node resets a connection it closes while the container is still sending, and the answer is lost with
+          // it: so the answer goes out first and the rest of the body is read and dropped for a short grace
+          // a body that has all arrived leaves nothing to reset: close after the answer. Else (still streaming) the
+          // answer goes out and the rest is drained for a bounded time.
+          const complete = req.complete;
+          if (complete) res.setHeader('connection', 'close');
           fail(res, 413, 'payload_too_large', 'the decoded request body is too large');
-        else fail(res, 400, 'bad_request', 'the request body is not valid brotli');
+          if (!complete) {
+            // the stall timer is off from here: this window is the only bound
+            overCap = true;
+            clearTimeout(idle);
+            const sock = req.socket;
+            const cut = () => {
+              clearTimeout(t);
+              sock.destroy();
+            };
+            const t = setTimeout(cut, OVERSIZE_DRAIN_MS);
+            t.unref();
+            let dropped = 0;
+            req.on('data', (c: Buffer) => {
+              dropped += c.length;
+              if (dropped > OVERSIZE_DRAIN_BYTES) cut();
+            });
+            req.once('end', () => clearTimeout(t));
+            sock.once('close', () => clearTimeout(t));
+            req.resume();
+          }
+        } else {
+          res.setHeader('connection', 'close');
+          fail(res, 400, 'bad_request', 'the request body is not valid brotli');
+        }
       } else if (!res.headersSent) {
         o.onFailure?.();
         fail(res, 502, 'bad_gateway', 'the request could not be forwarded');
