@@ -10,6 +10,7 @@ import http from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { JobSpecMount } from '@crawlee-cloud/runner-protocol';
+import { scrubSecrets } from './pullReport.js';
 
 export interface ContainerRequest {
   name: string;
@@ -228,7 +229,17 @@ export class SocketDocker implements DockerEngine {
   }
 
   async pullImage(ref: string): Promise<void> {
-    const auth = await this.registryAuth(ref);
+    const login = await this.registryAuth(ref);
+    try {
+      await this.pull(ref, login?.header ?? null);
+    } catch (e) {
+      // a registry may echo the login back in its error: it never leaves this function
+      if (!login || !(e instanceof DockerError)) throw e;
+      throw new DockerError(scrubSecrets(e.message, login.secrets), e.status);
+    }
+  }
+
+  private async pull(ref: string, auth: string | null): Promise<void> {
     const r = await this.request(
       'POST',
       `/images/create?fromImage=${encodeURIComponent(ref)}`,
@@ -253,7 +264,7 @@ export class SocketDocker implements DockerEngine {
    * The login this machine already has (`docker login` writes `config.json`): only inline `auths` entries are read,
    * not credential helpers. The credential goes to the Docker daemon in the pull request and nowhere else.
    */
-  private async registryAuth(ref: string): Promise<string | null> {
+  private async registryAuth(ref: string): Promise<{ header: string; secrets: string[] } | null> {
     let cfg: { auths?: Record<string, { auth?: string }> };
     try {
       cfg = JSON.parse(
@@ -274,10 +285,12 @@ export class SocketDocker implements DockerEngine {
     if (!username || !rest.length) return null;
     // base64url WITH its `=` padding, as the Docker CLI sends it: the daemon decodes with Go's padded URL decoder,
     // which drops an unpadded last group, so the JSON breaks and the pull silently goes out without credentials
-    return Buffer.from(JSON.stringify({ username, password: rest.join(':') }))
+    const password = rest.join(':');
+    const header = Buffer.from(JSON.stringify({ username, password }))
       .toString('base64')
       .replace(/\+/g, '-')
       .replace(/\//g, '_');
+    return { header, secrets: [password, entry.auth, header, `${username}:${password}`] };
   }
 
   async volumeExists(name: string): Promise<boolean> {

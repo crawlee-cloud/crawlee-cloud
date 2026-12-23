@@ -232,7 +232,7 @@ defineContractSuite('datasets', [
       ]);
       const c = ctx.client.dataset(ds.id);
 
-      const unwound = await c.listItems({ unwind: 'parts' });
+      const unwound = await c.listItems({ unwind: ['parts'] });
       ctx.observe('unwindParts', unwound.items);
       expect(unwound.items).toContainEqual(expect.objectContaining({ name: 'a', p: 1 }));
       expect(unwound.items).toContainEqual(expect.objectContaining({ name: 'a', p: 2 }));
@@ -242,7 +242,7 @@ defineContractSuite('datasets', [
       ctx.observe('flattenMeta', flat.items);
       expect(flat.items[0]).toHaveProperty(['meta.x'], 1);
 
-      const both = await c.listItems({ unwind: 'parts', fields: ['name', 'p'] });
+      const both = await c.listItems({ unwind: ['parts'], fields: ['name', 'p'] });
       ctx.observe('unwindWithFields', both.items);
 
       // Parameters observed only (their exact semantics come from the golden).

@@ -165,3 +165,39 @@ describe('config: API shim', () => {
     expect(loadConfig({ ...base, RUNNER_API_SHIM: ' 1 ' }).apiShim).toBe(true);
   });
 });
+
+describe('config: machine id', () => {
+  const load = (v: string) => loadConfig({ ...base, RUNNER_MACHINE_ID: v });
+
+  it('config reads RUNNER_MACHINE_ID', () => {
+    expect(loadConfig(base).machineId).toBeUndefined();
+    expect(load('   ').machineId).toBeUndefined();
+    expect(load('').machineId).toBeUndefined();
+    expect(load(' a ').machineId).toBe('a');
+    expect(load('vm-1.eu_west:42').machineId).toBe('vm-1.eu_west:42');
+    expect(load('m'.repeat(128)).machineId).toBe('m'.repeat(128));
+  });
+
+  it('config rejects a machine id with spaces', () => {
+    expect(() => load('a b')).toThrow(ConfigError);
+    for (const bad of ['a b', 'a/b', 'é', 'a\nb', 'm'.repeat(129)])
+      expect(() => load(bad)).toThrow(/RUNNER_MACHINE_ID/);
+  });
+
+  it('names the variable and echoes no configuration', () => {
+    let message = '';
+    try {
+      loadConfig({
+        ...base,
+        RUNNER_MACHINE_ID: 'bad value',
+        RUNNER_ENROLL_TOKEN: 'tok-zzz',
+        CF_ACCESS_CLIENT_ID: 'cid-zzz',
+        CF_ACCESS_CLIENT_SECRET: 'sec-zzz',
+      });
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/RUNNER_MACHINE_ID/);
+    expect(message).not.toMatch(/bad value|zzz|example\.com|acme/);
+  });
+});

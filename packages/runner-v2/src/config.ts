@@ -15,6 +15,11 @@ export interface RunnerConfig {
   name: string;
   /** Only needed until the runner has enrolled once. */
   enrollToken: string | null;
+  /**
+   * The id of the machine this runner is on (`RUNNER_MACHINE_ID`), sent with every enrollment attempt, for a token
+   * bound to one machine. Absent when unset.
+   */
+  machineId?: string;
   /** Cloudflare Access service-token headers, for an API behind Access (staging). Empty in production. */
   accessHeaders: Record<string, string>;
   allowedImages: ImagePattern[];
@@ -83,6 +88,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
   if (!!id !== !!secret)
     throw new ConfigError('Set both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET, or neither.');
 
+  const machineId = env.RUNNER_MACHINE_ID?.trim();
+  if (machineId && !/^[A-Za-z0-9._:-]{1,128}$/.test(machineId))
+    throw new ConfigError('RUNNER_MACHINE_ID must be 1 to 128 characters from A-Z a-z 0-9 . _ : -');
+
   const images = env.RUNNER_ALLOWED_IMAGES?.trim();
   if (!images)
     throw new ConfigError(
@@ -145,6 +154,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     dataDir: env.RUNNER_DATA_DIR?.trim() || '/data',
     name: env.RUNNER_NAME?.trim() || hostname(),
     enrollToken: env.RUNNER_ENROLL_TOKEN?.trim() || null,
+    ...(machineId ? { machineId } : {}),
     accessHeaders:
       id && secret ? { 'CF-Access-Client-Id': id, 'CF-Access-Client-Secret': secret } : {},
     allowedImages: parseAllowedImages(images),

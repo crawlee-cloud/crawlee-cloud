@@ -3,6 +3,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { DockerError } from '../src/docker.js';
 import { LogDemux, SocketDocker } from '../src/docker.js';
 
 let dir: string;
@@ -327,4 +328,25 @@ it("reads a container's environment and its address on each network", async () =
   const c = await docker().inspectContainer('abc');
   expect(c?.env).toEqual({ A: '1', B: 'x=y' });
   expect(c?.networks).toEqual({ n0: '172.17.0.2', n1: '' });
+});
+
+it('never lets the docker login into a pull error, in the status or in an error line', async () => {
+  const { writeFile } = await import('node:fs/promises');
+  const auth = Buffer.from('bot:s3cretpw').toString('base64');
+  await writeFile(join(dir, 'config.json'), JSON.stringify({ auths: { 'ghcr.io': { auth } } }));
+  const ref = 'ghcr.io/acme/x@sha256:' + 'a'.repeat(64);
+  const echo = `bad login bot:s3cretpw auth ${auth} password=s3cretpw`;
+  answer = (_q, res) => res.writeHead(401).end(JSON.stringify({ message: echo }));
+  let err = await docker()
+    .pullImage(ref)
+    .catch((e: Error) => e);
+  expect(err).toBeInstanceOf(Error);
+  expect((err as Error).message).not.toMatch(/s3cretpw|c2VjcmV0/);
+  expect((err as DockerError).status).toBe(401);
+  answer = (_q, res) => res.writeHead(200).end(JSON.stringify({ error: echo }) + '\n');
+  err = await docker()
+    .pullImage(ref)
+    .catch((e: Error) => e);
+  expect((err as Error).message).not.toContain('s3cretpw');
+  expect((err as Error).message).not.toContain(auth);
 });

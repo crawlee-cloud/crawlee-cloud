@@ -1,11 +1,12 @@
 /** An in-memory Docker for the run manager's tests. Containers run until the test finishes them. */
-import type {
-  ContainerInfo,
-  ContainerRequest,
-  DockerEngine,
-  ImageInfo,
-  LogStream,
-  NetworkInfo,
+import {
+  DockerError,
+  type ContainerInfo,
+  type ContainerRequest,
+  type DockerEngine,
+  type ImageInfo,
+  type LogStream,
+  type NetworkInfo,
 } from '../src/docker.js';
 
 interface FakeNetwork {
@@ -46,6 +47,8 @@ export class FakeDocker implements DockerEngine {
   volumes = new Map<string, Record<string, string>>();
   containers = new Map<string, FakeContainer>();
   pullFails: string | null = null;
+  /** The HTTP status a failing pull carries (as a DockerError), when the daemon answered. */
+  pullFailStatus: number | null = null;
   /** What a pull leaves behind (repoDigests); null: nothing, as for a wrong digest. */
   pullResult: ((ref: string) => ImageInfo | null) | null = null;
   startFails: string | null = null;
@@ -71,7 +74,12 @@ export class FakeDocker implements DockerEngine {
 
   pullImage(ref: string): Promise<void> {
     this.log(`pullImage ${ref}`);
-    if (this.pullFails) return Promise.reject(new Error(this.pullFails));
+    if (this.pullFails)
+      return Promise.reject(
+        this.pullFailStatus === null
+          ? new Error(this.pullFails)
+          : new DockerError(this.pullFails, this.pullFailStatus)
+      );
     const made = this.pullResult?.(ref);
     if (made) this.images.set(ref, made);
     return Promise.resolve();
