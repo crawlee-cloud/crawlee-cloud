@@ -325,9 +325,14 @@ export class RunManager {
       });
       if (!pc.ok || !pc.vetted) return decline('spec_proxy', pc.refusals.join(','));
       proxy = pc.vetted;
-      if (check.vetted.networkMode !== 'none' && Date.now() < this.noNetworkUntil)
-        return decline('no_network', 'Docker could not create a run network just now');
     }
+    // a run that gets a proxy gateway or an API shim needs a run network of its own
+    if (
+      (proxy !== null || (this.cfg.apiShim && Boolean(spec.env.APIFY_TOKEN))) &&
+      check.vetted.networkMode !== 'none' &&
+      Date.now() < this.noNetworkUntil
+    )
+      return decline('no_network', 'Docker could not create a run network just now');
     if (
       !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
       !isAllowed(repo, this.cfg.allowedImages)

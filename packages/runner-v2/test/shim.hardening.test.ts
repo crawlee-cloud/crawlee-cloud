@@ -1,0 +1,338 @@
+/** The shim's request framing, isolation and limits, over loopback against a fake API. */
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import net, { type AddressInfo } from 'node:net';
+import { brotliCompressSync } from 'node:zlib';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ApiShim, type ShimOptions } from '../src/shim/server.js';
+
+interface Seen {
+  method: string;
+  url: string;
+  headers: IncomingMessage['headers'];
+  body: Buffer;
+  port: number;
+}
+const servers: Server[] = [];
+const shims: ApiShim[] = [];
+const socks: net.Socket[] = [];
+afterEach(async () => {
+  for (const s of socks.splice(0)) s.destroy();
+  for (const s of shims.splice(0)) await s.close();
+  for (const s of servers.splice(0)) {
+    s.closeAllConnections();
+    await new Promise((r) => s.close(r));
+  }
+});
+
+interface Api {
+  url: string;
+  seen: Seen[];
+  hang: boolean;
+  aborted: number;
+  setCookie: boolean;
+  location?: string;
+}
+async function api(): Promise<Api> {
+  const a: Api = { url: '', seen: [], hang: false, aborted: 0, setCookie: true };
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('aborted', () => a.aborted++);
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      a.seen.push({
+        method: req.method ?? '',
+        url: req.url ?? '',
+        headers: req.headers,
+        body: Buffer.concat(chunks),
+        port: req.socket.remotePort ?? 0,
+      });
+      if (a.hang) return;
+      if (a.setCookie) {
+        res.setHeader('set-cookie', ['CF_Authorization=jwt.secret; Path=/', 'CF_AppSession=s1']);
+      }
+      if (a.location) {
+        res.statusCode = 302;
+        res.setHeader('location', a.location);
+        return void res.end();
+      }
+      res.end(`resp-for ${req.url}`);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  a.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  servers.push(server);
+  return a;
+}
+
+async function shim(a: Api, o: Partial<ShimOptions> = {}, token = 'T') {
+  const s = new ApiShim({ host: '127.0.0.1', upstream: a.url, token, ...o });
+  shims.push(s);
+  const addr = await s.start();
+  s.allowSubnet('127.0.0.0/8', []);
+  return { s, port: addr.port, base: `http://127.0.0.1:${addr.port}` };
+}
+
+function raw(port: number, data: string, waitMs = 300): Promise<string> {
+  return new Promise((resolve) => {
+    const c = net.connect(port, '127.0.0.1');
+    socks.push(c);
+    let out = '';
+    c.on('data', (d: Buffer) => (out += d.toString()));
+    c.on('error', () => undefined);
+    c.write(data);
+    setTimeout(() => {
+      c.destroy();
+      resolve(out);
+    }, waitMs);
+  });
+}
+const status = (r: string) => Number(/^HTTP\/1\.1 (\d{3})/.exec(r)?.[1] ?? 0);
+const smug = 'GET /v2/smuggled?token=T HTTP/1.1\r\nHost: x\r\nX-Smuggled: 1\r\n\r\n';
+const chunked = `${smug.length.toString(16)}\r\n${smug}\r\n0\r\n\r\n`;
+
+describe('shim: request framing', () => {
+  it('a GET with a chunked body is refused 400 and nothing is forwarded', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    const r = await raw(
+      port,
+      `GET /v2/a?token=T HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n${chunked}`
+    );
+    expect(status(r)).toBe(400);
+    expect(a.seen).toEqual([]);
+  });
+
+  it('a DELETE with a body and `Connection: content-length` is refused 400', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    const r = await raw(
+      port,
+      `DELETE /v2/a?token=T HTTP/1.1\r\nHost: x\r\nConnection: content-length\r\nContent-Length: ${smug.length}\r\n\r\n${smug}`
+    );
+    expect(status(r)).toBe(400);
+    expect(a.seen).toEqual([]);
+  });
+
+  it.each(['HEAD', 'OPTIONS', 'TRACE'])('%s with a body is refused 400', async (m) => {
+    const a = await api();
+    const { port } = await shim(a);
+    const r = await raw(
+      port,
+      `${m} /v2/a?token=T HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd`
+    );
+    expect(status(r)).toBe(400);
+    expect(a.seen).toEqual([]);
+  });
+
+  it('a POST with a chunked body that holds a request arrives as one request with that exact body', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    const r = await raw(
+      port,
+      `POST /v2/a?token=T HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n${chunked}`
+    );
+    expect(status(r)).toBe(200);
+    expect(a.seen).toHaveLength(1);
+    expect(a.seen[0]?.body.toString()).toBe(smug);
+    expect(a.seen[0]?.headers['x-smuggled']).toBeUndefined();
+  });
+
+  it('Connection tokens cannot remove content-length, authorization, host or transfer-encoding', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    const r = await raw(
+      port,
+      `POST /v2/a HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer T\r\nConnection: content-length, authorization, host, transfer-encoding\r\nContent-Length: 5\r\n\r\nhello`
+    );
+    expect(status(r)).toBe(200);
+    expect(a.seen).toHaveLength(1);
+    const h = a.seen[0]?.headers;
+    expect(a.seen[0]?.body.toString()).toBe('hello');
+    expect(h?.['content-length']).toBe('5');
+    expect(h?.authorization).toBe('Bearer T');
+  });
+
+  it('a decoded brotli body is sent chunked, never unframed', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    const body = brotliCompressSync(Buffer.from('plain text'));
+    const head = `POST /v2/a?token=T HTTP/1.1\r\nHost: x\r\nContent-Encoding: br\r\nContent-Length: ${body.length}\r\n\r\n`;
+    const c = net.connect(port, '127.0.0.1');
+    socks.push(c);
+    c.write(Buffer.concat([Buffer.from(head), body]));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(a.seen).toHaveLength(1);
+    expect(a.seen[0]?.body.toString()).toBe('plain text');
+    expect(a.seen[0]?.headers['transfer-encoding']).toBe('chunked');
+    expect(a.seen[0]?.headers['content-length']).toBeUndefined();
+  });
+});
+
+describe('shim: runs share nothing upstream', () => {
+  it('two shims on one upstream never share an upstream connection', async () => {
+    const a = await api();
+    const A = await shim(a, {}, 'TA');
+    const B = await shim(a, {}, 'TB');
+    for (let i = 0; i < 3; i++) {
+      await fetch(`${A.base}/v2/a${i}?token=TA`).then((r) => r.text());
+      await fetch(`${B.base}/v2/b${i}?token=TB`).then((r) => r.text());
+    }
+    const portsA = new Set(a.seen.filter((s) => s.url.startsWith('/v2/a')).map((s) => s.port));
+    const portsB = new Set(a.seen.filter((s) => s.url.startsWith('/v2/b')).map((s) => s.port));
+    expect(portsA.size).toBeGreaterThan(0);
+    expect(portsB.size).toBeGreaterThan(0);
+    for (const p of portsA) expect(portsB.has(p)).toBe(false);
+  });
+
+  it('B never receives a response meant for A after A tries to smuggle', async () => {
+    const a = await api();
+    const A = await shim(a, {}, 'TA');
+    const B = await shim(a, {}, 'TB');
+    await raw(
+      A.port,
+      `POST /v2/a?token=TA HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n${chunked.replace('T HTTP', 'TA HTTP')}`
+    );
+    const r = await fetch(`${B.base}/v2/b?token=TB`);
+    expect(await r.text()).toBe('resp-for /v2/b?token=TB');
+  });
+});
+
+describe('shim: cookies', () => {
+  it('set-cookie never reaches the container and its cookie never reaches the API', async () => {
+    const a = await api();
+    const { base } = await shim(a);
+    const r = await fetch(`${base}/v2/a?token=T`, {
+      headers: { cookie: 'mine=1', 'set-cookie': 'x=y' },
+    });
+    await r.text();
+    expect(r.headers.get('set-cookie')).toBeNull();
+    expect(a.seen[0]?.headers.cookie).toBeUndefined();
+  });
+});
+
+describe('shim: limits', () => {
+  it('the 65th connection is closed', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    const open: net.Socket[] = [];
+    for (let i = 0; i < 64; i++) {
+      const c = net.connect(port, '127.0.0.1');
+      c.on('error', () => undefined);
+      socks.push(c);
+      open.push(c);
+    }
+    await new Promise((r) => setTimeout(r, 200));
+    const extra = net.connect(port, '127.0.0.1');
+    socks.push(extra);
+    extra.on('error', () => undefined);
+    const closed = await new Promise<boolean>((res) => {
+      extra.on('close', () => res(true));
+      setTimeout(() => res(false), 500);
+    });
+    expect(closed).toBe(true);
+    expect(open.every((c) => !c.destroyed)).toBe(true);
+  });
+
+  it('the 33rd in-flight request gets 503', async () => {
+    const a = await api();
+    a.hang = true;
+    const { base } = await shim(a);
+    const ctl = new AbortController();
+    const first = Array.from({ length: 32 }, (_, i) =>
+      fetch(`${base}/v2/h${i}?token=T`, { signal: ctl.signal }).catch(() => undefined)
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const r = await fetch(`${base}/v2/over?token=T`);
+    expect(r.status).toBe(503);
+    ctl.abort();
+    await Promise.all(first);
+  });
+
+  it('a body that trickles is cut after the idle timeout', async () => {
+    const a = await api();
+    const { port } = await shim(a, { bodyIdleMs: 200 });
+    const c = net.connect(port, '127.0.0.1');
+    socks.push(c);
+    let out = '';
+    c.on('data', (d: Buffer) => (out += d.toString()));
+    c.on('error', () => undefined);
+    c.write('POST /v2/a?token=T HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc');
+    const closed = await new Promise<boolean>((res) => {
+      c.on('close', () => res(true));
+      setTimeout(() => res(false), 1500);
+    });
+    expect(closed).toBe(true);
+    expect(a.seen).toEqual([]);
+    expect(out === '' || status(out) === 408).toBe(true);
+  });
+
+  it('decoded brotli bytes are capped: 413 and the upstream request is aborted', async () => {
+    const a = await api();
+    const { base } = await shim(a, { maxDecodedBytes: 1 << 20 });
+    const bomb = brotliCompressSync(Buffer.alloc(8 << 20));
+    const r = await fetch(`${base}/v2/a?token=T`, {
+      method: 'POST',
+      body: bomb,
+      headers: { 'content-encoding': 'br' },
+    });
+    expect(r.status).toBe(413);
+    await new Promise((x) => setTimeout(x, 200));
+    expect(a.seen.every((s) => s.body.length <= (1 << 20) + 65536)).toBe(true);
+    expect(a.seen).toEqual([]);
+  });
+});
+
+describe('shim: request target', () => {
+  it.each([
+    ['a fragment', '/v2/a?token=T#&token=OTHER'],
+    ['a backslash', '/\\evil.example/v2?token=T'],
+    ['a control character', '/v2/a%00?token=T'.replace('%00', '\u0001')],
+  ])('%s is refused 400 before authorising', async (_n, target) => {
+    const a = await api();
+    const { port } = await shim(a);
+    const r = await raw(port, `GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n`);
+    expect(status(r)).toBe(400);
+    expect(a.seen).toEqual([]);
+  });
+
+  it('the normalised path is what is forwarded and what an interceptor sees', async () => {
+    const a = await api();
+    const urls: string[] = [];
+    const { base } = await shim(a, {
+      interceptors: [
+        {
+          beforeForward: (q) => {
+            urls.push(q.url);
+            return undefined;
+          },
+        },
+      ],
+    });
+    const r = await raw(
+      Number(new URL(base).port),
+      'GET /v2/x/../b?token=T HTTP/1.1\r\nHost: x\r\n\r\n'
+    );
+    expect(status(r)).toBe(200);
+    expect(a.seen[0]?.url).toBe('/v2/b?token=T');
+    expect(urls).toEqual(['/v2/b?token=T']);
+  });
+});
+
+describe('shim: redirects', () => {
+  it('a same-origin absolute Location is rewritten to the shim', async () => {
+    const a = await api();
+    const { base } = await shim(a);
+    a.location = `${a.url}/v2/next?x=1`;
+    const r = await fetch(`${base}/v2/a?token=T`, { redirect: 'manual' });
+    expect(r.status).toBe(302);
+    expect(r.headers.get('location')).toBe(`${base}/v2/next?x=1`);
+  });
+
+  it('a relative Location is passed as it is', async () => {
+    const a = await api();
+    const { base } = await shim(a);
+    a.location = '/v2/next';
+    const r = await fetch(`${base}/v2/a?token=T`, { redirect: 'manual' });
+    expect(r.headers.get('location')).toBe('/v2/next');
+  });
+});

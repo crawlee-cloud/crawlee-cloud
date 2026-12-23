@@ -7,13 +7,23 @@
  *  - A `content-encoding: br` request body is decoded here and the header dropped (the API may not read it).
  *  - Hop-by-hop headers are dropped on both legs. The runner's access headers are added to the request (replacing
  *    any header of the same name from the container), and a response header of such a name is dropped.
- *  - A redirect is never followed. One that stays on the enrolled origin is passed back as it is; any other is 502.
+ *  - A redirect is never followed. One that stays on the enrolled origin is passed back (an absolute Location is
+ *    rewritten to the shim's own address); any other is 502.
+ *  - Framing is always explicit upstream: a method that carries no body is refused when the container sends one
+ *    (400), `Connection` tokens never remove framing or credentials, and the connections to the API belong to this
+ *    shim alone (`agent`), so nothing of one run can be read by another.
+ *  - Cookies are neither sent nor returned: the API's access cookies are the runner's, not the Actor's.
  */
 import http from 'node:http';
 import https from 'node:https';
-import { pipeline, type Readable, type Transform } from 'node:stream';
+import { pipeline, Transform, type Readable } from 'node:stream';
 import { createBrotliDecompress } from 'node:zlib';
 import { errorBody } from './server.js';
+
+/** Largest decoded brotli body forwarded. */
+export const MAX_DECODED_BYTES = 64 * 1024 * 1024;
+/** How long a request body may stall before the request is cut. */
+export const BODY_IDLE_MS = 60_000;
 
 export interface ForwardOptions {
   /** The enrolled origin. */
@@ -21,7 +31,21 @@ export interface ForwardOptions {
   /** Header names are matched case-insensitively. */
   extraHeaders: Record<string, string>;
   onFailure?: () => void;
+  /** The connections to the API, owned by the shim. */
+  agent?: http.Agent;
+  /** The path and query to send: the same parse that was authorised. Default: the request's own. */
+  path?: string;
+  /** `http://host:port` of the shim, for rewriting a Location. */
+  selfOrigin?: string;
+  maxDecodedBytes?: number;
+  bodyIdleMs?: number;
 }
+
+/** Methods that carry no body here: one sent anyway could be read as a second request upstream. */
+const NO_BODY = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE', 'DELETE']);
+/** Never removable through `Connection`. */
+const PROTECTED = new Set(['content-length', 'transfer-encoding', 'authorization', 'host']);
+const COOKIES = new Set(['cookie', 'cookie2', 'set-cookie', 'set-cookie2']);
 
 /** RFC 9110 section 7.6.1, plus `host` and the proxy headers. */
 const HOP_BY_HOP = new Set([
@@ -43,7 +67,10 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 function connectionNames(h: string | string[] | undefined): Set<string> {
   const out = new Set<string>();
   for (const v of Array.isArray(h) ? h : h ? [h] : [])
-    for (const t of v.split(',')) if (t.trim()) out.add(t.trim().toLowerCase());
+    for (const t of v.split(',')) {
+      const n = t.trim().toLowerCase();
+      if (n && !PROTECTED.has(n)) out.add(n);
+    }
   return out;
 }
 
@@ -57,13 +84,17 @@ export function requestHeaders(
   const out: http.OutgoingHttpHeaders = {};
   for (const [k, v] of Object.entries(incoming)) {
     if (v === undefined) continue;
-    if (HOP_BY_HOP.has(k) || drop.has(k) || mine.has(k)) continue;
+    if (HOP_BY_HOP.has(k) || drop.has(k) || mine.has(k) || COOKIES.has(k)) continue;
     // the Host of the upstream is set by the request itself; Expect is answered by this server, not the API
     if (k === 'host' || k === 'expect') continue;
     // the decoded body has another length and no encoding
     if (decoding && (k === 'content-encoding' || k === 'content-length')) continue;
     out[k] = v;
   }
+  // the body is framed here, never left to what the container claimed
+  if (decoding) out['transfer-encoding'] = 'chunked';
+  else if (incoming['content-length'] === undefined && incoming['transfer-encoding'] !== undefined)
+    out['transfer-encoding'] = 'chunked';
   for (const [k, v] of Object.entries(extra)) out[k.toLowerCase()] = v;
   return out;
 }
@@ -77,10 +108,30 @@ export function responseHeaders(
   const out: http.OutgoingHttpHeaders = {};
   for (const [k, v] of Object.entries(upstream)) {
     if (v === undefined) continue;
-    if (HOP_BY_HOP.has(k) || drop.has(k) || mine.has(k)) continue;
+    if (HOP_BY_HOP.has(k) || drop.has(k) || mine.has(k) || COOKIES.has(k)) continue;
     out[k] = v;
   }
   return out;
+}
+
+const hasBody = (h: http.IncomingHttpHeaders) =>
+  h['transfer-encoding'] !== undefined ||
+  (h['content-length'] ?? '0').trim().replace(/^0+/, '') !== '';
+
+/** Counts bytes and fails the stream past `max`. */
+function limit(max: number): Transform {
+  let n = 0;
+  return new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      n += chunk.length;
+      if (n > max) {
+        const e = new Error('decoded body too large') as NodeJS.ErrnoException;
+        e.code = 'ERR_DECODED_TOO_LARGE';
+        return cb(e);
+      }
+      cb(null, chunk);
+    },
+  });
 }
 
 function fail(res: http.ServerResponse, status: number, type: string, message: string): void {
@@ -99,6 +150,12 @@ export function forward(
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     const origin = new URL(o.upstream);
+    if (NO_BODY.has(req.method ?? '') && hasBody(req.headers)) {
+      req.resume();
+      res.setHeader('connection', 'close');
+      fail(res, 400, 'bad_request', `${req.method} requests carry no body`);
+      return resolve();
+    }
     const decoding = isBrotli(req.headers['content-encoding']);
     const client = origin.protocol === 'https:' ? https : http;
     let done = false;
@@ -115,7 +172,8 @@ export function forward(
         port: origin.port || undefined,
         method: req.method,
         // origin-form was checked: only the path and query of the request are used
-        path: req.url,
+        path: o.path ?? req.url,
+        agent: o.agent,
         headers: requestHeaders(req.headers, o.extraHeaders, decoding),
         // a redirect is never followed (node's client never does), and the host is the one the runner enrolled with
         setHost: true,
@@ -138,11 +196,19 @@ export function forward(
             return end();
           }
         }
-        res.writeHead(
-          status,
-          answer.statusMessage,
-          responseHeaders(answer.headers, o.extraHeaders)
-        );
+        const out = responseHeaders(answer.headers, o.extraHeaders);
+        if (REDIRECTS.has(status) && typeof location === 'string' && o.selfOrigin) {
+          // an absolute address on the API would send the container around the shim
+          if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(location.trim())) {
+            try {
+              const u = new URL(location, origin);
+              out.location = `${o.selfOrigin}${u.pathname}${u.search}${u.hash}`;
+            } catch {
+              /* checked above */
+            }
+          }
+        }
+        res.writeHead(status, answer.statusMessage, out);
         pipeline(answer, res, () => end());
       }
     );
@@ -157,14 +223,39 @@ export function forward(
       if (!res.writableFinished) up.destroy();
       end();
     });
+    // a body that stalls is cut, whoever is slow
+    const idleMs = o.bodyIdleMs ?? BODY_IDLE_MS;
+    let idle: NodeJS.Timeout | undefined;
+    const arm = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => {
+        if (!res.headersSent) {
+          res.statusCode = 408;
+          res.setHeader('connection', 'close');
+          res.end(errorBody('request_timeout', 'the request body stalled'), () => req.destroy());
+        } else req.destroy();
+        up.destroy();
+      }, idleMs);
+      idle.unref();
+    };
+    if (!req.complete) {
+      arm();
+      req.on('data', arm);
+      req.once('end', () => clearTimeout(idle));
+    }
+    res.once('close', () => clearTimeout(idle));
     const source: Readable = req;
     const stages: Array<Readable | Transform | http.ClientRequest> = decoding
-      ? [source, createBrotliDecompress(), up]
+      ? [source, createBrotliDecompress(), limit(o.maxDecodedBytes ?? MAX_DECODED_BYTES), up]
       : [source, up];
     pipeline(stages as [Readable, ...Transform[], http.ClientRequest], (e) => {
       if (!e) return;
       // a body that cannot be decoded is the container's error; any other is the leg's
-      if (!res.headersSent && decoding && e.code?.startsWith('ERR_BROTLI')) {
+      if (!res.headersSent && decoding && e.code === 'ERR_DECODED_TOO_LARGE') {
+        up.destroy();
+        res.setHeader('connection', 'close');
+        fail(res, 413, 'payload_too_large', 'the decoded request body is too large');
+      } else if (!res.headersSent && decoding && e.code?.startsWith('ERR_BROTLI')) {
         up.destroy();
         fail(res, 400, 'bad_request', 'the request body is not valid brotli');
       } else if (!res.headersSent) {

@@ -38,8 +38,8 @@ export interface RunnerConfig {
    */
   selfContainer: string | null;
   /**
-   * Whether each run's container reaches the API through the run's local API shim (`RUNNER_API_SHIM`, on unless
-   * it is `0`; see the README, "API shim"). Off: the container gets the environment from the job spec as it is.
+   * Whether each run's container reaches the API through the run's local API shim (`RUNNER_API_SHIM=1`, off by
+   * default; see the README, "API shim"). Off: the container gets the environment from the job spec as it is.
    */
   apiShim: boolean;
   /**
@@ -144,7 +144,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     pullTimeoutSecs: pull,
     jobSpecSigningKey: specKey,
     selfContainer: self,
-    apiShim: env.RUNNER_API_SHIM?.trim() !== '0',
+    apiShim: env.RUNNER_API_SHIM?.trim() === '1',
     apifyProxyUpstream,
   };
 }

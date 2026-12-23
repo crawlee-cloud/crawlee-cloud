@@ -146,11 +146,11 @@ describe('config: apify proxy upstream override', () => {
 });
 
 describe('config: API shim', () => {
-  it('is on unless RUNNER_API_SHIM is 0', () => {
-    expect(loadConfig(base).apiShim).toBe(true);
-    expect(loadConfig({ ...base, RUNNER_API_SHIM: '1' }).apiShim).toBe(true);
-    expect(loadConfig({ ...base, RUNNER_API_SHIM: '' }).apiShim).toBe(true);
+  it('is off unless RUNNER_API_SHIM is 1', () => {
+    expect(loadConfig(base).apiShim).toBe(false);
+    expect(loadConfig({ ...base, RUNNER_API_SHIM: '' }).apiShim).toBe(false);
     expect(loadConfig({ ...base, RUNNER_API_SHIM: '0' }).apiShim).toBe(false);
-    expect(loadConfig({ ...base, RUNNER_API_SHIM: ' 0 ' }).apiShim).toBe(false);
+    expect(loadConfig({ ...base, RUNNER_API_SHIM: '1' }).apiShim).toBe(true);
+    expect(loadConfig({ ...base, RUNNER_API_SHIM: ' 1 ' }).apiShim).toBe(true);
   });
 });

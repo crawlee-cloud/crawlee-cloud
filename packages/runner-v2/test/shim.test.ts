@@ -312,7 +312,7 @@ describe('API shim: the upstream', () => {
     expect(other.seen).toEqual([]);
   });
 
-  it('a relative or same-origin redirect is passed back unchanged, not followed', async () => {
+  it('a relative redirect is passed back unchanged and a same-origin one points at the shim, neither is followed', async () => {
     const api = await fakeApi();
     api.handler = (req, _b, res) => {
       res.statusCode = 307;
@@ -323,7 +323,7 @@ describe('API shim: the upstream', () => {
     for (const p of ['/a', '/c']) {
       const r = await fetch(`${base}${p}`, { headers: auth, redirect: 'manual' });
       expect(r.status).toBe(307);
-      expect(r.headers.get('location')).toBe(p === '/a' ? '/b' : `${api.url}/b`);
+      expect(r.headers.get('location')).toBe(p === '/a' ? '/b' : `${base}/b`);
     }
     expect(api.seen.map((s) => s.url)).toEqual(['/a', '/c']);
   });

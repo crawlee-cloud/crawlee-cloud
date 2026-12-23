@@ -2033,6 +2033,21 @@ describe('RunManager: the API shim', () => {
     shims = [];
   });
 
+  it('after a network create fails, an offer that would get a shim is declined no_network, one that needs none is taken', async () => {
+    const rm = makeS(cfg({ RUNNER_API_SHIM: '1', RUNNER_SLOTS: '4', RUNNER_MEMORY_MB: '4096' }));
+    docker.createNetworkFails = 'all predefined address pools have been fully subnetted';
+    rm.onOffer(offer(spec({ runId: 'run1', env: { APIFY_TOKEN: 'tok' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    rm.onOffer(offer(spec({ runId: 'run2', env: { APIFY_TOKEN: 'tok' } })));
+    expect(declined()).toBe('no_network');
+    // no token: no shim, no network needed
+    rm.onOffer(offer(spec({ runId: 'run3', env: {} })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+    expect(sent.filter((m) => m.type === 'decline')).toHaveLength(1);
+  });
+
   it('on: a run network, a shim, the env pointing at it, the label, and only the container served', async () => {
     const rm = makeS();
     await startRun(rm, spec({ env: { APIFY_TOKEN: 'tok', OTHER: 'x' } }));
