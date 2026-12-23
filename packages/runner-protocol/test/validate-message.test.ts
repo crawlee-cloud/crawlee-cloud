@@ -58,9 +58,63 @@ const idFields = (type: string): string[] =>
     return c('a') && !c('') && !c('__proto__');
   });
 
+const CONN = ['runnerId', 'connectionId'];
+// Declared independently of SHAPES, so a shape that loses a required or id check fails here.
+// A new message type fails the key-equality test until it is declared.
+const EXPECTED_REQUIRED: Record<string, string[]> = {
+  'api.create_run': ['runId'],
+  'api.abort': ['runId'],
+  'api.set_status': ['runId', 'status'],
+  'api.drain': ['runnerId'],
+  'api.resume': ['runnerId'],
+  'api.release_queue': ['queueName'],
+  'host.runner_enrolled': ['runnerId'],
+  'host.mark_unrecoverable': ['runId', 'reason'],
+  'host.prune_runs': ['finishedBefore'],
+  'runner.hello': [...CONN, 'instanceId', 'capacity', 'labels', 'leases'],
+  'runner.ping': CONN,
+  'runner.metrics': [...CONN, 'leases'],
+  'runner.accept': [...CONN, 'runId', 'epoch'],
+  'runner.decline': [...CONN, 'runId', 'epoch'],
+  'runner.run_status': [...CONN, 'runId', 'epoch', 'seq', 'status'],
+  'runner.drained': CONN,
+  'runner.queue_open': [...CONN, 'runId', 'epoch', 'queueName'],
+  'runner.disconnected': CONN,
+  'timer.fired': ['timer'],
+};
+const EXPECTED_ID_FIELDS: Record<string, string[]> = {
+  'api.create_run': ['runId', 'retryOf'],
+  'api.abort': ['runId'],
+  'api.set_status': ['runId', 'status'],
+  'api.drain': ['runnerId'],
+  'api.resume': ['runnerId'],
+  'api.release_queue': ['queueName'],
+  'host.runner_enrolled': ['runnerId'],
+  'host.mark_unrecoverable': ['runId'],
+  'host.prune_runs': [],
+  'runner.hello': [...CONN, 'instanceId'],
+  'runner.ping': CONN,
+  'runner.metrics': CONN,
+  'runner.accept': [...CONN, 'runId'],
+  'runner.decline': [...CONN, 'runId'],
+  'runner.run_status': [...CONN, 'runId'],
+  'runner.drained': CONN,
+  'runner.queue_open': [...CONN, 'runId', 'queueName'],
+  'runner.disconnected': CONN,
+  'timer.fired': [],
+};
+const sorted = (a: string[]): string[] => [...a].sort();
+
 describe('validateMessage negative table (generated from SHAPES)', () => {
-  it('covers every message type', () => {
-    expect(types.length).toBeGreaterThan(15);
+  it('covers every message type, declared independently', () => {
+    expect(sorted(Object.keys(EXPECTED_REQUIRED))).toEqual(sorted(types));
+    expect(sorted(Object.keys(EXPECTED_ID_FIELDS))).toEqual(sorted(types));
+    expect(types.length).toBe(Object.keys(EXPECTED_REQUIRED).length);
+  });
+
+  it.each(types)('%s: required and id fields match the declaration', (type) => {
+    expect(sorted(required(type))).toEqual(sorted(EXPECTED_REQUIRED[type] ?? []));
+    expect(sorted(idFields(type))).toEqual(sorted(EXPECTED_ID_FIELDS[type] ?? []));
   });
 
   describe.each(types)('%s', (type) => {
@@ -157,6 +211,11 @@ describe('validateMessage edge cases', () => {
       '"labels"'
     );
     expect(validateMessage({ ...hello, leases: leases(MAX_LIST_LENGTH) })).toBeNull();
+    const metrics = validMessage('runner.metrics');
+    expect(validateMessage({ ...metrics, leases: leases(MAX_LIST_LENGTH) })).toBeNull();
+    expect(validateMessage({ ...metrics, leases: leases(MAX_LIST_LENGTH + 1) })).toContain(
+      '"leases"'
+    );
     expect(validateMessage({ ...hello, leases: leases(MAX_LIST_LENGTH + 1) })).toContain(
       '"leases"'
     );
