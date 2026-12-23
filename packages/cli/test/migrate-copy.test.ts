@@ -1816,3 +1816,123 @@ describe('migrate --yes: copy mapping (I3-I9)', () => {
     expect(saved.completed['datasets:ds']).toBeUndefined();
   });
 });
+
+describe('migrate lock file and stdin', () => {
+  const copyArgs = (tgtUrl: string, state: string) => ({
+    yes: true,
+    to: tgtUrl,
+    toToken: TGT_TOKEN,
+    state,
+  });
+
+  it('I11: a second run is refused while the lock holder is alive, and leaves the lock alone', async () => {
+    const src = await fake({ acts: [{ id: 'a1', name: 'x', title: 'T' }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    const lockFile = `${state}.lock`;
+    await fs.writeJson(lockFile, { pid: process.pid, startedAt: '2026-01-01T00:00:00.000Z' });
+    const c = capture();
+    expect(await mod.runMigrate(copyArgs(tgt.url, state), c.io)).toBe(1);
+    expect(c.err.join('\n')).toMatch(/another migrate run/i);
+    expect(tgt.posted).toHaveLength(0);
+    expect(await fs.pathExists(lockFile)).toBe(true);
+  });
+
+  it('I11: the lock exists during the copy and is removed after a normal run', async () => {
+    const src = await fake({ acts: [{ id: 'a1', name: 'x', title: 'T' }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    let seen: { pid: number } | undefined;
+    tgt.intercept = ({ method }) => {
+      if (method === 'POST' && fs.pathExistsSync(`${state}.lock`)) {
+        seen = fs.readJsonSync(`${state}.lock`);
+      }
+      return undefined;
+    };
+    expect(await mod.runMigrate(copyArgs(tgt.url, state), capture().io)).toBe(0);
+    expect(seen?.pid).toBe(process.pid);
+    expect(await fs.pathExists(`${state}.lock`)).toBe(false);
+  });
+
+  it('I11: the lock is removed when the run fails', async () => {
+    const src = await fake({ acts: [{ id: 'a1', name: 'x', title: 'T' }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    await fs.writeFile(state, 'not json');
+    expect(await mod.runMigrate(copyArgs(tgt.url, state), capture().io)).toBe(1);
+    expect(await fs.pathExists(`${state}.lock`)).toBe(false);
+  });
+
+  it('I11: a lock whose pid is dead is taken over with a warning', async () => {
+    const src = await fake({ acts: [{ id: 'a1', name: 'x', title: 'T' }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    const dead = 2 ** 22 + 12345; // above any pid_max we run with
+    await fs.writeJson(`${state}.lock`, { pid: dead, startedAt: '2026-01-01T00:00:00.000Z' });
+    const c = capture();
+    expect(await mod.runMigrate(copyArgs(tgt.url, state), c.io)).toBe(0);
+    expect(c.err.join('\n')).toMatch(/stale lock/i);
+    expect(await fs.pathExists(`${state}.lock`)).toBe(false);
+  });
+
+  it('I11: --dry-run and a plan without --yes take no lock', async () => {
+    const src = await fake({ acts: [{ id: 'a1', name: 'x', title: 'T' }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    await fs.writeJson(`${state}.lock`, { pid: process.pid, startedAt: 'x' });
+    expect(
+      await mod.runMigrate({ dryRun: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    expect(await fs.pathExists(`${state}.lock`)).toBe(true);
+  });
+
+  it('I11: SIGINT and SIGTERM remove the lock before exiting', async () => {
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+      const src = await fake({ acts: [{ id: 'a1', name: 'x', title: 'T' }] });
+      const tgt = await fake();
+      const { mod, state } = await setup(src.url);
+      const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      let removedAtSignal: boolean | undefined;
+      tgt.intercept = ({ method }) => {
+        if (method === 'POST' && removedAtSignal === undefined) {
+          process.emit(signal);
+          removedAtSignal = !fs.pathExistsSync(`${state}.lock`);
+        }
+        return undefined;
+      };
+      await mod.runMigrate(copyArgs(tgt.url, state), capture().io);
+      expect(removedAtSignal).toBe(true);
+      expect(exit).toHaveBeenCalledWith(signal === 'SIGINT' ? 130 : 143);
+      exit.mockRestore();
+    }
+  });
+
+  it('minor: --to-token - on an interactive terminal fails fast with exit 2', async () => {
+    const src = await fake({ acts: [] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    const c = capture();
+    const readStdin = vi.fn(async () => 'never');
+    const io = { ...c.io, stdinIsTTY: true, readStdin };
+    expect(await mod.runMigrate({ dryRun: true, to: tgt.url, toToken: '-', state }, io)).toBe(2);
+    expect(readStdin).not.toHaveBeenCalled();
+    expect(tgt.requests).toHaveLength(0);
+    expect(c.err.join('\n')).toMatch(/pipe/i);
+  });
+
+  it('minor: the default stdin reader checks process.stdin.isTTY', async () => {
+    const src = await fake({ acts: [] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    const saved = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    try {
+      expect(
+        await mod.runMigrate({ dryRun: true, to: tgt.url, toToken: '-', state }, capture().io)
+      ).toBe(2);
+    } finally {
+      if (saved) Object.defineProperty(process.stdin, 'isTTY', saved);
+      else delete (process.stdin as { isTTY?: boolean }).isTTY;
+    }
+  });
+});

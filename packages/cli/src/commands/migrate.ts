@@ -21,7 +21,13 @@ import {
 } from '../utils/migrate/client.js';
 import { plan, type MigrationPlan } from '../utils/migrate/plan.js';
 import { copy, type CopyResult } from '../utils/migrate/copy.js';
-import { StateStore, loadState, resolveStatePath } from '../utils/migrate/state.js';
+import {
+  StateStore,
+  acquireLock,
+  loadState,
+  resolveStatePath,
+  type StateLock,
+} from '../utils/migrate/state.js';
 
 export interface MigrateOptions {
   dryRun?: boolean;
@@ -38,6 +44,8 @@ export interface MigrateIo {
   err: (line: string) => void;
   /** Reads all of stdin; used by `--to-token -`. */
   readStdin?: () => Promise<string>;
+  /** Whether stdin is an interactive terminal; defaults to process.stdin.isTTY. */
+  stdinIsTTY?: boolean;
 }
 
 async function readAllStdin(): Promise<string> {
@@ -153,6 +161,9 @@ export async function runMigrate(
   const copying = !options.dryRun;
   const secrets: string[] = [];
   const safe = (text: string) => secrets.reduce((t, s) => scrub(t, s), text);
+  let lock: StateLock | undefined;
+  let onInt: (() => void) | undefined;
+  let onTerm: (() => void) | undefined;
   try {
     assertSafeBaseUrl(to);
     let sourceCfg;
@@ -174,6 +185,13 @@ export async function runMigrate(
 
     let toToken = options.toToken;
     if (toToken === '-') {
+      const interactive = io.stdinIsTTY ?? (io.readStdin ? false : Boolean(process.stdin.isTTY));
+      if (interactive) {
+        io.err(
+          '--to-token -: stdin is a terminal with nothing piped in; pipe the target token in.'
+        );
+        return 2;
+      }
       toToken = (await (io.readStdin ?? readAllStdin)()).trim();
       if (!toToken) {
         io.err('--to-token -: stdin was empty; pipe the target token in.');
@@ -222,6 +240,18 @@ export async function runMigrate(
     if (!options.json) io.out(formatPlanTable(result, false));
 
     const stateFile = resolveStatePath(options.state);
+    lock = await acquireLock(stateFile, (line) => io.err(line));
+    const held = lock;
+    onInt = () => {
+      held.release();
+      process.exit(130);
+    };
+    onTerm = () => {
+      held.release();
+      process.exit(143);
+    };
+    process.once('SIGINT', onInt);
+    process.once('SIGTERM', onTerm);
     const state = await loadState(stateFile, {
       source: result.source.url,
       target: result.target.url,
@@ -269,6 +299,10 @@ export async function runMigrate(
         : `Migration failed: ${err instanceof Error ? err.message : String(err)}`;
     io.err(safe(message));
     return 1;
+  } finally {
+    if (onInt) process.removeListener('SIGINT', onInt);
+    if (onTerm) process.removeListener('SIGTERM', onTerm);
+    lock?.release();
   }
 }
 
