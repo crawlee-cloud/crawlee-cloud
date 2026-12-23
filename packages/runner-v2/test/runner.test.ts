@@ -546,7 +546,6 @@ describe('optional host features', () => {
     };
     const runs = {
       setSender: () => {},
-      setOptionalSender: () => {},
       setLink: () => {},
       setOptionalSender: (fn: (f: string, m: Record<string, unknown>) => void) =>
         (st.optional = fn),

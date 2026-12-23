@@ -2195,6 +2195,40 @@ describe('RunManager: pull reports', () => {
     expect(reports).toHaveLength(0);
   });
 
+  it("a report dropped before the host listed the feature does not use up the run's one report", async () => {
+    const rm = make();
+    let open = false;
+    const got: Array<Record<string, unknown>> = [];
+    rm.setOptionalSender((_f, m) => {
+      if (!open) return false;
+      got.push(m);
+      return true;
+    });
+    docker.pullFails = 'x';
+    docker.pullFailStatus = 500;
+    await run(rm);
+    await until(() => statuses().includes('FAILED'));
+    expect(got).toHaveLength(0);
+    open = true;
+    (rm as unknown as { reportPull: (...a: unknown[]) => void }).reportPull(
+      'run1',
+      1,
+      'ghcr.io/acme/x',
+      null,
+      'failed',
+      'pull failed'
+    );
+    expect(got).toHaveLength(1);
+    (rm as unknown as { reportPull: (...a: unknown[]) => void }).reportPull(
+      'run1',
+      1,
+      'ghcr.io/acme/x',
+      null,
+      'failed'
+    );
+    expect(got).toHaveLength(1);
+  });
+
   it('sends at most one report per run', async () => {
     docker.pullResult = (ref) => ({
       id: 'x',

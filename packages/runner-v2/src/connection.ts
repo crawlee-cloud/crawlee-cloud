@@ -221,8 +221,10 @@ export class RunnerConnection {
   }
 
   /** Sends an optional frame; dropped unless the host listed its feature (older hosts never see it). */
-  sendOptional(feature: RunnerFeature, m: Record<string, unknown>): void {
-    if (this.ws && this.canSend(feature)) this.send(this.ws, m);
+  sendOptional(feature: RunnerFeature, m: Record<string, unknown>): boolean {
+    if (!this.ws || !this.canSend(feature) || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.send(this.ws, m);
+    return true;
   }
 
   private send(ws: WebSocket, m: Record<string, unknown>): void {

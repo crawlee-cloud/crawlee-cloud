@@ -41,7 +41,8 @@ import {
 
 export type Send = (m: Record<string, unknown>) => void;
 /** Sends a frame only the host's `welcome.features` allows; the connection drops it otherwise. */
-export type SendOptional = (feature: RunnerFeature, m: Record<string, unknown>) => void;
+/** Returns false when the frame was dropped (not connected, or the feature is not listed). */
+export type SendOptional = (feature: RunnerFeature, m: Record<string, unknown>) => boolean | void;
 
 export interface RunTiming {
   /** One "second" of a spec's timeout and of the stop grace, in ms. Tests shrink it. */
@@ -1025,11 +1026,8 @@ export class RunManager {
     if (this.link.congested()) return;
     const key = `${runId}:${epoch}`;
     if (this.reported.has(key)) return;
-    this.reported.add(key);
-    if (this.reported.size > 1000)
-      this.reported.delete(this.reported.values().next().value as string);
     try {
-      this.sendOptional('pull_report', {
+      const sent = this.sendOptional('pull_report', {
         type: 'pull_report',
         runId,
         epoch,
@@ -1040,6 +1038,13 @@ export class RunManager {
         ...(detail ? { detail } : {}),
         at: (this.deps.now ?? Date.now)(),
       });
+      // a dropped report (before welcome, while disconnected) leaves the run its one report
+      if (sent === false) return;
+      this.reported.add(key);
+      for (const old of this.reported) {
+        if (this.reported.size <= 1000) break;
+        this.reported.delete(old);
+      }
     } catch (e) {
       this.log(`run ${runId}: could not send a pull report: ${String(e)}`);
     }
