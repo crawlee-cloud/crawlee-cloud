@@ -1159,13 +1159,14 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       // A pruned retry's family can't be derived: the host must name it.
       if (m.lineageId === undefined) {
         // Best effort first: a retry of a lineage root that still runs is a live family.
+        // Only a live member answers retry_exists; a window alone never does here, so
+        // the permanent invalid_message is not hidden behind a retryable code.
         const live = m.retryOf !== undefined ? lineageScan(tx, { id: m.runId }, m.retryOf) : null;
-        return (
-          live ??
-          reject('invalid_message', 'lineageId is required to resurrect a pruned retry', {
-            runId: m.runId,
-          })
-        );
+        return live?.rejection?.code === 'retry_exists'
+          ? live
+          : reject('invalid_message', 'lineageId is required to resurrect a pruned retry', {
+              runId: m.runId,
+            });
       }
       lineage = m.lineageId;
     } else {
@@ -1178,7 +1179,11 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       .map((r) => r.id);
     const blocked = firstRefusal(
       lineageBlock(tx, m.runId, m.retryOf, children),
-      lineageScan(tx, { id: m.runId }, lineage)
+      // The host's lineageId is only trusted where the held records agree: the run's own
+      // id and its original's id are family names too, and any of them running refuses.
+      ...[...new Set([lineage, m.runId, ...(m.retryOf !== undefined ? [m.retryOf] : [])])].map(
+        (l) => lineageScan(tx, { id: m.runId }, l)
+      )
     );
     if (blocked) return blocked;
     tx.addRun({
