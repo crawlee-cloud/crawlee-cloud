@@ -172,7 +172,7 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
       }
       if (p === '/v2/actor-tasks') return list(seed.tasks === null ? null : f.tasks);
       m = /^\/v2\/actor-tasks\/([^/]+)$/.exec(p);
-      if (m) return json(200, { data: f.tasks.find((x) => x.id === m![1]) });
+      if (m) return json(200, { data: f.tasks.find((x) => x.id === m[1]) });
       if (p === '/v2/schedules' && method === 'GET') return list(f.schedules);
       if (p === '/v2/schedules' && method === 'POST') {
         const b = body() as Obj;
