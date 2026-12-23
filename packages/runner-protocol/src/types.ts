@@ -112,6 +112,15 @@ export interface RunRecord {
   finishedAt: number | null;
   /** How many times the run was resurrected. Missing means 0 (a record stored before resurrect existed). */
   life?: number;
+  /** Completed metamorphs. Missing means 0 (a record stored before metamorph existed). */
+  transformCount?: number;
+  /** Completed reboots. Missing means 0. */
+  restartCount?: number;
+  /**
+   * A metamorph or reboot the runner has been asked for and has not answered. `n` is the count the request will
+   * reach once answered (the stored count + 1). At most one at a time; cleared when the run finishes.
+   */
+  pendingTransform?: { kind: 'metamorph' | 'reboot'; n: number };
 }
 
 export type RunnerMode = 'active' | 'draining' | 'drained';
@@ -225,6 +234,18 @@ export interface ResurrectRunMessage {
   memoryMb?: number;
   minEpoch?: number;
   minLife?: number;
+}
+
+/** Ask the runner holding a RUNNING run to replace its container with another Actor's (keeps the epoch). */
+export interface MetamorphMessage {
+  type: 'api.metamorph';
+  runId: string;
+}
+
+/** Ask the runner holding a RUNNING run to restart its container (keeps the epoch). */
+export interface RebootMessage {
+  type: 'api.reboot';
+  runId: string;
 }
 
 export interface AbortRunMessage {
@@ -366,6 +387,26 @@ export interface RunnerRunStatusMessage {
   reportedAt?: number;
 }
 
+/** The runner swapped the run's container for the metamorph request `n`. */
+export interface RunnerMetamorphedMessage {
+  type: 'runner.metamorphed';
+  runnerId: string;
+  connectionId: string;
+  runId: string;
+  epoch: number;
+  n: number;
+}
+
+/** The runner restarted the run's container for the reboot request `n`. */
+export interface RunnerRebootedMessage {
+  type: 'runner.rebooted';
+  runnerId: string;
+  connectionId: string;
+  runId: string;
+  epoch: number;
+  n: number;
+}
+
 export interface RunnerDrainedMessage {
   type: 'runner.drained';
   runnerId: string;
@@ -395,6 +436,8 @@ export interface TimerFiredMessage {
 export type Message =
   | CreateRunMessage
   | ResurrectRunMessage
+  | MetamorphMessage
+  | RebootMessage
   | AbortRunMessage
   | SetStatusMessage
   | DrainMessage
@@ -410,6 +453,8 @@ export type Message =
   | RunnerAcceptMessage
   | RunnerDeclineMessage
   | RunnerRunStatusMessage
+  | RunnerMetamorphedMessage
+  | RunnerRebootedMessage
   | RunnerDrainedMessage
   | RunnerQueueOpenMessage
   | RunnerDisconnectedMessage
@@ -445,6 +490,16 @@ export type ServerMessage =
   | { type: 'offer'; runId: string; epoch: number; leaseTtlMs: number; jobSpec?: SealedJobSpec }
   | { type: 'lease_revoked'; runId: string; epoch: number; reason: string }
   | { type: 'abort'; runId: string; epoch: number; reason: 'user' | 'timeout' }
+  | {
+      type: 'metamorph';
+      runId: string;
+      epoch: number;
+      /** The request number: the run's metamorph count + 1. The runner echoes it in `runner.metamorphed`. */
+      n: number;
+      /** Sealed with AAD `<runId>\n<epoch>\nmetamorph:<n>` (the host attaches it, as for an offer). */
+      jobSpec?: SealedJobSpec;
+    }
+  | { type: 'reboot'; runId: string; epoch: number; n: number }
   | { type: 'ack'; runId: string; seq: number }
   | { type: 'queue_opened'; runId: string; queueName: string }
   | { type: 'drain' }
@@ -492,6 +547,7 @@ export type Effect =
       at: number;
       reason: string;
     }
+  | { type: 'run_restarted'; runId: string; restartCount: number }
   | { type: 'create_retry_run'; fromRunId: string; attempt: number }
   | { type: 'runner_status_changed'; runnerId: string; status: RunnerStatusChange }
   | { type: 'alert'; kind: 'runner_offline' | 'key_revoked'; runnerId: string }
@@ -511,6 +567,7 @@ export type RejectionCode =
   | 'stale_connection'
   | 'stale_epoch'
   | 'not_lease_holder'
+  | 'stale_transform'
   | 'run_terminal'
   | 'illegal_transition'
   | 'offer_not_pending'

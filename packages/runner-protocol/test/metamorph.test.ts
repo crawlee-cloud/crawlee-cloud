@@ -1,0 +1,444 @@
+import { describe, expect, it } from 'vitest';
+import { LEASE_TTL_MS, getRun, parseServerMessage, validateMessage } from '../src/index.js';
+import { Sim } from './sim.js';
+
+type Kind = 'metamorph' | 'reboot';
+const KINDS: Kind[] = ['metamorph', 'reboot'];
+const request = (sim: Sim, kind: Kind, runId = 'run1') =>
+  sim.send({ type: kind === 'metamorph' ? 'api.metamorph' : 'api.reboot', runId });
+const answer = (
+  sim: Sim,
+  kind: Kind,
+  o: { runId?: string; epoch: number; n: number; runner?: string; conn?: string }
+) =>
+  sim.send({
+    type: kind === 'metamorph' ? 'runner.metamorphed' : 'runner.rebooted',
+    runnerId: o.runner ?? 'r1',
+    connectionId: o.conn ?? sim.conn(o.runner ?? 'r1'),
+    runId: o.runId ?? 'run1',
+    epoch: o.epoch,
+    n: o.n,
+  });
+
+function running(extra: Parameters<Sim['startRun']>[2] = {}) {
+  const sim = new Sim();
+  sim.enroll('r1');
+  const epoch = sim.startRun('run1', 'r1', extra);
+  return { sim, epoch };
+}
+
+describe.each(KINDS)('api.%s', (kind) => {
+  it('is accepted in RUNNING: sends the request at the current epoch with n = 1', () => {
+    const { sim, epoch } = running();
+    const mark = sim.mark();
+    const r = request(sim, kind);
+    expect(r.rejection).toBeUndefined();
+    expect(sim.sent('r1', kind, mark)).toEqual([{ type: kind, runId: 'run1', epoch, n: 1 }]);
+    expect(sim.run('run1').status).toBe('RUNNING');
+    expect(sim.run('run1').epoch).toBe(epoch);
+  });
+
+  it('is an unknown_run for a run the machine does not hold', () => {
+    const sim = new Sim();
+    expect(request(sim, kind, 'nope').rejection?.code).toBe('unknown_run');
+  });
+
+  it('is illegal_transition in every status but RUNNING, and changes nothing', () => {
+    const cases: Record<string, (sim: Sim) => void> = {
+      QUEUED: (sim) => void sim.send({ type: 'api.create_run', runId: 'run1', labels: ['x'] }),
+      LEASED: (sim) => void sim.send({ type: 'api.create_run', runId: 'run1' }),
+      STARTING: (sim) => {
+        sim.send({ type: 'api.create_run', runId: 'run1' });
+        sim.accept('run1', 'r1', sim.run('run1').epoch);
+      },
+      ABORTING: (sim) => {
+        const e = sim.startRun('run1', 'r1');
+        void e;
+        sim.send({ type: 'api.abort', runId: 'run1' });
+      },
+      TIMING_OUT: (sim) => {
+        sim.startRun('run1', 'r1', { timeoutMs: 60_000 });
+        sim.advance(60_000);
+      },
+      LOST: (sim) => {
+        sim.startRun('run1', 'r1');
+        sim.advance(LEASE_TTL_MS + 1);
+      },
+      SUCCEEDED: (sim) => {
+        const e = sim.startRun('run1', 'r1');
+        sim.report('run1', 'r1', e, 2, 'SUCCEEDED');
+      },
+      FAILED: (sim) => {
+        const e = sim.startRun('run1', 'r1');
+        sim.report('run1', 'r1', e, 2, 'FAILED');
+      },
+      ABORTED: (sim) => {
+        sim.startRun('run1', 'r1');
+        sim.send({ type: 'api.abort', runId: 'run1' });
+        sim.report('run1', 'r1', sim.run('run1').epoch, 2, 'ABORTED');
+      },
+      TIMED_OUT: (sim) => {
+        const e = sim.startRun('run1', 'r1', { timeoutMs: 60_000 });
+        sim.advance(60_000);
+        sim.report('run1', 'r1', e, 2, 'TIMED_OUT');
+      },
+    };
+    for (const [status, setup] of Object.entries(cases)) {
+      const sim = new Sim();
+      sim.enroll('r1');
+      setup(sim);
+      expect(sim.run('run1').status, status).toBe(status);
+      const before = sim.state;
+      const mark = sim.mark();
+      const r = request(sim, kind);
+      expect(r.rejection?.code, status).toBe('illegal_transition');
+      expect(r.rejection).toMatchObject({ runId: 'run1', from: status });
+      expect(sim.state, status).toEqual(before);
+      expect(sim.sent('r1', kind, mark), status).toHaveLength(0);
+    }
+  });
+
+  it('refuses a second request while one is pending (the same kind or the other)', () => {
+    const { sim } = running();
+    expect(request(sim, kind).rejection).toBeUndefined();
+    const before = sim.state;
+    for (const other of KINDS) {
+      expect(request(sim, other).rejection?.code).toBe('illegal_transition');
+    }
+    expect(sim.state).toEqual(before);
+  });
+
+  it('n goes up by exactly 1 per request, and the counter moves when the runner answers', () => {
+    const { sim, epoch } = running();
+    const field = kind === 'metamorph' ? 'transformCount' : 'restartCount';
+    expect(sim.run('run1')[field]).toBeUndefined();
+    for (let n = 1; n <= 3; n++) {
+      const mark = sim.mark();
+      expect(request(sim, kind).rejection).toBeUndefined();
+      expect(sim.sent('r1', kind, mark)[0]!.n).toBe(n);
+      expect(sim.run('run1')[field] ?? 0).toBe(n - 1);
+      expect(answer(sim, kind, { epoch, n }).rejection).toBeUndefined();
+      expect(sim.run('run1')[field]).toBe(n);
+    }
+  });
+
+  it('keeps the other kind of counter apart', () => {
+    const { sim, epoch } = running();
+    request(sim, kind);
+    answer(sim, kind, { epoch, n: 1 });
+    const other = KINDS.find((k) => k !== kind)!;
+    const mark = sim.mark();
+    request(sim, other);
+    expect(sim.sent('r1', other, mark)[0]!.n).toBe(1);
+  });
+
+  describe('the runner answer', () => {
+    it('with a stale or too-high n is stale_transform and changes nothing', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      answer(sim, kind, { epoch, n: 1 });
+      request(sim, kind);
+      const before = sim.state;
+      const mark = sim.mark();
+      for (const n of [3, 7]) {
+        const r = answer(sim, kind, { epoch, n });
+        expect(r.rejection?.code).toBe('stale_transform');
+      }
+      expect(sim.state).toEqual(before);
+      expect(sim.of('run_restarted', mark)).toHaveLength(0);
+      // Two answered, then an old n.
+      answer(sim, kind, { epoch, n: 2 });
+      expect(answer(sim, kind, { epoch, n: 2 }).duplicate).toBe(true);
+      expect(answer(sim, kind, { epoch, n: 1 }).rejection?.code).toBe('stale_transform');
+    });
+
+    it('with nothing pending and no request ever made is stale_transform', () => {
+      const { sim, epoch } = running();
+      expect(answer(sim, kind, { epoch, n: 1 }).rejection?.code).toBe('stale_transform');
+    });
+
+    it('answering a request of the other kind is stale_transform', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      const other = KINDS.find((k) => k !== kind)!;
+      expect(answer(sim, other, { epoch, n: 1 }).rejection?.code).toBe('stale_transform');
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 1 });
+    });
+
+    it('with the wrong epoch is stale_epoch (and the runner is told to kill)', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      const mark = sim.mark();
+      const r = answer(sim, kind, { epoch: epoch + 1, n: 1 });
+      expect(r.rejection?.code).toBe('stale_epoch');
+      expect(sim.sent('r1', 'lease_revoked', mark)).toHaveLength(1);
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 1 });
+    });
+
+    it('from a runner that does not hold the run is not_lease_holder', () => {
+      const { sim, epoch } = running();
+      sim.enroll('r2');
+      request(sim, kind);
+      const r = answer(sim, kind, { epoch, n: 1, runner: 'r2' });
+      expect(r.rejection?.code).toBe('not_lease_holder');
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 1 });
+    });
+
+    it('on a replaced connection is stale_connection', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      const r = answer(sim, kind, { epoch, n: 1, conn: 'old-conn' });
+      expect(r.rejection?.code).toBe('stale_connection');
+    });
+
+    it('for an unknown run is unknown_run, and for a finished one run_terminal', () => {
+      const { sim, epoch } = running();
+      expect(answer(sim, kind, { runId: 'nope', epoch, n: 1 }).rejection?.code).toBe('unknown_run');
+      request(sim, kind);
+      sim.report('run1', 'r1', epoch, 2, 'SUCCEEDED');
+      expect(answer(sim, kind, { epoch, n: 1 }).rejection?.code).toBe('run_terminal');
+      expect(sim.run('run1').pendingTransform).toBeUndefined();
+    });
+
+    it('a duplicate answer is idempotent: no change, no second run_restarted', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      answer(sim, kind, { epoch, n: 1 });
+      const before = sim.state;
+      const mark = sim.mark();
+      const r = answer(sim, kind, { epoch, n: 1 });
+      expect(r.duplicate).toBe(true);
+      expect(r.rejection).toBeUndefined();
+      expect(sim.state).toEqual(before);
+      expect(sim.of('run_restarted', mark)).toHaveLength(0);
+    });
+
+    it('arriving after an abort began is ignored (abort wins)', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      sim.send({ type: 'api.abort', runId: 'run1' });
+      const r = answer(sim, kind, { epoch, n: 1 });
+      expect(r.rejection).toBeUndefined();
+      expect(r.duplicate).toBe(true);
+      expect(sim.run('run1').status).toBe('ABORTING');
+      expect(sim.run('run1')[kind === 'metamorph' ? 'transformCount' : 'restartCount']).toBe(
+        undefined
+      );
+    });
+  });
+
+  it('an abort during a pending request wins: ABORTING, then ABORTED', () => {
+    const { sim, epoch } = running();
+    request(sim, kind);
+    const mark = sim.mark();
+    sim.send({ type: 'api.abort', runId: 'run1' });
+    expect(sim.run('run1').status).toBe('ABORTING');
+    expect(sim.sent('r1', 'abort', mark)).toHaveLength(1);
+    sim.report('run1', 'r1', epoch, 2, 'ABORTED');
+    expect(sim.run('run1').status).toBe('ABORTED');
+    expect(sim.run('run1').pendingTransform).toBeUndefined();
+  });
+
+  it('a runner that cannot comply reports FAILED as usual, which clears the request', () => {
+    const { sim, epoch } = running();
+    request(sim, kind);
+    sim.report('run1', 'r1', epoch, 2, 'FAILED');
+    expect(sim.run('run1').status).toBe('FAILED');
+    expect(sim.run('run1').pendingTransform).toBeUndefined();
+  });
+
+  it('does not move the run timeout, which still fires on schedule', () => {
+    const { sim, epoch } = running({ timeoutMs: 60_000 });
+    const timeoutAt = sim.run('run1').timeoutAt;
+    sim.advance(30_000);
+    sim.metrics('r1', [{ runId: 'run1', epoch }]);
+    request(sim, kind);
+    answer(sim, kind, { epoch, n: 1 });
+    expect(sim.run('run1').timeoutAt).toBe(timeoutAt);
+    const timers = [...sim.timers.values()].map((t) => t.timer.kind);
+    expect(timers.filter((k) => k === 'run_timeout')).toHaveLength(1);
+    sim.advance(timeoutAt! - sim.now);
+    expect(sim.run('run1').status).toBe('TIMING_OUT');
+    expect(sim.sent('r1', 'abort').at(-1)).toMatchObject({ reason: 'timeout' });
+  });
+
+  it('adds no timer', () => {
+    const { sim } = running();
+    const mark = sim.mark();
+    request(sim, kind);
+    expect(sim.of('schedule_timer', mark)).toHaveLength(0);
+    expect(sim.of('cancel_timer', mark)).toHaveLength(0);
+  });
+
+  it('a lease that lapses during a pending request follows the normal LOST path', () => {
+    const { sim, epoch } = running();
+    request(sim, kind);
+    sim.advance(LEASE_TTL_MS + 1);
+    expect(sim.run('run1').status).toBe('LOST');
+    // A request is not allowed in LOST.
+    expect(request(sim, kind).rejection?.code).toBe('illegal_transition');
+    sim.advance(16 * 60_000);
+    expect(sim.run('run1').status).toBe('FAILED');
+    expect(sim.run('run1').pendingTransform).toBeUndefined();
+    void epoch;
+  });
+
+  it('a reconnect that recovers the lease asks again; the answer then completes', () => {
+    const { sim, epoch } = running();
+    request(sim, kind);
+    sim.advance(LEASE_TTL_MS + 1);
+    expect(sim.run('run1').status).toBe('LOST');
+    const mark = sim.mark();
+    sim.hello('r1', { conn: 'r1-c2', leases: [{ runId: 'run1', epoch }] });
+    expect(sim.run('run1').status).toBe('RUNNING');
+    expect(sim.sent('r1', kind, mark)).toEqual([{ type: kind, runId: 'run1', epoch, n: 1 }]);
+    expect(answer(sim, kind, { epoch, n: 1, conn: 'r1-c2' }).rejection).toBeUndefined();
+    expect(sim.run('run1').pendingTransform).toBeUndefined();
+  });
+
+  it('a metrics message does not repeat the request', () => {
+    const { sim, epoch } = running();
+    request(sim, kind);
+    const mark = sim.mark();
+    sim.metrics('r1', [{ runId: 'run1', epoch }]);
+    expect(sim.sent('r1', kind, mark)).toHaveLength(0);
+  });
+});
+
+describe('run_restarted', () => {
+  it('is emitted once per completed reboot, with the new count', () => {
+    const { sim, epoch } = running();
+    const mark = sim.mark();
+    for (let n = 1; n <= 2; n++) {
+      request(sim, 'reboot');
+      expect(sim.of('run_restarted', mark)).toHaveLength(n - 1);
+      answer(sim, 'reboot', { epoch, n });
+      answer(sim, 'reboot', { epoch, n }); // duplicate
+      expect(sim.of('run_restarted', mark)).toHaveLength(n);
+    }
+    expect(sim.of('run_restarted', mark)).toEqual([
+      { type: 'run_restarted', runId: 'run1', restartCount: 1 },
+      { type: 'run_restarted', runId: 'run1', restartCount: 2 },
+    ]);
+  });
+
+  it('is not emitted for a metamorph', () => {
+    const { sim, epoch } = running();
+    request(sim, 'metamorph');
+    answer(sim, 'metamorph', { epoch, n: 1 });
+    expect(sim.of('run_restarted')).toHaveLength(0);
+  });
+
+  it('a metamorph or reboot changes neither epoch, lease nor status', () => {
+    const { sim, epoch } = running();
+    const lease = sim.run('run1').lease;
+    request(sim, 'reboot');
+    answer(sim, 'reboot', { epoch, n: 1 });
+    request(sim, 'metamorph');
+    answer(sim, 'metamorph', { epoch, n: 1 });
+    expect(sim.run('run1')).toMatchObject({ epoch, status: 'RUNNING', lease });
+  });
+});
+
+describe('records stored before metamorph existed', () => {
+  it('have no counters and still behave as before', () => {
+    const { sim, epoch } = running();
+    const run = sim.run('run1');
+    expect('transformCount' in run).toBe(false);
+    expect('restartCount' in run).toBe(false);
+    expect('pendingTransform' in run).toBe(false);
+    request(sim, 'metamorph');
+    expect(sim.sent('r1', 'metamorph').at(-1)!.n).toBe(1);
+    answer(sim, 'metamorph', { epoch, n: 1 });
+    expect(getRun(sim.state, 'run1')!.transformCount).toBe(1);
+    sim.report('run1', 'r1', epoch, 2, 'SUCCEEDED');
+    expect(sim.run('run1').status).toBe('SUCCEEDED');
+  });
+
+  it('a counter stored as 4 gives n = 5', () => {
+    const { sim } = running();
+    const run = sim.run('run1') as { restartCount?: number };
+    run.restartCount = 4;
+    const mark = sim.mark();
+    request(sim, 'reboot');
+    expect(sim.sent('r1', 'reboot', mark)[0]!.n).toBe(5);
+  });
+});
+
+describe('a resurrected run keeps its counts', () => {
+  it('and starts with nothing pending', () => {
+    const { sim, epoch } = running();
+    request(sim, 'reboot');
+    answer(sim, 'reboot', { epoch, n: 1 });
+    request(sim, 'metamorph');
+    sim.report('run1', 'r1', epoch, 2, 'FAILED');
+    sim.send({ type: 'api.resurrect_run', runId: 'run1' });
+    const run = sim.run('run1');
+    expect(run.restartCount).toBe(1);
+    expect(run.pendingTransform).toBeUndefined();
+  });
+});
+
+describe('message shapes', () => {
+  it('validateMessage accepts the four new messages and rejects bad fields', () => {
+    const conn = { runnerId: 'r1', connectionId: 'c1' };
+    expect(validateMessage({ type: 'api.metamorph', runId: 'a' })).toBeNull();
+    expect(validateMessage({ type: 'api.reboot', runId: 'a' })).toBeNull();
+    expect(
+      validateMessage({ type: 'runner.metamorphed', ...conn, runId: 'a', epoch: 1, n: 1 })
+    ).toBeNull();
+    expect(
+      validateMessage({ type: 'runner.rebooted', ...conn, runId: 'a', epoch: 1, n: 1 })
+    ).toBeNull();
+    for (const type of ['api.metamorph', 'api.reboot']) {
+      expect(validateMessage({ type })).toMatch(/runId/);
+      expect(validateMessage({ type, runId: '' })).toMatch(/runId/);
+    }
+    for (const type of ['runner.metamorphed', 'runner.rebooted']) {
+      const ok = { type, ...conn, runId: 'a', epoch: 1, n: 1 };
+      for (const bad of [{ n: 0 }, { n: 1.5 }, { n: '1' }, { n: undefined }, { epoch: -1 }]) {
+        expect(validateMessage({ ...ok, ...bad }), JSON.stringify(bad)).not.toBeNull();
+      }
+      expect(validateMessage({ ...ok, runnerId: undefined })).toMatch(/runnerId/);
+      expect(validateMessage({ ...ok, connectionId: undefined })).toMatch(/connectionId/);
+      expect(validateMessage({ ...ok, runId: undefined })).toMatch(/runId/);
+    }
+  });
+});
+
+describe('parseServerMessage', () => {
+  const env = { v: 1, epk: 'AAAA', iv: 'BBBB', ct: 'CCCC' };
+  it('round-trips both server messages, with and without a job spec', () => {
+    const reboot = { type: 'reboot', runId: 'run1', epoch: 3, n: 2 };
+    expect(parseServerMessage(reboot)).toEqual({ ok: true, message: reboot });
+    const meta = { type: 'metamorph', runId: 'run1', epoch: 3, n: 1 };
+    expect(parseServerMessage(meta)).toEqual({ ok: true, message: meta });
+    expect(parseServerMessage({ ...meta, jobSpec: env })).toEqual({
+      ok: true,
+      message: { ...meta, jobSpec: env },
+    });
+  });
+
+  it('strips unknown fields, and a reboot never carries a job spec', () => {
+    const reboot = { type: 'reboot', runId: 'run1', epoch: 3, n: 2 };
+    const r = parseServerMessage({ ...reboot, jobSpec: env, extra: 1 });
+    expect(r).toEqual({ ok: true, message: reboot });
+  });
+
+  it('rejects missing or bad fields and a malformed job spec', () => {
+    for (const type of ['metamorph', 'reboot']) {
+      const ok = { type, runId: 'run1', epoch: 3, n: 1 };
+      for (const field of ['runId', 'epoch', 'n']) {
+        expect(parseServerMessage({ ...ok, [field]: undefined }).ok, `${type} ${field}`).toBe(
+          false
+        );
+      }
+      expect(parseServerMessage({ ...ok, n: 0 }).ok).toBe(false);
+      expect(parseServerMessage({ ...ok, epoch: 0 }).ok).toBe(false);
+      expect(parseServerMessage({ ...ok, runId: '' }).ok).toBe(false);
+    }
+    const meta = { type: 'metamorph', runId: 'run1', epoch: 3, n: 1 };
+    expect(parseServerMessage({ ...meta, jobSpec: { ...env, v: 2 } }).ok).toBe(false);
+    expect(parseServerMessage({ ...meta, jobSpec: 'x' }).ok).toBe(false);
+  });
+});

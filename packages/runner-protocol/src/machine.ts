@@ -433,6 +433,7 @@ class Tx {
     });
     if (isTerminal(to)) {
       run.finishedAt = at;
+      delete run.pendingTransform;
       this.emit({
         type: 'emit_webhook',
         eventId: webhookEventId.terminal(run.id, run.life ?? 0),
@@ -794,7 +795,7 @@ function processClaims(
     const run = tx.mutRun(c.run.id);
     if (run.status === 'LOST') {
       // Recovery into TIMING_OUT sends its own abort.
-      recover(tx, run, connectionId);
+      if (recover(tx, run, connectionId)) askAgain(tx, run, runnerId, newConnection);
       continue;
     }
     renew(tx, run);
@@ -806,7 +807,15 @@ function processClaims(
         reason: run.status === 'ABORTING' ? 'user' : 'timeout',
       });
     }
+    askAgain(tx, run, runnerId, newConnection);
   }
+}
+
+/** A metamorph or reboot the runner may never have seen (its socket was down): ask again on a new connection. */
+function askAgain(tx: Tx, run: RunRecord, runnerId: string, newConnection: boolean): void {
+  if (!newConnection || run.status !== 'RUNNING' || !run.pendingTransform) return;
+  const { kind, n } = run.pendingTransform;
+  tx.sendToRunner(runnerId, { type: kind, runId: run.id, epoch: run.epoch, n });
 }
 
 // ── handlers ───────────────────────────────────────────────────────────────
@@ -956,6 +965,65 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
     runId: m.runId,
   });
   return {};
+}
+
+/** `api.metamorph` / `api.reboot`: only a RUNNING run, one request at a time. The epoch stays. */
+function onTransform(tx: Tx, runId: string, kind: 'metamorph' | 'reboot'): Outcome {
+  const current = tx.run(runId);
+  if (!current) return reject('unknown_run', `run ${runId} does not exist`, { runId });
+  if (current.status !== 'RUNNING') {
+    return reject('illegal_transition', `run ${runId} is ${current.status} and can't ${kind}`, {
+      runId,
+      from: current.status,
+      to: kind,
+    });
+  }
+  if (current.pendingTransform) {
+    return reject(
+      'illegal_transition',
+      `run ${runId} already has a ${current.pendingTransform.kind} pending`,
+      { runId, from: current.status, to: kind }
+    );
+  }
+  const run = tx.mutRun(runId);
+  const n = ((kind === 'metamorph' ? run.transformCount : run.restartCount) ?? 0) + 1;
+  run.pendingTransform = { kind, n };
+  tx.sendToRunner(run.runnerId, { type: kind, runId, epoch: run.epoch, n });
+  return {};
+}
+
+/**
+ * `runner.metamorphed` / `runner.rebooted`: checked like a run status (connection, holder, epoch). It completes
+ * the pending request with the same kind and `n`; a repeat of the last completed `n` is a duplicate; any other
+ * `n` is `stale_transform`. After an abort or timeout began, the answer changes nothing: the stop wins.
+ */
+function onTransformed(
+  tx: Tx,
+  m: { runnerId: string; connectionId: string; runId: string; epoch: number; n: number },
+  kind: 'metamorph' | 'reboot'
+): Outcome {
+  const c = checkConnection(tx, m.runnerId, m.connectionId);
+  if (!c.ok) return c.outcome;
+  const claim = checkClaim(tx, m.runnerId, m.connectionId, m.runId, m.epoch);
+  if (!claim.ok) return claim.outcome;
+  const field = kind === 'metamorph' ? 'transformCount' : 'restartCount';
+  const pending = claim.run.pendingTransform;
+  if (pending && pending.kind === kind && pending.n === m.n) {
+    if (claim.run.status !== 'RUNNING') return { duplicate: true };
+    const run = tx.mutRun(m.runId);
+    run[field] = m.n;
+    delete run.pendingTransform;
+    if (kind === 'reboot') {
+      tx.emit({ type: 'run_restarted', runId: run.id, restartCount: m.n });
+    }
+    return {};
+  }
+  if (m.n === (claim.run[field] ?? 0)) return { duplicate: true };
+  return reject(
+    'stale_transform',
+    `${kind} number ${m.n} of run ${m.runId} is not the pending request`,
+    { runId: m.runId, runnerId: m.runnerId }
+  );
 }
 
 function onAbort(tx: Tx, runId: string): Outcome {
@@ -1498,6 +1566,10 @@ function handle(tx: Tx, m: Message): Outcome {
       return onCreateRun(tx, m);
     case 'api.resurrect_run':
       return onResurrect(tx, m);
+    case 'api.metamorph':
+      return onTransform(tx, m.runId, 'metamorph');
+    case 'api.reboot':
+      return onTransform(tx, m.runId, 'reboot');
     case 'api.abort':
       return onAbort(tx, m.runId);
     case 'api.set_status':
@@ -1541,6 +1613,10 @@ function handle(tx: Tx, m: Message): Outcome {
       return onDecline(tx, m);
     case 'runner.run_status':
       return onRunStatus(tx, m);
+    case 'runner.metamorphed':
+      return onTransformed(tx, m, 'metamorph');
+    case 'runner.rebooted':
+      return onTransformed(tx, m, 'reboot');
     case 'runner.drained':
       return onDrained(tx, m);
     case 'runner.queue_open':
