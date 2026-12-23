@@ -612,6 +612,9 @@ describe('api.resurrect_run: round 2 (re-review probe scenarios)', () => {
     expect(resurrect(sim).rejection?.code).toBe('retry_exists');
     expect(sim.state).toBe(before);
     sim.send({ type: 'api.abort', runId: 'retry2' });
+    // retry1 was lost too: its own window is still open.
+    expect(resurrect(sim).rejection?.code).toBe('previous_life_unconfirmed');
+    sim.advance(sim.run('retry1').unconfirmedUntil - sim.now);
     expect(resurrect(sim).rejection).toBeUndefined();
   });
 

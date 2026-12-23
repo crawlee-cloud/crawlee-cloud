@@ -983,7 +983,13 @@ const withVolume = (extra: Partial<JobSpec> = {}) =>
   spec({
     container: {
       image: spec().container.image,
-      mounts: [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }],
+      mounts: [
+        {
+          type: 'volume',
+          source: `ccrun-${extra.runId ?? 'run1'}-${extra.epoch ?? 1}-data`,
+          target: '/d',
+        },
+      ],
     },
     ...extra,
   });
@@ -1164,7 +1170,7 @@ describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared
     await until(() => {
       sent.length = 0;
       rm.onOffer(offer(withVolume({ epoch: 2 }), { epoch: 2 }));
-      return sent.some((m) => m.type === 'decline' && m.reason !== 'busy');
+      return sent.some((m) => m.type === 'decline' && m.reason === 'no_slot');
     });
     expect(
       [...docker.containers.values()].filter((c) => c.req.labels[LABEL_RUN] === 'run1')

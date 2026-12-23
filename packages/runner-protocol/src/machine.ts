@@ -606,6 +606,18 @@ function holdWindow(run: RunRecord, until: number): void {
   run.unconfirmedUntil = Math.max(run.unconfirmedUntil ?? 0, until);
 }
 
+/** The run's retry is still held and not finished. */
+function heldLiveRetry(tx: Tx, run: RunRecord): boolean {
+  if (run.retryRunId == null) return false;
+  const retry = tx.run(run.retryRunId);
+  return retry !== undefined && !isTerminal(retry.status);
+}
+
+/** Fails closed: a non-finite window (corrupted record) counts as open. */
+function windowOpen(tx: Tx, until: number | null | undefined): boolean {
+  return until != null && !(Number.isFinite(until) && tx.now >= until);
+}
+
 /** A run ended before any lease while its runner is out of reach: it may still start it. */
 function runnerUnreachable(tx: Tx, runnerId: string | null): boolean {
   if (runnerId === null) return false;
@@ -674,7 +686,8 @@ function settleRun(tx: Tx, id: string): void {
           reason: endedAt === run.stopDeadlineAt ? 'stop_timeout' : 'lease_expired',
           at: endedAt,
         });
-        holdWindow(stopping, windowEnd(tx, endedAt));
+        // The runner kept the lease it was granted, not the one capLease shortened.
+        holdWindow(stopping, windowEnd(tx, Math.max(endedAt, run.lease.grantedUntil ?? endedAt)));
         continue;
       }
     }
@@ -705,12 +718,15 @@ function recover(tx: Tx, run: RunRecord, connectionId: string): boolean {
       reason: 'unrecoverable',
       statusMessage: `Run aborted: ${run.unrecoverable}`,
     });
+    // The runner's stop is unconfirmed; its terminal report closes the window.
+    holdWindow(run, tx.now + tx.config.stopTimeoutMs);
     return false;
   }
   tx.cancel({ kind: 'grace', runId: run.id });
   run.lost = null;
   tx.setStatus(run, lost.from);
-  run.lease = { startedAt: run.lease!.startedAt, expiresAt: tx.now + tx.config.leaseTtlMs };
+  const granted = tx.now + tx.config.leaseTtlMs;
+  run.lease = { startedAt: run.lease!.startedAt, expiresAt: granted, grantedUntil: granted };
   tx.schedule({ kind: 'lease', runId: run.id }, run.lease.expiresAt);
   if (run.timeoutAt !== null && run.timeoutAt <= tx.now) {
     tx.cancel({ kind: 'run_timeout', runId: run.id });
@@ -722,7 +738,8 @@ function recover(tx: Tx, run: RunRecord, connectionId: string): boolean {
 
 function renew(tx: Tx, run: RunRecord): void {
   if (run.unrecoverable !== null || run.lease === null) return;
-  run.lease = { ...run.lease, expiresAt: tx.now + tx.config.leaseTtlMs };
+  const granted = tx.now + tx.config.leaseTtlMs;
+  run.lease = { ...run.lease, expiresAt: granted, grantedUntil: granted };
   tx.schedule({ kind: 'lease', runId: run.id }, run.lease.expiresAt);
   capLease(tx, run);
 }
@@ -986,14 +1003,33 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       { runId: m.runId }
     );
   }
+  if (current.retryOf != null) {
+    // The run this one retries may have been resurrected since: both lives would run.
+    const ancestor = tx.run(current.retryOf);
+    if (ancestor && !isTerminal(ancestor.status)) {
+      return reject(
+        'retry_exists',
+        `run ${m.runId} retries run ${current.retryOf}, which is not finished`,
+        { runId: m.runId }
+      );
+    }
+  }
   if (current.retryRunId !== null) {
     // Walk the chain: the retry may itself have been lost and retried.
     const seen = new Set<string>([m.runId]);
     let next: string | null = current.retryRunId;
-    for (let step = 0; next !== null && step < 64 && !seen.has(next); step++) {
+    let unconfirmed: { id: string; until: number | null | undefined } | null = null;
+    for (let step = 0; next !== null && !seen.has(next); step++) {
+      // Fails closed: a missing link or a chain past the cap can't be shown finished.
+      const retry: RunRecord | undefined = step < 64 ? tx.run(next) : undefined;
+      if (!retry) {
+        return reject(
+          'retry_exists',
+          `the retry chain of run ${m.runId} is incomplete or too long to check`,
+          { runId: m.runId }
+        );
+      }
       seen.add(next);
-      const retry = tx.run(next);
-      if (!retry) break;
       if (!isTerminal(retry.status) || retry.retryPending) {
         return reject(
           'retry_exists',
@@ -1001,14 +1037,21 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
           { runId: m.runId }
         );
       }
+      // A live link anywhere in the chain wins over an open window.
+      if (unconfirmed === null && windowOpen(tx, retry.unconfirmedUntil)) {
+        unconfirmed = { id: next, until: retry.unconfirmedUntil };
+      }
       next = retry.retryRunId;
     }
+    if (unconfirmed !== null) {
+      return reject(
+        'previous_life_unconfirmed',
+        `the retry run ${unconfirmed.id} of run ${m.runId} was ended without the runner's word; retry after ${unconfirmed.until}`,
+        { runId: m.runId }
+      );
+    }
   }
-  // Fails closed: a non-finite window (corrupted record) counts as open.
-  if (
-    current.unconfirmedUntil != null &&
-    !(Number.isFinite(current.unconfirmedUntil) && tx.now >= current.unconfirmedUntil)
-  ) {
+  if (windowOpen(tx, current.unconfirmedUntil)) {
     return reject(
       'previous_life_unconfirmed',
       `the previous life of run ${m.runId} was ended without the runner's word; retry after ${current.unconfirmedUntil}`,
@@ -1464,7 +1507,11 @@ function onAccept(tx: Tx, m: Extract<Message, { type: 'runner.accept' }>): Outco
   tx.cancel({ kind: 'offer', runId: run.id });
   run.offerExpiresAt = null;
   run.declinedBy = [];
-  run.lease = { startedAt: tx.now, expiresAt: tx.now + tx.config.leaseTtlMs };
+  run.lease = {
+    startedAt: tx.now,
+    expiresAt: tx.now + tx.config.leaseTtlMs,
+    grantedUntil: tx.now + tx.config.leaseTtlMs,
+  };
   tx.setStatus(run, 'STARTING');
   tx.schedule({ kind: 'lease', runId: run.id }, run.lease.expiresAt);
   // The run timeout counts from accept, so a container stuck starting (image
@@ -1777,6 +1824,8 @@ function handle(tx: Tx, m: Message): Outcome {
             (Number.isFinite(run.unconfirmedUntil) && run.unconfirmedUntil <= tx.now)) &&
           // Never a retry this very step asked for: its effect is still unapplied.
           !tx.freshRetries.has(run.id) &&
+          // Keep a link in a live retry chain, or resurrecting the head would pass.
+          !heldLiveRetry(tx, run) &&
           (!run.retryPending || m.includePendingRetries === true)
         ) {
           tx.deleteRun(run.id);

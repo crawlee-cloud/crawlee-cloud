@@ -474,6 +474,10 @@ describe('host.prune_runs', () => {
     // The retry still links, and the original can go once it has.
     s.send({ type: 'api.create_run', runId: 'lost2', retryOf: 'lost', attempt: 1 });
     s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
+    // Kept while its retry is held and unfinished.
+    expect(getRun(s.state, 'lost')).toBeDefined();
+    s.send({ type: 'api.abort', runId: 'lost2' });
+    s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
     expect(getRun(s.state, 'lost')).toBeUndefined();
   });
 

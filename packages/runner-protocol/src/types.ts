@@ -58,6 +58,11 @@ export interface RunLease {
   startedAt: number;
   /** Server time the lease lapses unless renewed. */
   expiresAt: number;
+  /**
+   * The expiry the runner was last granted, before a stop deadline shortened
+   * `expiresAt`. Absent in older stored state (then `expiresAt` stands).
+   */
+  grantedUntil?: number;
 }
 
 export interface RunLost {
@@ -260,7 +265,7 @@ export interface CreateRunMessage {
  *
  * Refused (nothing changes) while: the previous life was ended by the machine
  * without the runner's word and neither the runner has been fenced since nor
- * `leaseTtlMs + stopTimeoutMs` has passed (`previous_life_unconfirmed`; retry
+ * `leaseEnd + max(lostGraceMs, runnerLeaseGraceMs) + stopTimeoutMs` has passed (a kill extends it) (`previous_life_unconfirmed`; retry
  * later); the run is marked unrecoverable and `clearUnrecoverable` is not true
  * (`unrecoverable`); its linked retry run is still unfinished (`retry_exists`).
  */
