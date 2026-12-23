@@ -110,6 +110,8 @@ export interface RunRecord {
   unrecoverable: string | null;
   statusMessage: string | null;
   finishedAt: number | null;
+  /** How many times the run was resurrected. Missing means 0 (a record stored before resurrect existed). */
+  life?: number;
 }
 
 export type RunnerMode = 'active' | 'draining' | 'drained';
@@ -203,6 +205,21 @@ export interface CreateRunMessage {
   /** Set when the host creates this run as a retry of a lost run. */
   retryOf?: string;
   attempt?: number;
+}
+
+/**
+ * Bring a finished run back as a new life, at a higher epoch. `minEpoch` is the
+ * host's highest known epoch for the run: required when the machine no longer
+ * holds the run (it was pruned), a floor otherwise.
+ */
+export interface ResurrectRunMessage {
+  type: 'api.resurrect_run';
+  runId: string;
+  timeoutMs?: number | null;
+  labels?: string[];
+  maxRetriesOnLost?: number;
+  memoryMb?: number;
+  minEpoch?: number;
 }
 
 export interface AbortRunMessage {
@@ -372,6 +389,7 @@ export interface TimerFiredMessage {
 
 export type Message =
   | CreateRunMessage
+  | ResurrectRunMessage
   | AbortRunMessage
   | SetStatusMessage
   | DrainMessage
@@ -431,6 +449,7 @@ export type ServerMessageType = ServerMessage['type'];
 
 export type WebhookEventType =
   | 'ACTOR.RUN.CREATED'
+  | 'ACTOR.RUN.RESURRECTED'
   | 'ACTOR.RUN.SUCCEEDED'
   | 'ACTOR.RUN.FAILED'
   | 'ACTOR.RUN.ABORTED'

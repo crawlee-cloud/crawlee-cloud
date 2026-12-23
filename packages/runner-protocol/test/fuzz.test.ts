@@ -1,7 +1,7 @@
 /**
  * Property test: random message sequences (including garbage, stale epochs,
  * stale connections and spurious timer firings) never produce an illegal
- * state, terminal states are absorbing, and the machine never throws or
+ * state, terminal states are left only by a resurrect, and the machine never throws or
  * mutates its input. Seeded, so a failure prints a reproducible seed.
  */
 import { describe, expect, it } from 'vitest';
@@ -35,6 +35,10 @@ const EDGES: Record<string, string[]> = {
   ABORTED: [],
   TIMED_OUT: [],
 };
+// The one edge outside the lifecycle table: a resurrect brings a finished run back.
+const RESURRECT_EDGES = new Set(
+  ['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT'].map((s) => `${s}→QUEUED`)
+);
 const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT']);
 const SLOT_USING = new Set(['LEASED', 'STARTING', 'RUNNING', 'ABORTING', 'TIMING_OUT', 'LOST']);
 const HOLDING = new Set(['STARTING', 'RUNNING', 'ABORTING', 'TIMING_OUT']);
@@ -119,7 +123,11 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
   let state: ProtocolState = createState(chance(0.5) ? {} : { lostGraceMs: 60_000 });
   let now = 1_000_000;
   const timers = new Map<string, { timer: TimerRef; at: number }>();
+  // Terminal events seen, by event id: one per life.
   const terminalEvents = new Map<string, number>();
+  // Written out here, not imported: the id format is part of the contract.
+  const terminalId = (id: string, life: number) =>
+    life === 0 ? `${id}:terminal` : `${id}:terminal:${life}`;
   const leaseStarted = new Map<string, number>();
   const leaseEnded = new Map<string, number>();
 
@@ -189,6 +197,8 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       pick([
         'create',
         'create',
+        'resurrect',
+        'resurrect',
         'abort',
         'set_status',
         'drain',
@@ -223,6 +233,15 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           labels: chance(0.2) ? ['browser'] : [],
           timeoutMs: chance(0.3) ? pick([10_000, 120_000]) : null,
           maxRetriesOnLost: pick([0, 0, 1]),
+        };
+      case 'resurrect':
+        return {
+          type: 'api.resurrect_run',
+          runId,
+          ...(chance(0.5) ? { minEpoch: Math.floor(rnd() * 8) } : {}),
+          ...(chance(0.2) ? { memoryMb: pick([0, 512, 2048]) } : {}),
+          ...(chance(0.2) ? { labels: chance(0.5) ? ['browser'] : [] } : {}),
+          ...(chance(0.2) ? { timeoutMs: pick([null, 10_000]) } : {}),
         };
       case 'abort':
         return { type: 'api.abort', runId };
@@ -366,6 +385,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
     );
 
     const pruned: string[] = [];
+    const lifeBefore = new Map(listRuns(prev).map((r) => [r.id, r.life ?? 0] as const));
     const endedNow = new Set(
       (result.effects as Effect[])
         .filter((e) => e.type === 'run_status_changed' && TERMINAL.has(e.to))
@@ -384,7 +404,25 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       }
       check(after !== undefined, () => `${where()}: run ${id} vanished`);
       check(after.epoch >= before.epoch, () => `${where()}: epoch of ${id} decreased`);
-      if (TERMINAL.has(before.status)) {
+      const resurrect =
+        (message as { type?: unknown; runId?: unknown } | null)?.type === 'api.resurrect_run' &&
+        (message as { runId?: unknown }).runId === id;
+      const resurrected =
+        resurrect && result.rejection === undefined && TERMINAL.has(before.status);
+      if (resurrected) {
+        check(
+          (after.status === 'QUEUED' || after.status === 'LEASED') && after.epoch > before.epoch,
+          () => `${where()}: resurrect of ${id} left ${after.status} at epoch ${after.epoch}`
+        );
+        check(
+          (after.life ?? 0) === (before.life ?? 0) + 1 && after.finishedAt === null,
+          () => `${where()}: resurrect of ${id} life ${after.life}`
+        );
+        seen.add('resurrect');
+      } else if (resurrect && result.rejection !== undefined && TERMINAL.has(before.status)) {
+        check(after === before, () => `${where()}: refused resurrect changed ${id}`);
+      }
+      if (TERMINAL.has(before.status) && !resurrected) {
         check(
           after.status === before.status,
           () => `${where()}: terminal ${id} left ${before.status}`
@@ -430,18 +468,34 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
     }
     for (const e of result.effects as Effect[]) {
       if (e.type === 'run_status_changed') {
-        check(EDGES[e.from].includes(e.to), () => `${where()}: illegal ${e.from} → ${e.to}`);
+        check(
+          EDGES[e.from].includes(e.to) ||
+            ((message as { type?: unknown } | null)?.type === 'api.resurrect_run' &&
+              RESURRECT_EDGES.has(`${e.from}→${e.to}`)),
+          () => `${where()}: illegal ${e.from} → ${e.to}`
+        );
         edges.add(`${e.from}→${e.to}`);
       }
-      if (e.type === 'emit_webhook' && e.eventType !== 'ACTOR.RUN.CREATED') {
-        terminalEvents.set(e.runId, (terminalEvents.get(e.runId) ?? 0) + 1);
+      if (e.type === 'emit_webhook' && e.eventType === 'ACTOR.RUN.RESURRECTED') {
+        const life = getRun(next, e.runId).life ?? 0;
+        check(life >= 1, () => `${where()}: resurrected event at life ${life}`);
         check(
-          terminalEvents.get(e.runId) === 1,
-          () => `${where()}: second terminal event for ${e.runId}`
+          e.eventId === `${e.runId}:resurrected:${life}`,
+          () => `${where()}: unstable resurrect id ${e.eventId}`
+        );
+        // A new life starts a new lease.
+        leaseStarted.delete(e.runId);
+        leaseEnded.delete(e.runId);
+      } else if (e.type === 'emit_webhook' && e.eventType !== 'ACTOR.RUN.CREATED') {
+        const life = getRun(next, e.runId).life ?? 0;
+        terminalEvents.set(e.eventId, (terminalEvents.get(e.eventId) ?? 0) + 1);
+        check(
+          terminalEvents.get(e.eventId) === 1,
+          () => `${where()}: second terminal event ${e.eventId}`
         );
         check(
-          e.eventId === `${e.runId}:terminal`,
-          () => `${where()}: unstable event id ${e.eventId}`
+          e.eventId === terminalId(e.runId, life),
+          () => `${where()}: unstable event id ${e.eventId} at life ${life}`
         );
       }
       if (e.type === 'lease_started') {
@@ -473,11 +527,13 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
     // A pruned run ended with exactly one terminal webhook; then forget its
     // counters (the fuzz reuses run IDs; a real host never does).
     for (const id of pruned) {
+      const key = terminalId(id, lifeBefore.get(id) ?? 0);
       check(
-        terminalEvents.get(id) === 1,
-        () => `${where()}: pruned ${id} with ${terminalEvents.get(id) ?? 0} terminal events`
+        terminalEvents.get(key) === 1,
+        () => `${where()}: pruned ${id} with ${terminalEvents.get(key) ?? 0} terminal events`
       );
-      terminalEvents.delete(id);
+      for (const k of [...terminalEvents.keys()])
+        if (k.startsWith(`${id}:terminal`)) terminalEvents.delete(k);
       leaseStarted.delete(id);
       leaseEnded.delete(id);
     }
@@ -546,9 +602,10 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
 
   // Terminal webhook iff terminal status, for every run.
   for (const run of listRuns(state)) {
-    expect(terminalEvents.get(run.id) ?? 0, `seed ${seed}: run ${run.id}`).toBe(
-      TERMINAL.has(run.status) ? 1 : 0
-    );
+    expect(
+      terminalEvents.get(terminalId(run.id, run.life ?? 0)) ?? 0,
+      `seed ${seed}: run ${run.id}`
+    ).toBe(TERMINAL.has(run.status) ? 1 : 0);
   }
 }
 
@@ -557,10 +614,18 @@ describe('fuzz: random message sequences', () => {
     const edges = new Set<string>();
     const seen = new Set<string>();
     for (let seed = 1; seed <= 1000; seed++) runSequence(seed, 250, edges, seen);
-    expect([...seen].sort()).toEqual(['exclusive offer', 'removal', 'removal refused']);
+    expect([...seen].sort()).toEqual([
+      'exclusive offer',
+      'removal',
+      'removal refused',
+      'resurrect',
+    ]);
     // The generator is not vacuous: across the seeds it walks every edge of
     // the lifecycle, so the invariants above were checked on all of them.
-    const all = Object.entries(EDGES).flatMap(([from, tos]) => tos.map((to) => `${from}→${to}`));
+    const all = [
+      ...Object.entries(EDGES).flatMap(([from, tos]) => tos.map((to) => `${from}→${to}`)),
+      ...RESURRECT_EDGES,
+    ];
     expect([...all].filter((e) => !edges.has(e))).toEqual([]);
     // About 2 s alone, but CI runs every package's coverage suite in
     // parallel; the default 5 s timeout is too tight under that load.

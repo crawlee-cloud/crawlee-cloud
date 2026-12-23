@@ -101,10 +101,15 @@ const TERMINAL_WEBHOOK: Record<TerminalRunStatus, WebhookEventType> = {
   TIMED_OUT: 'ACTOR.RUN.TIMED_OUT',
 };
 
-/** Stable webhook event IDs: one created event and exactly one terminal event per run. */
+/**
+ * Stable webhook event IDs: one created event per run, and exactly one terminal
+ * event per life (life 0 is the original run; each resurrect starts the next).
+ */
 export const webhookEventId = {
   created: (runId: string) => `${runId}:created`,
-  terminal: (runId: string) => `${runId}:terminal`,
+  terminal: (runId: string, life = 0) =>
+    life === 0 ? `${runId}:terminal` : `${runId}:terminal:${life}`,
+  resurrected: (runId: string, life: number) => `${runId}:resurrected:${life}`,
 };
 
 const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
@@ -430,11 +435,29 @@ class Tx {
       run.finishedAt = at;
       this.emit({
         type: 'emit_webhook',
-        eventId: webhookEventId.terminal(run.id),
+        eventId: webhookEventId.terminal(run.id, run.life ?? 0),
         eventType: TERMINAL_WEBHOOK[to],
         runId: run.id,
       });
     }
+  }
+
+  /**
+   * Resurrect: the one status change that leaves a terminal state. The caller
+   * has reset the record; the run goes back into its queued class.
+   */
+  requeueFinished(run: RunRecord): void {
+    const from = run.status;
+    run.status = 'QUEUED';
+    this.indexInsert('queued', run);
+    this.emit({
+      type: 'run_status_changed',
+      runId: run.id,
+      from,
+      to: 'QUEUED',
+      at: this.now,
+      apifyStatus: APIFY_STATUS.QUEUED,
+    });
   }
 
   endLease(run: RunRecord, at: number, reason: string): void {
@@ -848,6 +871,88 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
     original.retryPending = false;
     original.statusMessage = lostMessage(original);
   }
+  return {};
+}
+
+function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>): Outcome {
+  const current = tx.run(m.runId);
+  if (!current) {
+    // Pruned: the host knows the run's epoch, the machine does not.
+    if (m.minEpoch === undefined)
+      return reject('invalid_message', `run ${m.runId} is unknown: minEpoch is required`, {
+        runId: m.runId,
+      });
+    tx.addRun({
+      id: m.runId,
+      status: 'QUEUED',
+      order: tx.takeOrder(),
+      createdAt: tx.now,
+      epoch: m.minEpoch,
+      life: 1,
+      runnerId: null,
+      lastSeq: 0,
+      memoryMb: m.memoryMb ?? 0,
+      labels: m.labels ? [...m.labels] : [],
+      timeoutMs: m.timeoutMs || null,
+      timeoutAt: null,
+      maxRetriesOnLost: m.maxRetriesOnLost ?? 0,
+      attempt: 0,
+      retryOf: null,
+      retryRunId: null,
+      retryPending: false,
+      offerExpiresAt: null,
+      declinedBy: [],
+      lease: null,
+      lost: null,
+      stopDeadlineAt: null,
+      unrecoverable: null,
+      statusMessage: null,
+      finishedAt: null,
+    });
+    tx.emit({
+      type: 'emit_webhook',
+      eventId: webhookEventId.resurrected(m.runId, 1),
+      eventType: 'ACTOR.RUN.RESURRECTED',
+      runId: m.runId,
+    });
+    return {};
+  }
+  // Only a finished run, and not one whose retry the host still has to create.
+  if (!isTerminal(current.status) || current.retryPending) {
+    return reject(
+      'illegal_transition',
+      `run ${m.runId} is ${current.status}${current.retryPending ? ' (retry pending)' : ''} and can't be resurrected`,
+      { runId: m.runId, from: current.status, to: 'QUEUED' }
+    );
+  }
+  const run = tx.mutRun(m.runId);
+  run.life = (run.life ?? 0) + 1;
+  // Never back: a runner may still hold an older epoch.
+  run.epoch = Math.max(run.epoch, m.minEpoch ?? 0) + 1;
+  run.order = tx.takeOrder();
+  run.lastSeq = 0;
+  run.runnerId = null;
+  run.lease = null;
+  run.lost = null;
+  run.offerExpiresAt = null;
+  run.stopDeadlineAt = null;
+  run.unrecoverable = null;
+  run.statusMessage = null;
+  run.finishedAt = null;
+  run.timeoutAt = null;
+  run.declinedBy = [];
+  run.retryRunId = null;
+  if (m.timeoutMs !== undefined) run.timeoutMs = m.timeoutMs || null;
+  if (m.labels !== undefined) run.labels = [...m.labels];
+  if (m.maxRetriesOnLost !== undefined) run.maxRetriesOnLost = m.maxRetriesOnLost;
+  if (m.memoryMb !== undefined) run.memoryMb = m.memoryMb;
+  tx.requeueFinished(run);
+  tx.emit({
+    type: 'emit_webhook',
+    eventId: webhookEventId.resurrected(m.runId, run.life),
+    eventType: 'ACTOR.RUN.RESURRECTED',
+    runId: m.runId,
+  });
   return {};
 }
 
@@ -1389,6 +1494,8 @@ function handle(tx: Tx, m: Message): Outcome {
   switch (m.type) {
     case 'api.create_run':
       return onCreateRun(tx, m);
+    case 'api.resurrect_run':
+      return onResurrect(tx, m);
     case 'api.abort':
       return onAbort(tx, m.runId);
     case 'api.set_status':
