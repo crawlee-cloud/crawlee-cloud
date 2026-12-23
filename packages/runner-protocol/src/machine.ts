@@ -1529,6 +1529,19 @@ function onQueueOpen(tx: Tx, m: Extract<Message, { type: 'runner.queue_open' }>)
   }
   const owner = tx.queueOwner(m.queueName);
   if (owner !== undefined && owner !== m.runnerId) {
+    // Answer on the wire as well, so a runner never waits on a silent refusal.
+    tx.emit({
+      type: 'send',
+      runnerId: m.runnerId,
+      connectionId: m.connectionId,
+      message: {
+        type: 'queue_refused',
+        runId: m.runId,
+        queueName: m.queueName,
+        code: 'queue_owned_by_other_runner',
+        message: 'this named queue is owned by another runner',
+      },
+    });
     return reject(
       'queue_owned_by_other_runner',
       `named local queue "${m.queueName}" is owned by runner ${owner}; open it from a run on that runner`,
@@ -1669,6 +1682,31 @@ function handle(tx: Tx, m: Message): Outcome {
     case 'timer.fired':
       return onTimer(tx, m);
   }
+}
+
+/**
+ * Run the checks of `runner.queue_open` (connection, claim and epoch, the
+ * offer-not-accepted rule, queue ownership) without changing any state.
+ * A host that keeps a named queue itself calls this and answers
+ * `queue_opened` with `hosted: true` only when it returns `{ ok: true }`;
+ * otherwise it relays the rejection. It never steps the machine, so the
+ * host's state stays as it was.
+ */
+export function checkQueueOpen(
+  state: ProtocolState,
+  message: Message,
+  now: number,
+  observed: Observations = {}
+): { ok: true } | { ok: false; rejection: Rejection } {
+  if (message.type !== 'runner.queue_open') {
+    return {
+      ok: false,
+      rejection: { code: 'invalid_message', message: 'checkQueueOpen needs a runner.queue_open' },
+    };
+  }
+  // step is pure: its new state is dropped, so nothing is claimed or sent.
+  const r = step(state, message, now, observed);
+  return r.rejection ? { ok: false, rejection: r.rejection } : { ok: true };
 }
 
 /**
