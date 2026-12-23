@@ -599,7 +599,6 @@ export async function copy(
       };
       const total = numberOf(data(await source.get(`/v2/datasets/${enc(item.id)}`)).itemCount);
       let offset = has(store.state.datasetOffsets, name) ? store.state.datasetOffsets[name]! : 0;
-      let first: string | undefined; // the page fetched at offset 0 in this run
       let pushed = 0;
       floor = offset;
       for (let pages = 0; ; pages += 1) {
@@ -622,11 +621,13 @@ export async function copy(
           );
         }
         if (items.length === 0) break;
-        // A source that ignores offset answers every page with the first one. Only that,
-        // at an offset below the total, proves it; equal consecutive pages can be real.
-        if (offset === 0) first ??= text;
-        else if (first !== undefined && text === first && total !== undefined && offset < total) {
-          throw new MigrateApiError(`dataset "${name}": the source ignores offset; stopped paging`);
+        // Never judge by page content (identical rows are real data). A source that
+        // reports the offset it served must echo the one asked for.
+        if (raw.pageOffset !== undefined && raw.pageOffset !== offset) {
+          throw new ItemFailure(
+            `dataset "${name}": the source ignores offset (asked for ${offset}, it served ` +
+              `${raw.pageOffset}); stopped paging`
+          );
         }
         const pageStart = offset;
         const len = items.length;
@@ -712,6 +713,20 @@ export async function copy(
         store.state.datasetOffsets[name] = offset;
         await store.save();
         log(`[datasets] ${name}: ${offset}${total !== undefined ? `/${total}` : ''} items`);
+        // Where the end is: the response's own total when it has one; with no offset
+        // echo and no total, a short page (only trusted when the item count is unknown,
+        // as a source may cap the page below the limit asked for).
+        if (raw.pageTotal !== undefined && offset >= raw.pageTotal) break;
+        if (
+          raw.pageOffset === undefined &&
+          raw.pageTotal === undefined &&
+          total === undefined &&
+          len < pageSize
+        ) {
+          break;
+        }
+        // A source that never runs dry is cut off one page past its own item count.
+        if (total !== undefined && pages + 1 > Math.ceil(total / pageSize) + 1) break;
       }
       await done('datasets', name);
       record('datasets', name, 'created', `${pushed} items copied this run`);
@@ -747,8 +762,52 @@ export async function copy(
       const targetId = id;
       let cursor = has(store.state.storeCursors, name) ? store.state.storeCursors[name]! : '';
       let records = 0;
-      let failedRecords = 0;
-      for (;;) {
+      // Keys whose copy failed, kept in the state so a re-run tries them again.
+      const failKey = `keyValueStores:${name}`;
+      const failed = new Set(
+        has(store.state.failedKeys, failKey) ? store.state.failedKeys[failKey] : []
+      );
+      const saveFailed = async () => {
+        if (failed.size > 0) store.state.failedKeys[failKey] = [...failed];
+        else delete store.state.failedKeys[failKey];
+        await store.save();
+      };
+      const copyRecord = (key: string) =>
+        slot(async () => {
+          // Each record has its own guard: one bad record does not stop the store.
+          const ok = await guarded('keyValueStores', `${name}/${key}`, async () => {
+            const rec = await source.getBytes(
+              `/v2/key-value-stores/${enc(item.id)}/records/${enc(key)}`
+            );
+            const path = `/v2/key-value-stores/${enc(targetId)}/records/${enc(key)}`;
+            const type = rec.contentType ?? 'application/octet-stream';
+            try {
+              await target.put(path, rec.data, type);
+            } catch (err) {
+              // A target that refuses the content type still takes the bytes.
+              if (
+                !(err instanceof MigrateApiError && err.status === 415) ||
+                type === 'application/octet-stream'
+              ) {
+                throw err;
+              }
+              await target.put(path, rec.data, 'application/octet-stream');
+              record('keyValueStores', `${name}/${key}`, 'created', 'content type not kept');
+            }
+          });
+          if (ok) {
+            failed.delete(key);
+            records += 1;
+          } else {
+            failed.add(key);
+          }
+        });
+      // Records that failed in an earlier run come first.
+      if (failed.size > 0) {
+        await mapLimit([...failed], concurrency, copyRecord);
+        await saveFailed();
+      }
+      while (!has(store.state.storeListed, name)) {
         const page = data(
           await source.get(
             `/v2/key-value-stores/${enc(item.id)}/keys?limit=${pageSize}` +
@@ -758,51 +817,31 @@ export async function copy(
         const keys = (Array.isArray(page.items) ? (page.items as Obj[]) : [])
           .map((k) => str(k.key))
           .filter((k): k is string => k !== undefined);
-        await mapLimit(keys, concurrency, (key) =>
-          slot(async () => {
-            // Each record has its own guard: one bad record does not stop the store.
-            const ok = await guarded('keyValueStores', `${name}/${key}`, async () => {
-              const rec = await source.getBytes(
-                `/v2/key-value-stores/${enc(item.id)}/records/${enc(key)}`
-              );
-              const path = `/v2/key-value-stores/${enc(targetId)}/records/${enc(key)}`;
-              const type = rec.contentType ?? 'application/octet-stream';
-              try {
-                await target.put(path, rec.data, type);
-              } catch (err) {
-                // A target that refuses the content type still takes the bytes.
-                if (
-                  !(err instanceof MigrateApiError && err.status === 415) ||
-                  type === 'application/octet-stream'
-                ) {
-                  throw err;
-                }
-                await target.put(path, rec.data, 'application/octet-stream');
-                record('keyValueStores', `${name}/${key}`, 'created', 'content type not kept');
-              }
-            });
-            if (!ok) failedRecords += 1;
-            else records += 1;
-          })
-        );
+        await mapLimit(keys, concurrency, copyRecord);
         const next =
           str(page.nextExclusiveStartKey) ?? (keys.length > 0 ? keys[keys.length - 1] : undefined);
-        if (page.isTruncated !== true || !next || next === cursor) break;
+        if (page.isTruncated !== true || !next || next === cursor) {
+          // The whole listing has been seen: a re-run only retries the failed keys.
+          store.state.storeListed[name] = true;
+          await saveFailed();
+          break;
+        }
         cursor = next;
         store.state.storeCursors[name] = cursor;
-        await store.save();
+        await saveFailed();
         log(`[keyValueStores] ${name}: ${records} records`);
       }
-      await done('keyValueStores', name);
-      if (failedRecords > 0) {
+      if (failed.size === 0) {
+        delete store.state.storeListed[name];
+        await done('keyValueStores', name);
+        record('keyValueStores', name, 'created', `${records} records copied this run`);
+      } else {
         record(
           'keyValueStores',
           name,
           'partial',
-          `${records} records copied this run, ${failedRecords} failed (listed above; a re-run does not retry them)`
+          `${records} records copied this run, ${failed.size} failed (listed above; a re-run tries them again)`
         );
-      } else {
-        record('keyValueStores', name, 'created', `${records} records copied this run`);
       }
     })
   );

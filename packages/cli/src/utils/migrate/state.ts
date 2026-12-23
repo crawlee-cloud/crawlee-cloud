@@ -39,6 +39,14 @@ export interface MigrateState {
   datasetInflight: StateMap<DatasetInflight>;
   /** Start key of the page being copied, per key-value store name. */
   storeCursors: StateMap<string>;
+  /** Key-value stores whose whole key listing has been seen but that still have failed keys. */
+  storeListed: StateMap<true>;
+  /**
+   * Keys that failed to copy, per `keyValueStores:<name>`; a re-run tries them again
+   * before the store counts as done. (A failed Actor version has no done mark, so the
+   * next run copies it again without a list.)
+   */
+  failedKeys: StateMap<string[]>;
 }
 
 export interface DatasetInflight {
@@ -69,6 +77,8 @@ export function emptyState(id: Identity): MigrateState {
     datasetOffsets: newMap(),
     datasetInflight: newMap(),
     storeCursors: newMap(),
+    storeListed: newMap(),
+    failedKeys: newMap(),
   };
 }
 
@@ -145,6 +155,12 @@ export async function loadState(file: string, id: Identity): Promise<MigrateStat
       parsed.storeCursors,
       'storeCursors',
       (v) => typeof v === 'string'
+    ),
+    storeListed: readMap<true>(parsed.storeListed, 'storeListed', (v) => v === true),
+    failedKeys: readMap<string[]>(
+      parsed.failedKeys,
+      'failedKeys',
+      (v) => Array.isArray(v) && v.every((k) => typeof k === 'string')
     ),
   };
 }

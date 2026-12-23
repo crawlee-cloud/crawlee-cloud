@@ -253,13 +253,28 @@ export class ApifyApiClient {
     return this.json(sent, 'GET', path);
   }
 
-  /** GET a path as bytes plus its content type (key-value store records). */
-  async getBytes(path: string): Promise<{ data: Buffer; contentType: string | undefined }> {
+  /**
+   * GET a path as bytes plus its content type (key-value store records) and the
+   * pagination headers a list of items carries.
+   */
+  async getBytes(path: string): Promise<{
+    data: Buffer;
+    contentType: string | undefined;
+    pageOffset: number | undefined;
+    pageTotal: number | undefined;
+  }> {
     const sent = (await this.send('GET', path, { headers: { Accept: '*/*' } }))!;
     const where = `GET ${path.split('?')[0]} on ${displayUrl(this.baseUrl)}`;
+    const num = (name: string): number | undefined => {
+      const raw = sent.res.headers.get(name);
+      const n = raw === null || raw.trim() === '' ? NaN : Number(raw);
+      return Number.isInteger(n) && n >= 0 ? n : undefined;
+    };
     return {
       data: await this.readBody(sent, where),
       contentType: sent.res.headers.get('content-type') ?? undefined,
+      pageOffset: num('x-apify-pagination-offset'),
+      pageTotal: num('x-apify-pagination-total'),
     };
   }
 

@@ -42,6 +42,8 @@ interface Seed {
   recordDelay?: number;
   /** Dataset items GETs ignore `offset` (a broken source). */
   ignoreOffset?: boolean;
+  /** Dataset items GETs carry no pagination headers (a source that sends none). */
+  noPageHeaders?: boolean;
 }
 
 interface Fake {
@@ -233,10 +235,14 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         if (m[2] === '/items' && method === 'GET') {
           const offset = seed.ignoreOffset ? 0 : Number(u.searchParams.get('offset') ?? 0);
           const limit = Math.min(Number(u.searchParams.get('limit') ?? 1000), seed.maxPage ?? 1e9);
-          return json(
-            200,
-            s.slots.slice(offset, offset + limit).filter((x): x is Obj => x !== undefined)
-          );
+          const page = s.slots
+            .slice(offset, offset + limit)
+            .filter((x): x is Obj => x !== undefined);
+          if (!seed.noPageHeaders) {
+            res.setHeader('x-apify-pagination-offset', String(offset));
+            res.setHeader('x-apify-pagination-total', String(s.slots.length));
+          }
+          return json(200, page);
         }
         if (m[2] === '/items' && method === 'POST') {
           const b = body() as Obj[];
@@ -1439,17 +1445,27 @@ describe('migrate --yes: copy mapping (I3-I9)', () => {
     expect(r.text).toMatch(/item at offset 1 is/);
   });
 
-  it('I5: equal consecutive pages that are real content are copied', async () => {
-    const a = items(10);
-    const b = items(10, 100);
-    const all = [...a, ...b, ...b];
-    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+  it('I5: 3000 identical rows copy as 3000 (page content never decides)', async () => {
+    const all = Array.from({ length: 3000 }, () => ({ same: 1 }));
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 1000 });
+    const tgt = await fake();
+    expect((await go(src, tgt)).code).toBe(0);
+    expect(tgt.datasets[0].items).toHaveLength(3000);
+  });
+
+  it('I5: without pagination headers a capped source is paged by the item count', async () => {
+    const all = items(25);
+    const src = await fake({
+      datasets: [{ id: 'd', name: 'ds', items: all }],
+      maxPage: 10,
+      noPageHeaders: true,
+    });
     const tgt = await fake();
     expect((await go(src, tgt)).code).toBe(0);
     expect(tgt.datasets[0].items).toEqual(all);
   });
 
-  it('I5: a source that ignores offset is still caught', async () => {
+  it('I5: a source that ignores offset is caught by the offset echo', async () => {
     const src = await fake({
       datasets: [{ id: 'd', name: 'ds', items: items(30) }],
       maxPage: 10,
@@ -1537,7 +1553,69 @@ describe('migrate --yes: copy mapping (I3-I9)', () => {
     expect([...tgt.stores[0].records.keys()].sort()).toEqual(['a', 'c']);
     expect(r.text).toMatch(/\[keyValueStores\] kv\/b: failed/);
     expect(r.text).toMatch(/\[keyValueStores\] kv: partial/);
-    expect((await fs.readJson(r.state)).completed['keyValueStores:kv']).toBe(true);
+    const st = await fs.readJson(r.state);
+    expect(st.completed['keyValueStores:kv']).toBeUndefined();
+    expect(st.failedKeys['keyValueStores:kv']).toEqual(['b']);
+  });
+
+  it('I8: a record that failed once is retried on the re-run; the store then ends done with no failed keys', async () => {
+    const rec = (s: string): [Buffer, string] => [Buffer.from(s), 'text/plain'];
+    const src = await fake({
+      stores: [{ id: 'k', name: 'kv', records: { a: rec('A'), b: rec('B'), c: rec('C') } }],
+    });
+    src.intercept = ({ method, path: p }) =>
+      method === 'GET' && p.endsWith('/records/b') ? { status: 500 } : undefined;
+    const tgt = await fake();
+    const first = await go(src, tgt);
+    expect(first.code).toBe(1);
+    src.intercept = undefined;
+    const puts = () => tgt.requests.filter((q) => q.method === 'PUT').length;
+    const before = puts();
+    const { mod } = await setup(src.url);
+    const c = capture();
+    const code = await mod.runMigrate(
+      { yes: true, to: tgt.url, toToken: TGT_TOKEN, state: first.state },
+      c.io
+    );
+    expect(code).toBe(0);
+    expect(puts() - before).toBe(1); // only the failed record is sent again
+    expect([...tgt.stores[0].records.keys()].sort()).toEqual(['a', 'b', 'c']);
+    const st = await fs.readJson(first.state);
+    expect(st.completed['keyValueStores:kv']).toBe(true);
+    expect(st.failedKeys?.['keyValueStores:kv']).toBeUndefined();
+  });
+
+  it('I8: a version that failed once is created on the re-run, and only that one', async () => {
+    const src = await fake({
+      acts: [{ id: 'a1', name: 'x' }],
+      versions: {
+        a1: ['1', '2', '3'].map((n) => ({
+          versionNumber: n,
+          sourceType: 'GIT_REPO',
+          sourceUrl: `https://g/${n}`,
+        })),
+      },
+    });
+    const tgt = await fake();
+    tgt.intercept = ({ method, path: p }) =>
+      method === 'POST' && p.endsWith('/versions') && tgt.requests.at(-1)?.body.includes('"2"')
+        ? { status: 400 }
+        : undefined;
+    const first = await go(src, tgt);
+    expect(first.code).toBe(1);
+    tgt.intercept = undefined;
+    const { mod } = await setup(src.url);
+    const c = capture();
+    const code = await mod.runMigrate(
+      { yes: true, to: tgt.url, toToken: TGT_TOKEN, state: first.state },
+      c.io
+    );
+    expect(code).toBe(0);
+    expect((tgt.versions['new-x'] ?? []).map((v) => v.versionNumber).sort()).toEqual([
+      '1',
+      '2',
+      '3',
+    ]);
   });
 
   it('I8: a failing version is recorded; the other versions are created and the Actor is partial', async () => {
