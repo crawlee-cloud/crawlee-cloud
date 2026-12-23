@@ -584,6 +584,15 @@ function lostMessage(run: RunRecord): string {
   return run.retryRunId ? `${base} Retried as run ${run.retryRunId}.` : base;
 }
 
+/**
+ * When the machine ends a run on its own, the runner's container may still be
+ * running: for as long as it could (its lease plus a stop) the run can't be
+ * resurrected unless the runner is fenced first.
+ */
+function unconfirmedUntil(tx: Tx, endedAt: number): number {
+  return endedAt + tx.config.leaseTtlMs + tx.config.stopTimeoutMs;
+}
+
 function expireGrace(tx: Tx, run: RunRecord): void {
   const lost = run.lost!;
   if (run.unrecoverable !== null) {
@@ -593,6 +602,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
       statusMessage: `Run aborted: ${run.unrecoverable}`,
       at: lost.graceEndsAt,
     });
+    run.unconfirmedUntil = unconfirmedUntil(tx, lost.graceEndsAt);
     return;
   }
   tx.finalize(run, 'FAILED', {
@@ -601,6 +611,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
     statusMessage: lostMessage(run),
     at: lost.graceEndsAt,
   });
+  run.unconfirmedUntil = unconfirmedUntil(tx, lost.graceEndsAt);
   if (run.attempt < run.maxRetriesOnLost) {
     run.retryPending = true;
     tx.freshRetries.add(run.id);
@@ -635,12 +646,15 @@ function settleRun(tx: Tx, id: string): void {
     }
     if ((run.status === 'ABORTING' || run.status === 'TIMING_OUT') && run.lease !== null) {
       if (run.lease.expiresAt <= now) {
-        tx.finalize(tx.mutRun(id), run.status === 'ABORTING' ? 'ABORTED' : 'TIMED_OUT', {
-          leaseEnd: run.lease.expiresAt,
+        const stopping = tx.mutRun(id);
+        const endedAt = run.lease.expiresAt;
+        tx.finalize(stopping, run.status === 'ABORTING' ? 'ABORTED' : 'TIMED_OUT', {
+          leaseEnd: endedAt,
           // A renewed lease only lapses at the stop deadline (capLease).
-          reason: run.lease.expiresAt === run.stopDeadlineAt ? 'stop_timeout' : 'lease_expired',
-          at: run.lease.expiresAt,
+          reason: endedAt === run.stopDeadlineAt ? 'stop_timeout' : 'lease_expired',
+          at: endedAt,
         });
+        stopping.unconfirmedUntil = unconfirmedUntil(tx, endedAt);
         continue;
       }
     }
@@ -770,7 +784,12 @@ function checkClaim(
   if (run.runnerId !== runnerId) {
     return kill('not_lease_holder', `runner ${runnerId} does not hold run ${runId}`);
   }
-  if (isTerminal(run.status)) return kill('run_terminal', `run ${runId} is ${run.status}`);
+  if (isTerminal(run.status)) {
+    // The old runner is told to kill its container: the machine's own ending
+    // of this life no longer waits on it.
+    if (run.unconfirmedUntil != null) tx.mutRun(runId).unconfirmedUntil = null;
+    return kill('run_terminal', `run ${runId} is ${run.status}`);
+  }
   return { ok: true, run };
 }
 
@@ -898,8 +917,8 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       timeoutMs: m.timeoutMs || null,
       timeoutAt: null,
       maxRetriesOnLost: m.maxRetriesOnLost ?? 0,
-      attempt: 0,
-      retryOf: null,
+      attempt: m.attempt ?? 0,
+      retryOf: m.retryOf ?? null,
       retryRunId: null,
       retryPending: false,
       offerExpiresAt: null,
@@ -927,7 +946,32 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       { runId: m.runId, from: current.status, to: 'QUEUED' }
     );
   }
+  if (current.unrecoverable !== null && m.clearUnrecoverable !== true) {
+    return reject(
+      'unrecoverable',
+      `run ${m.runId} is marked unrecoverable (${current.unrecoverable}); pass clearUnrecoverable to resurrect it`,
+      { runId: m.runId }
+    );
+  }
+  if (current.retryRunId !== null) {
+    const retry = tx.run(current.retryRunId);
+    if (retry && !isTerminal(retry.status)) {
+      return reject(
+        'retry_exists',
+        `run ${m.runId} has a retry run ${current.retryRunId} that is not finished`,
+        { runId: m.runId }
+      );
+    }
+  }
+  if (current.unconfirmedUntil != null && tx.now < current.unconfirmedUntil) {
+    return reject(
+      'previous_life_unconfirmed',
+      `the previous life of run ${m.runId} was ended without the runner's word; retry after ${current.unconfirmedUntil}`,
+      { runId: m.runId }
+    );
+  }
   const run = tx.mutRun(m.runId);
+  run.unconfirmedUntil = null;
   // Never back: ids and epochs only grow, whatever the host knows.
   run.life = Math.max((run.life ?? 0) + 1, m.minLife ?? 0);
   run.epoch = Math.max(run.epoch, (m.minEpoch ?? 0) - 1) + 1;
