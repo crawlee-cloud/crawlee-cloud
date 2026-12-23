@@ -18,6 +18,8 @@ import {
   PING_INTERVAL_MS,
   PROXY_GATEWAY_APIFY_CAPABILITY,
   PROXY_GATEWAY_CAPABILITY,
+  parseWelcomeFeatures,
+  type RunnerFeature,
 } from '@crawlee-cloud/runner-protocol';
 import WebSocket from 'ws';
 import type { RunnerConfig } from './config.js';
@@ -74,6 +76,8 @@ export class RunnerConnection {
   private done!: (s: Stop | null) => void;
   readonly finished: Promise<Stop | null>;
   connected = false;
+  /** What the host listed in this connection's `welcome`; empty until then, and again once the socket is gone. */
+  private features = new Set<string>();
 
   constructor(
     private readonly cfg: RunnerConfig,
@@ -86,6 +90,7 @@ export class RunnerConnection {
     deps.runs?.setSender((m) => {
       if (this.ws && this.connected) this.send(this.ws, m);
     });
+    deps.runs?.setOptionalSender((feature, m) => this.sendOptional(feature, m));
     // log output waits while the socket is down or has a lot queued (the API closes a socket that floods it)
     deps.runs?.setLink({
       connected: () => this.connected && this.ws?.readyState === WebSocket.OPEN,
@@ -177,6 +182,7 @@ export class RunnerConnection {
       this.clearTimers();
       const was = this.connected;
       this.connected = false;
+      this.features = new Set();
       if (this.ws === ws) this.ws = null;
       if (was) this.log(`disconnected (${code}${reason.length ? ` ${String(reason)}` : ''})`);
       const why = fatal ?? FATAL_CLOSES.get(code);
@@ -207,6 +213,18 @@ export class RunnerConnection {
     this.attempt += 1;
     this.log(`reconnecting in ${Math.round(ms / 1000)} s`);
     this.retry = setTimeout(() => this.open(), ms);
+  }
+
+  /** True when this connection is up and its host listed `feature` in `welcome`. */
+  canSend(feature: RunnerFeature): boolean {
+    return this.connected && this.features.has(feature);
+  }
+
+  /** Sends an optional frame; dropped unless the host listed its feature (older hosts never see it). */
+  sendOptional(feature: RunnerFeature, m: Record<string, unknown>): boolean {
+    if (!this.ws || !this.canSend(feature) || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.send(this.ws, m);
+    return true;
   }
 
   private send(ws: WebSocket, m: Record<string, unknown>): void {
@@ -247,6 +265,8 @@ export class RunnerConnection {
       case 'welcome':
         this.clearSignIn();
         this.connected = true;
+        // read afresh on every connection; a malformed list is dropped, not fatal
+        this.features = new Set(parseWelcomeFeatures(m.features) ?? []);
         this.connectedAt = Date.now();
         this.log(`connected as runner ${this.id.runnerId}`);
         this.lastFrameAt = Date.now();

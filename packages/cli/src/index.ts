@@ -10,6 +10,7 @@
  *   logs <run-id>    View run logs
  *   status <run-id>  Check run status
  *   login            Authenticate with platform
+ *   migrate          Plan a migration to another API (--dry-run)
  */
 
 import { readFileSync } from 'node:fs';
@@ -27,6 +28,7 @@ import { loginCommand } from './commands/login.js';
 import { listCommand } from './commands/list.js';
 import { profileCommand } from './commands/profile.js';
 import { infoCommand } from './commands/info.js';
+import { migrateCommand } from './commands/migrate.js';
 
 // Resolve relative to the compiled file at runtime; both src/index.ts and
 // dist/index.js sit one level below package.json, so '..' is the same in
@@ -53,5 +55,6 @@ program.addCommand(loginCommand);
 program.addCommand(listCommand);
 program.addCommand(profileCommand);
 program.addCommand(infoCommand);
+program.addCommand(migrateCommand);
 
 export { program as cli };

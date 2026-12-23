@@ -4,6 +4,7 @@
  */
 import { cpus as osCpus, hostname, totalmem } from 'node:os';
 import { isRawKey } from './rawKey.js';
+import { DEFAULT_NETWORK_POOL, parseNetworkPool } from './proxy/networkPool.js';
 import { parseAllowedImages, type ImagePattern } from './allowedImages.js';
 
 export interface RunnerConfig {
@@ -42,6 +43,16 @@ export interface RunnerConfig {
    * run's network. Null: detected (see the README, "Proxy gateway").
    */
   selfContainer: string | null;
+  /**
+   * Whether each run's container reaches the API through the run's local API shim (`RUNNER_API_SHIM=1`, off by
+   * default; see the README, "API shim"). Off: the container gets the environment from the job spec as it is.
+   */
+  apiShim: boolean;
+  /**
+   * Where each run's network gets its /24 (`RUNNER_NETWORK_POOL`, an IPv4 CIDR from /16 to /24, default
+   * 10.213.0.0/16). Pick one that no network, VPN or host route of this machine uses.
+   */
+  networkPool: string;
   /**
    * Tests and explicit setups only (`RUNNER_APIFY_PROXY_HOST`, `host` or `host:port`): the one other upstream an
    * apify-mode job spec may name, in place of proxy.apify.com:8000. Never set it on a production runner.
@@ -131,6 +142,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     apifyProxyUpstream = { hostname: m[1].replace(/^\[|\]$/g, ''), port };
   }
 
+  const networkPool = env.RUNNER_NETWORK_POOL?.trim() || DEFAULT_NETWORK_POOL;
+  try {
+    parseNetworkPool(networkPool);
+  } catch (e) {
+    throw new ConfigError(e instanceof Error ? e.message : 'RUNNER_NETWORK_POOL is not valid.');
+  }
+
   return {
     apiUrl: url.origin,
     dataDir: env.RUNNER_DATA_DIR?.trim() || '/data',
@@ -149,6 +167,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     pullTimeoutSecs: pull,
     jobSpecSigningKey: specKey,
     selfContainer: self,
+    apiShim: env.RUNNER_API_SHIM?.trim() === '1',
+    networkPool,
     apifyProxyUpstream,
   };
 }

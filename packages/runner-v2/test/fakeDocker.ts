@@ -1,11 +1,12 @@
 /** An in-memory Docker for the run manager's tests. Containers run until the test finishes them. */
-import type {
-  ContainerInfo,
-  ContainerRequest,
-  DockerEngine,
-  ImageInfo,
-  LogStream,
-  NetworkInfo,
+import {
+  DockerError,
+  type ContainerInfo,
+  type ContainerRequest,
+  type DockerEngine,
+  type ImageInfo,
+  type LogStream,
+  type NetworkInfo,
 } from '../src/docker.js';
 
 interface FakeNetwork {
@@ -17,6 +18,8 @@ interface FakeNetwork {
   /** container id -> its address ('' until the container starts, as on the daemon). */
   members: Map<string, string>;
   next: number;
+  /** Whether the subnet was asked for. The daemon refuses a requested address on a network that has none. */
+  userSubnet: boolean;
 }
 
 interface FakeContainer {
@@ -32,6 +35,11 @@ interface FakeContainer {
   backlog: Array<[LogStream, Buffer]>;
 }
 
+/** Whether two /24s (or this fake's other subnets) are the same range. */
+function overlapping(a: string, b: string): boolean {
+  return a.replace(/\.\d+\/\d+$/, '') === b.replace(/\.\d+\/\d+$/, '');
+}
+
 export class FakeDocker implements DockerEngine {
   /** Every call, in order, as `name arg`. */
   calls: string[] = [];
@@ -39,6 +47,8 @@ export class FakeDocker implements DockerEngine {
   volumes = new Map<string, Record<string, string>>();
   containers = new Map<string, FakeContainer>();
   pullFails: string | null = null;
+  /** The HTTP status a failing pull carries (as a DockerError), when the daemon answered. */
+  pullFailStatus: number | null = null;
   /** What a pull leaves behind (repoDigests); null: nothing, as for a wrong digest. */
   pullResult: ((ref: string) => ImageInfo | null) | null = null;
   startFails: string | null = null;
@@ -64,7 +74,12 @@ export class FakeDocker implements DockerEngine {
 
   pullImage(ref: string): Promise<void> {
     this.log(`pullImage ${ref}`);
-    if (this.pullFails) return Promise.reject(new Error(this.pullFails));
+    if (this.pullFails)
+      return Promise.reject(
+        this.pullFailStatus === null
+          ? new Error(this.pullFails)
+          : new DockerError(this.pullFails, this.pullFailStatus)
+      );
     const made = this.pullResult?.(ref);
     if (made) this.images.set(ref, made);
     return Promise.resolve();
@@ -207,13 +222,18 @@ export class FakeDocker implements DockerEngine {
     );
   }
 
-  createNetwork(name: string, labels: Record<string, string>): Promise<string> {
-    this.log(`createNetwork ${name}`);
+  createNetwork(name: string, labels: Record<string, string>, subnet?: string): Promise<string> {
+    this.log(`createNetwork ${name}${subnet ? ` ${subnet}` : ''}`);
     if (this.createNetworkFails) return Promise.reject(new Error(this.createNetworkFails));
     // as the daemon (409)
     if ([...this.networks.values()].some((n) => n.name === name))
       return Promise.reject(
         new Error(`(HTTP code 409) unexpected - network with name ${name} already exists`)
+      );
+    // as the daemon: a subnet that overlaps another network's is refused (this fake only knows /24s)
+    if (subnet && [...this.networks.values()].some((n) => overlapping(n.subnet, subnet)))
+      return Promise.reject(
+        new Error('(HTTP code 403) Pool overlaps with other one on this address space')
       );
     const k = ++this.nets;
     const id = `n${k}`;
@@ -221,10 +241,11 @@ export class FakeDocker implements DockerEngine {
       id,
       name,
       labels,
-      subnet: `172.30.${k}.0/24`,
-      gateway: `172.30.${k}.1`,
+      subnet: subnet ?? `172.30.${k}.0/24`,
+      gateway: subnet ? subnet.replace(/0\/24$/, '1') : `172.30.${k}.1`,
       members: new Map(),
       next: 2,
+      userSubnet: Boolean(subnet),
     });
     return Promise.resolve(id);
   }
@@ -242,6 +263,10 @@ export class FakeDocker implements DockerEngine {
     });
   }
 
+  listSubnets(): Promise<string[]> {
+    return Promise.resolve([...this.networks.values()].map((n) => n.subnet));
+  }
+
   listNetworks(labels: Record<string, string>): Promise<string[]> {
     return Promise.resolve(
       [...this.networks.values()]
@@ -250,8 +275,8 @@ export class FakeDocker implements DockerEngine {
     );
   }
 
-  connectNetwork(network: string, container: string): Promise<void> {
-    this.log(`connectNetwork ${network} ${container}`);
+  connectNetwork(network: string, container: string, ipv4?: string): Promise<void> {
+    this.log(`connectNetwork ${network} ${container}${ipv4 ? ` ${ipv4}` : ''}`);
     const n = this.net(network);
     if (!n) return Promise.reject(new Error(`404 no such network ${network}`));
     const c = this.containers.get(container);
@@ -259,7 +284,16 @@ export class FakeDocker implements DockerEngine {
     if (!c && !ext) return Promise.reject(new Error(`404 no such container ${container}`));
     const id = c?.id ?? ext;
     if (n.members.has(id)) return Promise.reject(new Error('403 endpoint already exists'));
-    n.members.set(id, !c || c.running ? this.addr(n) : '');
+    // moby: "user specified IP address is supported only when connecting to networks with user configured subnets"
+    if (ipv4 && !n.userSubnet)
+      return Promise.reject(
+        new Error(
+          '(HTTP code 403) user specified IP address is supported only when connecting to networks with user configured subnets'
+        )
+      );
+    if (ipv4 && [...n.members.values()].includes(ipv4))
+      return Promise.reject(new Error('403 Address already in use'));
+    n.members.set(id, !c || c.running ? (ipv4 ?? this.addr(n)) : '');
     return Promise.resolve();
   }
 

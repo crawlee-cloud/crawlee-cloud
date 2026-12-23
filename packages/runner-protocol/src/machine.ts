@@ -1216,6 +1216,22 @@ function withdrawOffersTo(tx: Tx, runnerId: string, reason: string): void {
   }
 }
 
+/**
+ * A hello on the same connection can change labels or exclusive labels. Offers
+ * (LEASED) that the new values no longer fit go back to the queue, not counted
+ * as a decline. Leases already past accept (STARTING, RUNNING, ...) are left alone.
+ */
+function withdrawUnfitOffers(tx: Tx, r: RunnerRecord): void {
+  for (const id of [...tx.activeIds()]) {
+    const run = tx.run(id)!;
+    if (run.status !== 'LEASED' || run.runnerId !== r.id) continue;
+    const fits =
+      run.labels.every((l) => r.labels.includes(l)) &&
+      (r.exclusiveLabels ?? []).every((l) => run.labels.includes(l));
+    if (!fits) withdrawOffer(tx, tx.mutRun(run.id), 'labels_changed', false);
+  }
+}
+
 function onDrain(tx: Tx, runnerId: string): Outcome {
   if (!tx.runner(runnerId))
     return reject('unknown_runner', `runner ${runnerId} is not enrolled`, { runnerId });
@@ -1416,6 +1432,7 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   // ignored as stale, so withdraw them here (to the new socket) rather than
   // let each wait out its timeout and count as a decline.
   if (replaced) withdrawOffersTo(tx, r.id, 'replaced');
+  else withdrawUnfitOffers(tx, r);
   // The current mode, every time: a drain or resume sent while the runner had
   // no socket was dropped, and a runner may keep its mode across reconnects.
   tx.sendToRunner(r.id, { type: r.mode === 'active' ? 'resume' : 'drain' });
@@ -1630,6 +1647,19 @@ function onQueueOpen(tx: Tx, m: Extract<Message, { type: 'runner.queue_open' }>)
   }
   const owner = tx.queueOwner(m.queueName);
   if (owner !== undefined && owner !== m.runnerId) {
+    // Answer on the wire as well, so a runner never waits on a silent refusal.
+    tx.emit({
+      type: 'send',
+      runnerId: m.runnerId,
+      connectionId: m.connectionId,
+      message: {
+        type: 'queue_refused',
+        runId: m.runId,
+        queueName: m.queueName,
+        code: 'queue_owned_by_other_runner',
+        message: 'this named queue is owned by another runner',
+      },
+    });
     return reject(
       'queue_owned_by_other_runner',
       `named local queue "${m.queueName}" is owned by runner ${owner}; open it from a run on that runner`,
@@ -1778,6 +1808,31 @@ function handle(tx: Tx, m: Message): Outcome {
     case 'timer.fired':
       return onTimer(tx, m);
   }
+}
+
+/**
+ * Run the checks of `runner.queue_open` (connection, claim and epoch, the
+ * offer-not-accepted rule, queue ownership) without changing any state.
+ * A host that keeps a named queue itself calls this and answers
+ * `queue_opened` with `hosted: true` only when it returns `{ ok: true }`;
+ * otherwise it relays the rejection. It never steps the machine, so the
+ * host's state stays as it was.
+ */
+export function checkQueueOpen(
+  state: ProtocolState,
+  message: Message,
+  now: number,
+  observed: Observations = {}
+): { ok: true } | { ok: false; rejection: Rejection } {
+  if (message.type !== 'runner.queue_open') {
+    return {
+      ok: false,
+      rejection: { code: 'invalid_message', message: 'checkQueueOpen needs a runner.queue_open' },
+    };
+  }
+  // step is pure: its new state is dropped, so nothing is claimed or sent.
+  const r = step(state, message, now, observed);
+  return r.rejection ? { ok: false, rejection: r.rejection } : { ok: true };
 }
 
 /**

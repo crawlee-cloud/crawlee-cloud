@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
 import { RunnerConnection, retryAfterMs } from '../src/connection.js';
+import type { RunManager } from '../src/runManager.js';
 import {
   EnrollError,
   identityPath,
@@ -227,6 +228,7 @@ describe('drain', () => {
       renewed: () => {},
       resync: () => {},
       setSender: () => {},
+      setOptionalSender: () => {},
       setLink: () => {},
     };
     return runs;
@@ -530,5 +532,96 @@ describe('review fixes', () => {
       fatal: true,
       message: expect.stringContaining('Make a new token'),
     });
+  });
+});
+
+describe('optional host features', () => {
+  /** A run manager stand-in: records the optional sender the connection hands it. */
+  const stubRuns = () => {
+    const st = {
+      optional: ((_f: string, _m: Record<string, unknown>) => {}) as (
+        f: string,
+        m: Record<string, unknown>
+      ) => void,
+    };
+    const runs = {
+      setSender: () => {},
+      setLink: () => {},
+      setOptionalSender: (fn: (f: string, m: Record<string, unknown>) => void) =>
+        (st.optional = fn),
+      capacity: () => ({ slots: 1, memoryMb: 1024 }),
+      leases: () => [],
+      renewed: () => {},
+      resync: () => {},
+    };
+    return { st, runs: runs as unknown as RunManager };
+  };
+  const connect = async () => {
+    const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    const { st, runs } = stubRuns();
+    const conn = new RunnerConnection(cfg(), id, { ...fast, runs });
+    const done = conn.start();
+    await until(() => conn.connected);
+    return { conn, done, st };
+  };
+  const frame = { type: 'pull_report', runId: 'r', epoch: 1 };
+
+  it('without features in welcome, canSend is false and an optional frame is dropped', async () => {
+    const { conn, done, st } = await connect();
+    expect(conn.canSend('pull_report')).toBe(false);
+    st.optional('pull_report', frame);
+    conn.sendOptional('pull_report', frame);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(api.frames.some((f) => f.type === 'pull_report')).toBe(false);
+    conn.stop();
+    await done;
+  });
+
+  it('sends an optional frame once the host lists its feature', async () => {
+    api.welcomeFeatures = ['pull_report', 'something_newer'];
+    const { conn, done, st } = await connect();
+    expect(conn.canSend('pull_report')).toBe(true);
+    st.optional('pull_report', frame);
+    await until(() => api.frames.some((f) => f.type === 'pull_report'));
+    // a feature the host did not list stays off
+    st.optional('other', { type: 'other' });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(api.frames.some((f) => f.type === 'other')).toBe(false);
+    conn.stop();
+    await done;
+  });
+
+  it('reads features again on every connection', async () => {
+    api.welcomeFeatures = ['pull_report'];
+    const { conn, done } = await connect();
+    expect(conn.canSend('pull_report')).toBe(true);
+    api.welcomeFeatures = undefined;
+    api.sockets[0].close(1012, 'restart');
+    await until(() => !conn.connected);
+    expect(conn.canSend('pull_report')).toBe(false); // off the moment the socket is gone
+    await until(() => conn.connected);
+    expect(conn.canSend('pull_report')).toBe(false);
+    api.frames.length = 0;
+    conn.sendOptional('pull_report', frame);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(api.frames.some((f) => f.type === 'pull_report')).toBe(false);
+    conn.stop();
+    await done;
+  });
+
+  it.each([
+    ['nope'],
+    [{ a: 1 }],
+    [[1, 2]],
+    [Array.from({ length: 65 }, (_, i) => `f${i}`)],
+    [null],
+  ])('a malformed features field (%j) is ignored and the connection stays up', async (bad) => {
+    api.welcomeFeatures = bad;
+    const { conn, done } = await connect();
+    expect(conn.canSend('pull_report')).toBe(false);
+    await until(() => api.frames.some((f) => f.type === 'ping'));
+    expect(conn.connected).toBe(true);
+    conn.stop();
+    await done;
   });
 });

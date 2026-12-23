@@ -48,6 +48,7 @@ const SERVER_TYPES = new Set([
   'abort',
   'ack',
   'queue_opened',
+  'queue_refused',
   'drain',
   'resume',
   'metamorph',

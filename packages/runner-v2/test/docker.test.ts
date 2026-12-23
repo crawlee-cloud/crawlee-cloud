@@ -3,6 +3,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { DockerError } from '../src/docker.js';
 import { LogDemux, SocketDocker } from '../src/docker.js';
 
 let dir: string;
@@ -252,6 +253,18 @@ it('creates an internal network, reads its subnet and members, and tolerates a r
           Containers: { c1: { IPv4Address: '172.22.0.3/16' } },
         })
       );
+    if (q.url === '/networks')
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify([
+          { Id: 'a', Name: 'bridge', IPAM: { Config: [{ Subnet: '172.17.0.0/16' }] } },
+          {
+            Id: 'b',
+            Name: 'v6',
+            IPAM: { Config: [{ Subnet: 'fd00::/64' }, { Subnet: '10.5.0.0/24' }] },
+          },
+          { Id: 'c', Name: 'host', IPAM: { Config: null } },
+        ])
+      );
     if (q.url === '/networks/gone') return res.writeHead(404).end('{"message":"no such network"}');
     if (q.url === '/networks/net1/disconnect')
       return res
@@ -269,6 +282,12 @@ it('creates an internal network, reads its subnet and members, and tolerates a r
     Internal: true,
     Labels: { a: 'b' },
   });
+  expect(JSON.parse(seen[0].body)).not.toHaveProperty('IPAM');
+  expect(await d.createNetwork('ccrun-r-2-px', {}, '10.213.4.0/24')).toBe('net1');
+  expect(JSON.parse(seen.at(-1)?.body ?? '{}').IPAM).toEqual({
+    Driver: 'default',
+    Config: [{ Subnet: '10.213.4.0/24' }],
+  });
   expect(await d.inspectNetwork('net1')).toEqual({
     id: 'net1',
     name: 'ccrun-r-1-px',
@@ -277,7 +296,13 @@ it('creates an internal network, reads its subnet and members, and tolerates a r
     gateway: '172.22.0.1',
     containers: { c1: '172.22.0.3' },
   });
+  expect(await d.listSubnets()).toEqual(['172.17.0.0/16', '10.5.0.0/24']);
   expect(await d.inspectNetwork('gone')).toBeNull();
+  await d.connectNetwork('net1', 'c1', '172.22.0.9');
+  expect(JSON.parse(seen.at(-1)?.body ?? '{}')).toEqual({
+    Container: 'c1',
+    EndpointConfig: { IPAMConfig: { IPv4Address: '172.22.0.9' } },
+  });
   await d.disconnectNetwork('net1', 'c1');
   expect(JSON.parse(seen.at(-1)?.body ?? '{}')).toEqual({ Container: 'c1', Force: true });
   await expect(d.disconnectNetwork('net2', 'c1')).rejects.toThrow(/boom/);
@@ -303,4 +328,25 @@ it("reads a container's environment and its address on each network", async () =
   const c = await docker().inspectContainer('abc');
   expect(c?.env).toEqual({ A: '1', B: 'x=y' });
   expect(c?.networks).toEqual({ n0: '172.17.0.2', n1: '' });
+});
+
+it('never lets the docker login into a pull error, in the status or in an error line', async () => {
+  const { writeFile } = await import('node:fs/promises');
+  const auth = Buffer.from('bot:s3cretpw').toString('base64');
+  await writeFile(join(dir, 'config.json'), JSON.stringify({ auths: { 'ghcr.io': { auth } } }));
+  const ref = 'ghcr.io/acme/x@sha256:' + 'a'.repeat(64);
+  const echo = `bad login bot:s3cretpw auth ${auth} password=s3cretpw`;
+  answer = (_q, res) => res.writeHead(401).end(JSON.stringify({ message: echo }));
+  let err = await docker()
+    .pullImage(ref)
+    .catch((e: Error) => e);
+  expect(err).toBeInstanceOf(Error);
+  expect((err as Error).message).not.toMatch(/s3cretpw|c2VjcmV0/);
+  expect((err as DockerError).status).toBe(401);
+  answer = (_q, res) => res.writeHead(200).end(JSON.stringify({ error: echo }) + '\n');
+  err = await docker()
+    .pullImage(ref)
+    .catch((e: Error) => e);
+  expect((err as Error).message).not.toContain('s3cretpw');
+  expect((err as Error).message).not.toContain(auth);
 });

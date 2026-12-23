@@ -371,7 +371,12 @@ export interface RunnerHelloMessage {
   instanceId: string;
   capacity: RunnerCapacity;
   labels: string[];
-  /** Set by the host, on every hello (absent means none). Each must be in `labels`. See `RunnerRecord`. */
+  /**
+   * Set by the host, on every hello (absent means none). Each must be in `labels`. See `RunnerRecord`.
+   * The runner never supplies it: a host must set it itself and strip any runner-sent value before calling `step`,
+   * or a runner could reserve itself for runs of its choice. A change on the same connection withdraws offers that
+   * no longer fit; leases already running continue.
+   */
   exclusiveLabels?: string[];
   leases: LeaseClaim[];
   /**
@@ -549,9 +554,18 @@ export type ServerMessage =
     }
   | { type: 'reboot'; runId: string; epoch: number; n: number }
   | { type: 'ack'; runId: string; seq: number }
-  | { type: 'queue_opened'; runId: string; queueName: string }
+  | {
+      type: 'queue_opened';
+      runId: string;
+      queueName: string;
+      /** Set by a host that keeps the named queue itself; then `queueId` is the storage ID to use. */
+      hosted?: true;
+      queueId?: string;
+    }
+  | { type: 'queue_refused'; runId: string; queueName: string; code: string; message: string }
   | { type: 'drain' }
-  | { type: 'resume' };
+  | { type: 'resume' }
+  | { type: 'welcome'; features?: string[] };
 
 export type ServerMessageType = ServerMessage['type'];
 

@@ -25,13 +25,19 @@ import { StringDecoder } from 'node:string_decoder';
 import {
   checkJobSpec,
   checkJobSpecProxy,
+  MAX_REPORT_REF_LENGTH,
+  MAX_REPORT_REGISTRY_LENGTH,
   parseServerMessage,
   pinnedRepository,
+  validatePullReport,
   type JobSpecContainer,
   type JobSpecProxy,
   type SealedJobSpec,
+  type PullOutcome,
+  type RunnerFeature,
 } from '@crawlee-cloud/runner-protocol';
-import { hasRegistryHost, isAllowed } from './allowedImages.js';
+import { hasRegistryHost, isAllowed, registryHostOf } from './allowedImages.js';
+import { classifyPullError } from './pullReport.js';
 import type { RunnerConfig } from './config.js';
 import type { ContainerInfo, ContainerRequest, DockerEngine } from './docker.js';
 import type { Identity } from './identity.js';
@@ -44,8 +50,12 @@ import {
   type GatewayFactory,
   type ProxyHandle,
 } from './proxy/runProxy.js';
+import { LABEL_SHIM, RunShims, type ShimFactory, type ShimHandle } from './shim/runShim.js';
 
 export type Send = (m: Record<string, unknown>) => void;
+/** Sends a frame only the host's `welcome.features` allows; the connection drops it otherwise. */
+/** Returns false when the frame was dropped (not connected, or the feature is not listed). */
+export type SendOptional = (feature: RunnerFeature, m: Record<string, unknown>) => boolean | void;
 
 export interface RunTiming {
   /** One "second" of a spec's timeout and of the stop grace, in ms. Tests shrink it. */
@@ -110,6 +120,7 @@ export interface Link {
 }
 
 type Status = 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'ABORTED' | 'TIMED_OUT';
+const REFUSED_DETAIL = "image not in the runner's allowlist";
 const TERMINAL = new Set<Status>(['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT']);
 
 interface Run {
@@ -161,6 +172,8 @@ interface Run {
   inputKey: string;
   /** True while the current container is joined to the run's proxy network (a container with no network is not). */
   onNetwork: boolean;
+  /** The run's API shim, when the container reaches the API through one. */
+  shim: ShimHandle | null;
 }
 
 export class RunManager {
@@ -174,11 +187,15 @@ export class RunManager {
   private pausedUntil = 0;
   private idleWaiters: Array<() => void> = [];
   private readonly timing: RunTiming;
+  private sendOptional: SendOptional = () => {};
+  /** `runId:epoch` of the runs that already sent a pull report (bounded: the oldest are forgotten). */
+  private readonly reported = new Set<string>();
   private link: Link = { connected: () => true, congested: () => false };
   private tokens: number;
   private tokensAt = Date.now();
   private watchdog: NodeJS.Timeout | null = null;
   private readonly proxies: RunProxies;
+  private readonly shims: RunShims;
 
   constructor(
     private readonly cfg: RunnerConfig,
@@ -192,6 +209,8 @@ export class RunManager {
       timing?: Partial<RunTiming>;
       /** Makes the proxy gateway (tests bind it elsewhere). */
       proxyGateway?: GatewayFactory;
+      /** Makes the API shim (tests bind it elsewhere). */
+      apiShim?: ShimFactory;
       /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
       inContainer?: () => boolean;
     } = {}
@@ -201,8 +220,15 @@ export class RunManager {
       selfContainer: cfg.selfContainer,
       controlPlaneHost: new URL(cfg.apiUrl).hostname,
       apifyUpstream: cfg.apifyProxyUpstream ?? null,
+      networkPool: cfg.networkPool,
       ...(deps.proxyGateway ? { factory: deps.proxyGateway } : {}),
       ...(deps.inContainer ? { inContainer: deps.inContainer } : {}),
+      log: (m) => this.log(m),
+    });
+    this.shims = new RunShims(this.proxies, {
+      upstream: cfg.apiUrl,
+      extraHeaders: cfg.accessHeaders,
+      ...(deps.apiShim ? { factory: deps.apiShim } : {}),
       log: (m) => this.log(m),
     });
     this.timing = {
@@ -215,6 +241,11 @@ export class RunManager {
 
   private log(m: string) {
     (this.deps.log ?? ((x) => console.log(`${new Date().toISOString()} ${x}`)))(m);
+  }
+
+  /** Where optional frames go (see {@link SendOptional}); without one they are never sent. */
+  setOptionalSender(send: SendOptional): void {
+    this.sendOptional = send;
   }
 
   /** Replace the way frames leave (a new socket after a reconnect). */
@@ -346,21 +377,30 @@ export class RunManager {
       });
       if (!pc.ok || !pc.vetted) return decline('spec_proxy', pc.refusals.join(','));
       proxy = pc.vetted;
-      if (check.vetted.networkMode !== 'none' && Date.now() < this.noNetworkUntil)
-        return decline('no_network', 'Docker could not create a run network just now');
     }
+    // a run that gets a proxy gateway or an API shim needs a run network of its own
+    if (
+      (proxy !== null || (this.cfg.apiShim && Boolean(spec.env.APIFY_TOKEN))) &&
+      check.vetted.networkMode !== 'none' &&
+      Date.now() < this.noNetworkUntil
+    )
+      return decline('no_network', 'Docker could not create a run network just now');
     if (
       !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
       !isAllowed(repo, this.cfg.allowedImages)
-    )
+    ) {
+      this.reportPull(runId, epoch, spec.image.ref, null, 'refused', REFUSED_DETAIL);
       return decline('image_not_allowed');
+    }
     // an image that is pulled must name its registry: a host-less name would come from Docker Hub, whatever the
     // owner's pattern for local images says
     if (
       spec.image.source === 'registry' &&
       (!hasRegistryHost(spec.image.ref) || !hasRegistryHost(repo))
-    )
+    ) {
+      this.reportPull(runId, epoch, spec.image.ref, null, 'refused', REFUSED_DETAIL);
       return decline('image_not_allowed', 'a pulled image must name its registry host');
+    }
 
     const cap = this.free();
     if (cap.slots < 1) return decline('no_slot');
@@ -401,6 +441,7 @@ export class RunManager {
       followSince: null,
       inputKey: 'INPUT',
       onNetwork: false,
+      shim: null,
     };
     this.runs.set(runId, run);
     this.ensureWatchdog();
@@ -471,6 +512,8 @@ export class RunManager {
     for (const run of this.runs.values()) {
       if (run.timeout) clearTimeout(run.timeout);
       if (run.logTimer) clearTimeout(run.logTimer);
+      // the process is ending: a container left running gets its shim back from the next process (`recover`)
+      if (run.shim) void run.shim.shim.close().catch(() => {});
     }
   }
 
@@ -572,6 +615,7 @@ export class RunManager {
         followSince: null,
         inputKey: c.labels[LABEL_INPUT_KEY] || 'INPUT',
         onNetwork: false,
+        shim: null,
       };
       this.runs.set(runId, run);
       this.ensureWatchdog();
@@ -604,6 +648,24 @@ export class RunManager {
         continue;
       }
       void (async () => {
+        if (c.running && c.labels[LABEL_SHIM] === '1') {
+          try {
+            run.shim = await this.shims.restore(this.runLabels(run), c);
+          } catch (e) {
+            const why = e instanceof ProxySetupError ? e.message : 'unexpected error';
+            // never a reason to fail the run: its API calls fail until it ends, the Actor itself keeps running
+            this.log(
+              `run ${runId}: could not restore the API shim: ${why}; the run keeps running without it`
+            );
+          }
+          if (run.shim) {
+            if (run.revoked || !run.active) {
+              await run.shim.shim.close().catch(() => {});
+              return;
+            }
+            this.log(`run ${runId}: API shim restored`);
+          }
+        }
         if (c.running && proxyMode) {
           try {
             run.proxy = await this.proxies.restore(this.runLabels(run), c);
@@ -712,9 +774,14 @@ export class RunManager {
     }
     // revoked meanwhile: the API has let go of the offer, so there is no one to decline to
     if (run.revoked) return this.forget(run);
-    if (refusal) return this.refuse(run, refusal);
+    if (refusal) {
+      if (refusal === 'image_not_allowed')
+        this.reportPull(runId, epoch, spec.image.ref, null, 'refused', REFUSED_DETAIL);
+      return this.refuse(run, refusal);
+    }
 
     this.send({ type: 'accept', runId, epoch });
+    if (local) this.reportPull(runId, epoch, spec.image.ref, imageId, 'cached');
     this.report(run, 'RUNNING');
     // the timeout runs from the accept: time spent waiting for the ack or pulling counts against it
     if (spec.timeoutSecs) {
@@ -748,12 +815,31 @@ export class RunManager {
     try {
       let image = imageId;
       if (!local) {
-        await this.docker.pullImage(vetted.image);
+        try {
+          await this.docker.pullImage(vetted.image);
+        } catch (e) {
+          const c = classifyPullError(e);
+          this.reportPull(runId, epoch, vetted.image, null, c.outcome, c.detail);
+          // the daemon's text stays in the runner's log; the host gets the fixed classification
+          this.log(`run ${runId}: image pull failed: ${e instanceof Error ? e.message : String(e)}`);
+          if (await gone()) return;
+          return await fail(`could not pull the image: ${c.detail}`);
+        }
         if (await gone()) return;
         const digest = spec.image.digest;
         const got = await this.docker.inspectImage(vetted.image);
-        if (!got || !got.repoDigests.some((d) => d.endsWith(`@${digest}`)))
+        if (!got || !got.repoDigests.some((d) => d.endsWith(`@${digest}`))) {
+          this.reportPull(
+            runId,
+            epoch,
+            vetted.image,
+            null,
+            'failed',
+            'the pulled image does not match the digest in the spec'
+          );
           return await fail('the pulled image does not match the digest in the spec');
+        }
+        this.reportPull(runId, epoch, vetted.image, digest, 'pulled');
         if (await gone()) return;
         image = vetted.image;
       }
@@ -783,16 +869,39 @@ export class RunManager {
           });
         if (await gone()) return;
       }
+      // the container's API calls go through the run's shim, on the proxy's network when it has one
+      const token = spec.env.APIFY_TOKEN;
+      const wantShim = this.cfg.apiShim && vetted.networkMode !== 'none';
+      if (wantShim && !token)
+        this.log(
+          `run ${runId}: the spec has no APIFY_TOKEN; the container reaches the API directly`
+        );
+      else if (wantShim) {
+        await this.shims
+          .open(
+            `ccrun-${runId}-${epoch}-api`,
+            this.runLabels(run),
+            run.proxy?.networkId ?? null,
+            (h) => (run.shim = h)
+          )
+          .catch((e: unknown) => {
+            if (e instanceof NetworkPoolsError) this.noNetworkUntil = Date.now() + NO_NETWORK_MS;
+            throw e;
+          });
+        if (await gone()) return;
+      }
       const px = run.proxy;
+      const sh = run.shim;
       const req: ContainerRequest = {
         name: `ccrun-${runId}-${epoch}`,
         image,
         // the runner's own APIFY_PROXY_* win over the spec's
-        env: px ? { ...spec.env, ...px.env } : spec.env,
+        env: { ...spec.env, ...(px?.env ?? {}), ...(sh?.env ?? {}) },
         labels: {
           ...this.labels(run),
           ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
           ...(px ? { [LABEL_PROXY]: px.mode } : {}),
+          ...(sh ? { [LABEL_SHIM]: '1' } : {}),
         },
         memoryMb: spec.memoryMb,
         cpus: Math.max(0.05, (this.cfg.cpus * spec.memoryMb) / this.cfg.memoryMb),
@@ -810,9 +919,14 @@ export class RunManager {
         run.onNetwork = true;
         if (await gone()) return;
       }
+      if (sh) {
+        await this.shims.attach(sh, run.containerId, px?.networkId === sh.networkId);
+        if (await gone()) return;
+      }
       await this.docker.startContainer(run.containerId);
       // Docker gives the container its address at the start: from now on serve that address only
       if (px && !run.revoked) await this.proxies.pin(px, run.containerId);
+      if (sh && !run.revoked) await this.shims.pin(sh, run.containerId);
       // revoked while it started: remove it. Stopped while it started: the stop found a container that was not
       // running yet and did nothing, so stop it now.
       if (run.revoked && (await gone())) return;
@@ -1430,6 +1544,9 @@ export class RunManager {
     // the gateway goes with the container, then the network (found by its labels too: a create may have timed out)
     const px = run.proxy;
     run.proxy = null;
+    const sh = run.shim;
+    run.shim = null;
+    if (sh) await sh.shim.close().catch(() => {});
     if (await this.proxies.release(px, this.runLabels(run))) this.noNetworkUntil = 0;
   }
 
@@ -1437,6 +1554,49 @@ export class RunManager {
 
   private decline(runId: string, epoch: number, reason: string): void {
     this.send({ type: 'decline', runId, epoch, reason });
+  }
+
+  /** Tells the host how the image was obtained, if it listed `pull_report`. Never throws, never blocks the run. */
+  private reportPull(
+    runId: string,
+    epoch: number,
+    ref: string,
+    digest: string | null,
+    outcome: PullOutcome,
+    detail?: string
+  ): void {
+    // best effort: a congested link drops the report (never queued), and a run reports once
+    if (this.link.congested()) return;
+    const key = `${runId}:${epoch}`;
+    if (this.reported.has(key)) return;
+    try {
+      // a ref or registry over the protocol's caps is skipped, never cut (a cut ref is a different image)
+      const registry = registryHostOf(ref);
+      if (ref.length > MAX_REPORT_REF_LENGTH || registry.length > MAX_REPORT_REGISTRY_LENGTH) return;
+      const frame = {
+        type: 'pull_report',
+        runId,
+        epoch,
+        ref,
+        digest: digest !== null && /^sha256:[0-9a-f]{64}$/.test(digest) ? digest : null,
+        registry,
+        outcome,
+        ...(detail ? { detail } : {}),
+        at: (this.deps.now ?? Date.now)(),
+      };
+      // what the host would refuse is not sent
+      if (!validatePullReport(frame).ok) return;
+      const sent = this.sendOptional('pull_report', frame);
+      // a dropped report (before welcome, while disconnected) leaves the run its one report
+      if (sent === false) return;
+      this.reported.add(key);
+      for (const old of this.reported) {
+        if (this.reported.size <= 1000) break;
+        this.reported.delete(old);
+      }
+    } catch (e) {
+      this.log(`run ${runId}: could not send a pull report: ${String(e)}`);
+    }
   }
 
   /** Declines a run that already reserved a slot, before the accept. */
@@ -1469,8 +1629,9 @@ export class RunManager {
     run.starting = false;
     run.active = false;
     run.terminal = TERMINAL.has(status);
-    // the container is kept for the final ack, its gateway is not: nothing may use it any more
+    // the container is kept for the final ack, its gateway and shim are not: nothing may use them any more
     if (run.proxy) void run.proxy.gateway.close().catch(() => {});
+    if (run.shim) void run.shim.shim.close().catch(() => {});
     this.report(run, status, message);
     if (run.terminal && !run.keepTimer) {
       // the container waits for the final ack, but not for ever: a status the API never answers must not pin disk
@@ -1495,6 +1656,7 @@ export class RunManager {
   private forget(run: Run): void {
     // a safety net: every path that ends a run has closed it by now (cleanup, finish)
     if (run.proxy) void run.proxy.gateway.close().catch(() => {});
+    if (run.shim) void run.shim.shim.close().catch(() => {});
     if (run.timeout) clearTimeout(run.timeout);
     if (run.logTimer) clearTimeout(run.logTimer);
     if (run.keepTimer) clearTimeout(run.keepTimer);
