@@ -115,7 +115,7 @@ describe.each(KINDS)('api.%s', (kind) => {
     for (let n = 1; n <= 3; n++) {
       const mark = sim.mark();
       expect(request(sim, kind).rejection).toBeUndefined();
-      expect(sim.sent('r1', kind, mark)[0]!.n).toBe(n);
+      expect(sim.sent('r1', kind, mark)[0].n).toBe(n);
       expect(sim.run('run1')[field] ?? 0).toBe(n - 1);
       expect(answer(sim, kind, { epoch, n }).rejection).toBeUndefined();
       expect(sim.run('run1')[field]).toBe(n);
@@ -126,10 +126,10 @@ describe.each(KINDS)('api.%s', (kind) => {
     const { sim, epoch } = running();
     request(sim, kind);
     answer(sim, kind, { epoch, n: 1 });
-    const other = KINDS.find((k) => k !== kind)!;
+    const other = KINDS.find((k) => k !== kind);
     const mark = sim.mark();
     request(sim, other);
-    expect(sim.sent('r1', other, mark)[0]!.n).toBe(1);
+    expect(sim.sent('r1', other, mark)[0].n).toBe(1);
   });
 
   describe('the runner answer', () => {
@@ -160,7 +160,7 @@ describe.each(KINDS)('api.%s', (kind) => {
     it('answering a request of the other kind is stale_transform', () => {
       const { sim, epoch } = running();
       request(sim, kind);
-      const other = KINDS.find((k) => k !== kind)!;
+      const other = KINDS.find((k) => k !== kind);
       expect(answer(sim, other, { epoch, n: 1 }).rejection?.code).toBe('stale_transform');
       expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 1 });
     });
@@ -257,7 +257,7 @@ describe.each(KINDS)('api.%s', (kind) => {
     expect(sim.run('run1').timeoutAt).toBe(timeoutAt);
     const timers = [...sim.timers.values()].map((t) => t.timer.kind);
     expect(timers.filter((k) => k === 'run_timeout')).toHaveLength(1);
-    sim.advance(timeoutAt! - sim.now);
+    sim.advance(timeoutAt - sim.now);
     expect(sim.run('run1').status).toBe('TIMING_OUT');
     expect(sim.sent('r1', 'abort').at(-1)).toMatchObject({ reason: 'timeout' });
   });
@@ -348,9 +348,9 @@ describe('records stored before metamorph existed', () => {
     expect('restartCount' in run).toBe(false);
     expect('pendingTransform' in run).toBe(false);
     request(sim, 'metamorph');
-    expect(sim.sent('r1', 'metamorph').at(-1)!.n).toBe(1);
+    expect(sim.sent('r1', 'metamorph').at(-1).n).toBe(1);
     answer(sim, 'metamorph', { epoch, n: 1 });
-    expect(getRun(sim.state, 'run1')!.transformCount).toBe(1);
+    expect(getRun(sim.state, 'run1').transformCount).toBe(1);
     sim.report('run1', 'r1', epoch, 2, 'SUCCEEDED');
     expect(sim.run('run1').status).toBe('SUCCEEDED');
   });
@@ -361,7 +361,7 @@ describe('records stored before metamorph existed', () => {
     run.restartCount = 4;
     const mark = sim.mark();
     request(sim, 'reboot');
-    expect(sim.sent('r1', 'reboot', mark)[0]!.n).toBe(5);
+    expect(sim.sent('r1', 'reboot', mark)[0].n).toBe(5);
   });
 });
 
