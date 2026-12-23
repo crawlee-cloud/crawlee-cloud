@@ -1,6 +1,13 @@
 import { expect } from 'vitest';
 import { defineContractSuite } from '../src/harness.js';
-import { createQueue, expectOk, expectRefused, settledQueue } from './helpers.js';
+import {
+  createQueue,
+  expectCursorPage,
+  expectOk,
+  expectRefused,
+  rawRequestsPage,
+  settledQueue,
+} from './helpers.js';
 
 const url = (n: number | string) => `https://example.com/contract/${String(n)}`;
 
@@ -209,11 +216,23 @@ defineContractSuite('request-queues', [
       ctx.observe('page1', { count: page1.items.length, limit: page1.limit });
       expect(page1.items).toHaveLength(2);
 
-      const page2 = await c.listRequests({ limit: 2, exclusiveStartId: page1.items[1]!.id });
+      // exclusiveStartId is the Apify wire form; apify-client 3.x dropped it, so
+      // it goes over raw HTTP and stays covered on every client version.
+      const raw2 = await ctx.http('GET', `/request-queues/${q.id}/requests`, {
+        query: { limit: 2, exclusiveStartId: page1.items[1]!.id },
+      });
+      const page2 = rawRequestsPage(raw2);
       ctx.observe('page2', { count: page2.items.length, limit: page2.limit });
       expect(page2.items).toHaveLength(2);
       expect(page2.items.map((i) => i.id)).not.toContain(page1.items[0]!.id);
       expect(page2.items.map((i) => i.id)).not.toContain(page1.items[1]!.id);
+
+      // The cursor form through the client, from page 1's nextCursor. Only the
+      // size is observed: the cursor's contents are the server's.
+      expect(page1.nextCursor, 'page 1 returned no nextCursor').toBeTruthy();
+      const pageCursor = await c.listRequests({ limit: 2, cursor: page1.nextCursor });
+      expectCursorPage(page1, pageCursor, page2);
+      ctx.observe('pageCursor', { count: pageCursor.items.length, limit: pageCursor.limit });
     },
   },
   {

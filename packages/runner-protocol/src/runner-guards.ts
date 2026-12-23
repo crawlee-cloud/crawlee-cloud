@@ -7,6 +7,7 @@ import { UPDATE_HEALTH_DEADLINE_MS } from './constants.js';
 import type { SealedJobSpec, ServerMessage } from './types.js';
 import { ipKind, isRefusedAddress, normalizeHost } from './addresses.js';
 import { MAX_ID_LENGTH } from './validate.js';
+import { parseWelcomeFeatures } from './reports.js';
 
 // ── Job spec hard refusals ─────────────────────────────────────────────────
 //
@@ -132,7 +133,7 @@ function checkMode(
 
 export interface JobSpecPolicy {
   /**
-   * Runner-chosen prefix for this run's volumes, e.g. `ccrun-<runId>-`. A
+   * Runner-chosen prefix for this run's volumes, e.g. `ccrun-<runId>-<epoch>-`. A
    * volume mount is accepted only if its name is the prefix followed by
    * letters and digits only, so a spec can't name the runner's own state,
    * spool or key volumes, or another run's volumes. Names only: the runner
@@ -296,14 +297,21 @@ function parseJobSpecEnvelope(v: unknown): SealedJobSpec | null {
   return { v: 1, epk: o.epk as string, iv: o.iv as string, ct: o.ct as string };
 }
 
+/** A machine-readable refusal code: 1 to 64 characters. */
+const shortCode: FieldCheck = (v) => typeof v === 'string' && v.length > 0 && v.length <= 64;
+/** A human-readable message: at most 4096 characters. */
+const longText: FieldCheck = (v) => typeof v === 'string' && v.length <= 4096;
+
 const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, FieldCheck>> = {
   offer: { runId: id, epoch: positive, leaseTtlMs: positive },
   lease_revoked: { runId: id, epoch: nonNegative, reason: text },
   abort: { runId: id, epoch: positive, reason: (v) => v === 'user' || v === 'timeout' },
   ack: { runId: id, seq: positive },
   queue_opened: { runId: id, queueName: id },
+  queue_refused: { runId: id, queueName: id, code: shortCode, message: longText },
   drain: {},
   resume: {},
+  welcome: {},
 };
 
 /**
@@ -342,6 +350,24 @@ export function parseServerMessage(
     const env = parseJobSpecEnvelope(o.jobSpec);
     if (!env) return { ok: false, error: 'offer: invalid field "jobSpec"' };
     out.jobSpec = env;
+  }
+  if (type === 'queue_opened' && o.hosted !== undefined && o.hosted !== null) {
+    // hosted absent, false or null is a local open. A host that keeps the
+    // queue itself says hosted:true and names the storage to use.
+    if (o.hosted === true) {
+      if (!id(o.queueId)) {
+        return { ok: false, error: 'queue_opened: hosted needs hosted:true and a queueId' };
+      }
+      out.hosted = true;
+      out.queueId = o.queueId;
+    } else if (o.hosted !== false) {
+      return { ok: false, error: 'queue_opened: hosted must be true, false or absent' };
+    }
+  }
+  if (type === 'welcome') {
+    // optional; a malformed list is dropped, never fatal
+    const features = parseWelcomeFeatures(o.features);
+    if (features) out.features = features;
   }
   // Only the known fields are copied: extra fields never reach the runner.
   return { ok: true, message: out as unknown as ServerMessage };

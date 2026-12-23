@@ -19,7 +19,7 @@
  * and are skipped unless CONTRACT_CAPABILITIES lists it.
  */
 import { createRequire } from 'node:module';
-import { ApifyApiError, ApifyClient } from 'apify-client';
+import { ApifyApiError, ApifyClient, type ApifyClientOptions } from 'apify-client';
 import { afterAll, beforeAll, describe, it } from 'vitest';
 import { loadConfig, type Capability, type ContractConfig } from './config.js';
 import { readGolden, writeGolden } from './goldens.js';
@@ -106,16 +106,37 @@ function makeTag(): string {
 /** One tag per process, shared by all resource files. */
 export const RUN_TAG = makeTag();
 
-export function makeClient(
+/** Major version of the installed apify-client. */
+export const CLIENT_MAJOR = Number.parseInt(CLIENT_VERSION.split('.')[0] ?? '0', 10);
+
+/**
+ * Client options for one major version of apify-client. 2.x takes `timeoutSecs`
+ * and request interceptors and has no `headers` option; 3.x takes `headers` and
+ * the timeout tiers and rejects the 2.x options.
+ */
+export function buildClientOptions(
   config: ContractConfig,
-  token: string | undefined = config.token
-): ApifyClient {
+  token: string | undefined,
+  major: number
+): ApifyClientOptions {
   const extra = config.extraHeaders;
-  return new ApifyClient({
+  const common = {
     baseUrl: config.baseUrl,
     token,
     maxRetries: config.maxRetries,
     minDelayBetweenRetriesMillis: 250,
+  };
+  if (major >= 3) {
+    return {
+      ...common,
+      headers: extra,
+      timeoutShortSecs: 120,
+      timeoutMediumSecs: 120,
+      timeoutLongSecs: 120,
+    } as unknown as ApifyClientOptions;
+  }
+  return {
+    ...common,
     timeoutSecs: 120,
     requestInterceptors: Object.keys(extra).length
       ? [
@@ -125,7 +146,14 @@ export function makeClient(
           },
         ]
       : [],
-  });
+  };
+}
+
+export function makeClient(
+  config: ContractConfig,
+  token: string | undefined = config.token
+): ApifyClient {
+  return new ApifyClient(buildClientOptions(config, token, CLIENT_MAJOR));
 }
 
 export function toCapturedError(e: unknown): CapturedError {

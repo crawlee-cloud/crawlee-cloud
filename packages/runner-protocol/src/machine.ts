@@ -37,6 +37,7 @@ export const DEFAULT_CONFIG: Readonly<ProtocolConfig> = {
   offerTimeoutMs: OFFER_TIMEOUT_MS,
   leaseTtlMs: LEASE_TTL_MS,
   lostGraceMs: DEFAULT_LOST_GRACE_MS,
+  runnerLeaseGraceMs: 900_000,
   unhealthyAfterMs: UNHEALTHY_AFTER_MS,
   offlineAfterMs: OFFLINE_AFTER_MS,
   keySwapWindowMs: KEY_SWAP_WINDOW_MS,
@@ -57,7 +58,7 @@ const POSITIVE_CONFIG = [
   'offlineAfterMs',
   'stopTimeoutMs',
 ] as const;
-const NON_NEGATIVE_CONFIG = ['lostGraceMs', 'keySwapWindowMs'] as const;
+const NON_NEGATIVE_CONFIG = ['lostGraceMs', 'runnerLeaseGraceMs', 'keySwapWindowMs'] as const;
 
 /**
  * An empty state. Unlike `step`, this throws (`RangeError`) on an invalid
@@ -101,10 +102,15 @@ const TERMINAL_WEBHOOK: Record<TerminalRunStatus, WebhookEventType> = {
   TIMED_OUT: 'ACTOR.RUN.TIMED_OUT',
 };
 
-/** Stable webhook event IDs: one created event and exactly one terminal event per run. */
+/**
+ * Stable webhook event IDs: one created event per run, and exactly one terminal
+ * event per life (life 0 is the original run; each resurrect starts the next).
+ */
 export const webhookEventId = {
   created: (runId: string) => `${runId}:created`,
-  terminal: (runId: string) => `${runId}:terminal`,
+  terminal: (runId: string, life = 0) =>
+    life === 0 ? `${runId}:terminal` : `${runId}:terminal:${life}`,
+  resurrected: (runId: string, life: number) => `${runId}:resurrected:${life}`,
 };
 
 const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
@@ -165,7 +171,8 @@ class Tx {
     readonly now: number,
     readonly pings: Record<string, number>
   ) {
-    this.config = base.config;
+    // A state saved by an older version may lack newer keys: backfill once, here.
+    this.config = { ...DEFAULT_CONFIG, ...base.config };
     this.shards = base.runShards;
     this.runners = base.runners;
     this.queues = base.namedQueues;
@@ -338,6 +345,13 @@ class Tx {
     this.changed = true;
   }
 
+  deleteRunner(id: string): void {
+    if (this.runners === this.base.runners) this.runners = { ...this.base.runners };
+    delete this.runners[id];
+    this.ownRunners.delete(id);
+    this.changed = true;
+  }
+
   takeOrder(): number {
     this.changed = true;
     return this.nextOrder++;
@@ -423,11 +437,29 @@ class Tx {
       run.finishedAt = at;
       this.emit({
         type: 'emit_webhook',
-        eventId: webhookEventId.terminal(run.id),
+        eventId: webhookEventId.terminal(run.id, run.life ?? 0),
         eventType: TERMINAL_WEBHOOK[to],
         runId: run.id,
       });
     }
+  }
+
+  /**
+   * Resurrect: the one status change that leaves a terminal state. The caller
+   * has reset the record; the run goes back into its queued class.
+   */
+  requeueFinished(run: RunRecord): void {
+    const from = run.status;
+    run.status = 'QUEUED';
+    this.indexInsert('queued', run);
+    this.emit({
+      type: 'run_status_changed',
+      runId: run.id,
+      from,
+      to: 'QUEUED',
+      at: this.now,
+      apifyStatus: APIFY_STATUS.QUEUED,
+    });
   }
 
   endLease(run: RunRecord, at: number, reason: string): void {
@@ -554,6 +586,32 @@ function lostMessage(run: RunRecord): string {
   return run.retryRunId ? `${base} Retried as run ${run.retryRunId}.` : base;
 }
 
+/**
+ * When the machine ends a life on its own, the runner's container may still be
+ * running: until its lease ends, plus the longest it keeps going without the
+ * API (the runner's lease grace, or our LOST grace if longer), plus a stop, the
+ * run can't be resurrected unless that runner is fenced first.
+ */
+function windowEnd(tx: Tx, leaseEnd: number): number {
+  return (
+    leaseEnd +
+    Math.max(tx.config.lostGraceMs, tx.config.runnerLeaseGraceMs) +
+    tx.config.stopTimeoutMs
+  );
+}
+
+/** Keep a finished run's window open (never shorten it). */
+function holdWindow(run: RunRecord, until: number): void {
+  run.unconfirmedUntil = Math.max(run.unconfirmedUntil ?? 0, until);
+}
+
+/** A run ended before any lease while its runner is out of reach: it may still start it. */
+function runnerUnreachable(tx: Tx, runnerId: string | null): boolean {
+  if (runnerId === null) return false;
+  const r = tx.runner(runnerId);
+  return !r || r.connectionId === null || r.offline;
+}
+
 function expireGrace(tx: Tx, run: RunRecord): void {
   const lost = run.lost!;
   if (run.unrecoverable !== null) {
@@ -563,6 +621,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
       statusMessage: `Run aborted: ${run.unrecoverable}`,
       at: lost.graceEndsAt,
     });
+    holdWindow(run, windowEnd(tx, lost.at));
     return;
   }
   tx.finalize(run, 'FAILED', {
@@ -571,6 +630,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
     statusMessage: lostMessage(run),
     at: lost.graceEndsAt,
   });
+  holdWindow(run, windowEnd(tx, lost.at));
   if (run.attempt < run.maxRetriesOnLost) {
     run.retryPending = true;
     tx.freshRetries.add(run.id);
@@ -605,12 +665,15 @@ function settleRun(tx: Tx, id: string): void {
     }
     if ((run.status === 'ABORTING' || run.status === 'TIMING_OUT') && run.lease !== null) {
       if (run.lease.expiresAt <= now) {
-        tx.finalize(tx.mutRun(id), run.status === 'ABORTING' ? 'ABORTED' : 'TIMED_OUT', {
-          leaseEnd: run.lease.expiresAt,
+        const stopping = tx.mutRun(id);
+        const endedAt = run.lease.expiresAt;
+        tx.finalize(stopping, run.status === 'ABORTING' ? 'ABORTED' : 'TIMED_OUT', {
+          leaseEnd: endedAt,
           // A renewed lease only lapses at the stop deadline (capLease).
-          reason: run.lease.expiresAt === run.stopDeadlineAt ? 'stop_timeout' : 'lease_expired',
-          at: run.lease.expiresAt,
+          reason: endedAt === run.stopDeadlineAt ? 'stop_timeout' : 'lease_expired',
+          at: endedAt,
         });
+        holdWindow(stopping, windowEnd(tx, endedAt));
         continue;
       }
     }
@@ -740,7 +803,13 @@ function checkClaim(
   if (run.runnerId !== runnerId) {
     return kill('not_lease_holder', `runner ${runnerId} does not hold run ${runId}`);
   }
-  if (isTerminal(run.status)) return kill('run_terminal', `run ${runId} is ${run.status}`);
+  if (isTerminal(run.status)) {
+    // The kill needs time to take effect: it extends the window, never closes it
+    // (a final status for the epoch closes it, see onRunStatus).
+    if (run.unconfirmedUntil != null)
+      holdWindow(tx.mutRun(runId), tx.now + tx.config.stopTimeoutMs);
+    return kill('run_terminal', `run ${runId} is ${run.status}`);
+  }
   return { ok: true, run };
 }
 
@@ -844,6 +913,131 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
   return {};
 }
 
+function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>): Outcome {
+  const current = tx.run(m.runId);
+  if (!current) {
+    // Pruned: the host knows the run's epoch, the machine does not.
+    if (m.retryOf === m.runId)
+      return reject('invalid_message', `run ${m.runId} can't be a retry of itself`, {
+        runId: m.runId,
+      });
+    if (m.minEpoch === undefined || m.minLife === undefined)
+      return reject(
+        'invalid_message',
+        `run ${m.runId} is unknown: minEpoch and minLife are required`,
+        { runId: m.runId }
+      );
+    tx.addRun({
+      id: m.runId,
+      status: 'QUEUED',
+      order: tx.takeOrder(),
+      createdAt: tx.now,
+      epoch: m.minEpoch,
+      life: m.minLife,
+      runnerId: null,
+      lastSeq: 0,
+      memoryMb: m.memoryMb ?? 0,
+      labels: m.labels ? [...m.labels] : [],
+      timeoutMs: m.timeoutMs || null,
+      timeoutAt: null,
+      maxRetriesOnLost: m.maxRetriesOnLost ?? 0,
+      attempt: m.attempt ?? 0,
+      retryOf: m.retryOf ?? null,
+      retryRunId: null,
+      retryPending: false,
+      offerExpiresAt: null,
+      declinedBy: [],
+      lease: null,
+      lost: null,
+      stopDeadlineAt: null,
+      unrecoverable: null,
+      statusMessage: null,
+      finishedAt: null,
+    });
+    tx.emit({
+      type: 'emit_webhook',
+      eventId: webhookEventId.resurrected(m.runId, m.minLife),
+      eventType: 'ACTOR.RUN.RESURRECTED',
+      runId: m.runId,
+    });
+    return {};
+  }
+  // Only a finished run, and not one whose retry the host still has to create.
+  if (!isTerminal(current.status) || current.retryPending) {
+    return reject(
+      'illegal_transition',
+      `run ${m.runId} is ${current.status}${current.retryPending ? ' (retry pending)' : ''} and can't be resurrected`,
+      { runId: m.runId, from: current.status, to: 'QUEUED' }
+    );
+  }
+  if (current.unrecoverable !== null && m.clearUnrecoverable !== true) {
+    return reject(
+      'unrecoverable',
+      `run ${m.runId} is marked unrecoverable (${current.unrecoverable}); pass clearUnrecoverable to resurrect it`,
+      { runId: m.runId }
+    );
+  }
+  if (current.retryRunId !== null) {
+    // Walk the chain: the retry may itself have been lost and retried.
+    const seen = new Set<string>([m.runId]);
+    let next: string | null = current.retryRunId;
+    for (let step = 0; next !== null && step < 64 && !seen.has(next); step++) {
+      seen.add(next);
+      const retry = tx.run(next);
+      if (!retry) break;
+      if (!isTerminal(retry.status) || retry.retryPending) {
+        return reject(
+          'retry_exists',
+          `run ${m.runId} has a retry run ${next} that is not finished or still has a retry pending`,
+          { runId: m.runId }
+        );
+      }
+      next = retry.retryRunId;
+    }
+  }
+  // Fails closed: a non-finite window (corrupted record) counts as open.
+  if (
+    current.unconfirmedUntil != null &&
+    !(Number.isFinite(current.unconfirmedUntil) && tx.now >= current.unconfirmedUntil)
+  ) {
+    return reject(
+      'previous_life_unconfirmed',
+      `the previous life of run ${m.runId} was ended without the runner's word; retry after ${current.unconfirmedUntil}`,
+      { runId: m.runId }
+    );
+  }
+  const run = tx.mutRun(m.runId);
+  run.unconfirmedUntil = null;
+  // Never back: ids and epochs only grow, whatever the host knows.
+  run.life = Math.max((run.life ?? 0) + 1, m.minLife ?? 0);
+  run.epoch = Math.max(run.epoch, (m.minEpoch ?? 0) - 1) + 1;
+  run.order = tx.takeOrder();
+  run.lastSeq = 0;
+  run.runnerId = null;
+  run.lease = null;
+  run.lost = null;
+  run.offerExpiresAt = null;
+  run.stopDeadlineAt = null;
+  run.unrecoverable = null;
+  run.statusMessage = null;
+  run.finishedAt = null;
+  run.timeoutAt = null;
+  run.declinedBy = [];
+  run.retryRunId = null;
+  if (m.timeoutMs !== undefined) run.timeoutMs = m.timeoutMs || null;
+  if (m.labels !== undefined) run.labels = [...m.labels];
+  if (m.maxRetriesOnLost !== undefined) run.maxRetriesOnLost = m.maxRetriesOnLost;
+  if (m.memoryMb !== undefined) run.memoryMb = m.memoryMb;
+  tx.requeueFinished(run);
+  tx.emit({
+    type: 'emit_webhook',
+    eventId: webhookEventId.resurrected(m.runId, run.life),
+    eventType: 'ACTOR.RUN.RESURRECTED',
+    runId: m.runId,
+  });
+  return {};
+}
+
 function onAbort(tx: Tx, runId: string): Outcome {
   const current = tx.run(runId);
   if (!current) return reject('unknown_run', `run ${runId} does not exist`, { runId });
@@ -854,15 +1048,18 @@ function onAbort(tx: Tx, runId: string): Outcome {
     case 'QUEUED':
       tx.finalize(run, 'ABORTED', { leaseEnd: tx.now, reason: 'aborted' });
       return {};
-    case 'LEASED':
+    case 'LEASED': {
       tx.sendToRunner(run.runnerId, {
         type: 'lease_revoked',
         runId,
         epoch: run.epoch,
         reason: 'aborted',
       });
+      const unreachable = runnerUnreachable(tx, run.runnerId);
       tx.finalize(run, 'ABORTED', { leaseEnd: tx.now, reason: 'aborted' });
+      if (unreachable) holdWindow(run, windowEnd(tx, tx.now));
       return {};
+    }
     case 'STARTING':
     case 'RUNNING':
       beginStop(tx, run, 'ABORTING', tx.now);
@@ -871,15 +1068,18 @@ function onAbort(tx: Tx, runId: string): Outcome {
     case 'ABORTING':
     case 'TIMING_OUT':
       return {}; // already stopping; idempotent
-    case 'LOST':
+    case 'LOST': {
       tx.sendToRunner(run.runnerId, {
         type: 'lease_revoked',
         runId,
         epoch: run.epoch,
         reason: 'aborted',
       });
-      tx.finalize(run, 'ABORTED', { leaseEnd: run.lost!.at, reason: 'aborted' });
+      const lostAt = run.lost!.at;
+      tx.finalize(run, 'ABORTED', { leaseEnd: lostAt, reason: 'aborted' });
+      holdWindow(run, windowEnd(tx, lostAt));
       return {};
+    }
     default:
       return reject('illegal_transition', `run ${runId} is ${run.status} and can't be aborted`, {
         runId,
@@ -910,6 +1110,22 @@ function withdrawOffersTo(tx: Tx, runnerId: string, reason: string): void {
     if (run.status === 'LEASED' && run.runnerId === runnerId) {
       withdrawOffer(tx, tx.mutRun(run.id), reason, false);
     }
+  }
+}
+
+/**
+ * A hello on the same connection can change labels or exclusive labels. Offers
+ * (LEASED) that the new values no longer fit go back to the queue, not counted
+ * as a decline. Leases already past accept (STARTING, RUNNING, ...) are left alone.
+ */
+function withdrawUnfitOffers(tx: Tx, r: RunnerRecord): void {
+  for (const id of [...tx.activeIds()]) {
+    const run = tx.run(id)!;
+    if (run.status !== 'LEASED' || run.runnerId !== r.id) continue;
+    const fits =
+      run.labels.every((l) => r.labels.includes(l)) &&
+      (r.exclusiveLabels ?? []).every((l) => run.labels.includes(l));
+    if (!fits) withdrawOffer(tx, tx.mutRun(run.id), 'labels_changed', false);
   }
 }
 
@@ -946,6 +1162,7 @@ function onEnrolled(tx: Tx, runnerId: string): Outcome {
       instanceId: null,
       capacity: { slots: 0, memoryMb: 0 },
       labels: [],
+      exclusiveLabels: [],
       lastSeenAt: null,
       offline: false,
       offlineCheckAt: null,
@@ -970,6 +1187,32 @@ function onEnrolled(tx: Tx, runnerId: string): Outcome {
   return {};
 }
 
+function onRemoved(tx: Tx, runnerId: string): Outcome {
+  const r = tx.runner(runnerId);
+  if (!r) return {};
+  // A LOST run doesn't count: its machine has stopped answering. It keeps its
+  // runnerId (lease accounting and the lost message need it).
+  const busy = tx.activeIds().some((id) => {
+    const run = tx.run(id)!;
+    return run.runnerId === runnerId && run.status !== 'LOST';
+  });
+  if (busy) {
+    return reject('runner_busy', `runner ${runnerId} is offered or holds a run`, { runnerId });
+  }
+  // The only timer that belongs to a runner; run timers stay with their runs.
+  tx.cancel({ kind: 'offline', runnerId });
+  if (r.connectionId !== null) {
+    tx.emit({
+      type: 'close_socket',
+      runnerId,
+      connectionId: r.connectionId,
+      reason: 'runner_removed',
+    });
+  }
+  tx.deleteRunner(runnerId);
+  return {};
+}
+
 function onMarkUnrecoverable(tx: Tx, runId: string, reason: string): Outcome {
   const run = tx.run(runId);
   if (!run) return reject('unknown_run', `run ${runId} does not exist`, { runId });
@@ -987,11 +1230,13 @@ function onMarkUnrecoverable(tx: Tx, runId: string, reason: string): Outcome {
         reason: 'unrecoverable',
       });
     }
+    const unreachable = m.status === 'LEASED' && runnerUnreachable(tx, m.runnerId);
     tx.finalize(m, 'ABORTED', {
       leaseEnd: tx.now,
       reason: 'unrecoverable',
       statusMessage: `Run aborted: ${reason}`,
     });
+    if (unreachable) holdWindow(m, windowEnd(tx, tx.now));
   }
   return {};
 }
@@ -1060,6 +1305,7 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   r.instanceId = m.instanceId;
   r.capacity = { ...m.capacity };
   r.labels = [...m.labels];
+  r.exclusiveLabels = [...(m.exclusiveLabels ?? [])];
   r.lastSeenAt = tx.now;
   r.offline = false;
   if (wasAway) tx.emit({ type: 'runner_status_changed', runnerId: r.id, status: 'online' });
@@ -1068,6 +1314,7 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   // ignored as stale, so withdraw them here (to the new socket) rather than
   // let each wait out its timeout and count as a decline.
   if (replaced) withdrawOffersTo(tx, r.id, 'replaced');
+  else withdrawUnfitOffers(tx, r);
   // The current mode, every time: a drain or resume sent while the runner had
   // no socket was dropped, and a runner may keep its mode across reconnects.
   tx.sendToRunner(r.id, { type: r.mode === 'active' ? 'resume' : 'drain' });
@@ -1144,6 +1391,17 @@ function onRunStatus(tx: Tx, m: Extract<Message, { type: 'runner.run_status' }>)
       message: { type: 'ack', runId: m.runId, seq: m.seq },
     });
     return { duplicate: true };
+  }
+  if (
+    known &&
+    isTerminal(known.status) &&
+    known.unconfirmedUntil != null &&
+    known.epoch === m.epoch &&
+    known.runnerId === m.runnerId &&
+    m.status !== 'RUNNING'
+  ) {
+    // The old runner says its container ended: nothing of that life still runs.
+    tx.mutRun(m.runId).unconfirmedUntil = null;
   }
   const claim = checkClaim(tx, m.runnerId, m.connectionId, m.runId, m.epoch);
   if (!claim.ok) return claim.outcome;
@@ -1271,6 +1529,19 @@ function onQueueOpen(tx: Tx, m: Extract<Message, { type: 'runner.queue_open' }>)
   }
   const owner = tx.queueOwner(m.queueName);
   if (owner !== undefined && owner !== m.runnerId) {
+    // Answer on the wire as well, so a runner never waits on a silent refusal.
+    tx.emit({
+      type: 'send',
+      runnerId: m.runnerId,
+      connectionId: m.connectionId,
+      message: {
+        type: 'queue_refused',
+        runId: m.runId,
+        queueName: m.queueName,
+        code: 'queue_owned_by_other_runner',
+        message: 'this named queue is owned by another runner',
+      },
+    });
     return reject(
       'queue_owned_by_other_runner',
       `named local queue "${m.queueName}" is owned by runner ${owner}; open it from a run on that runner`,
@@ -1354,6 +1625,8 @@ function handle(tx: Tx, m: Message): Outcome {
   switch (m.type) {
     case 'api.create_run':
       return onCreateRun(tx, m);
+    case 'api.resurrect_run':
+      return onResurrect(tx, m);
     case 'api.abort':
       return onAbort(tx, m.runId);
     case 'api.set_status':
@@ -1367,6 +1640,8 @@ function handle(tx: Tx, m: Message): Outcome {
       return {};
     case 'host.runner_enrolled':
       return onEnrolled(tx, m.runnerId);
+    case 'host.runner_removed':
+      return onRemoved(tx, m.runnerId);
     case 'host.mark_unrecoverable':
       return onMarkUnrecoverable(tx, m.runId, m.reason);
     case 'host.prune_runs':
@@ -1375,6 +1650,9 @@ function handle(tx: Tx, m: Message): Outcome {
           isTerminal(run.status) &&
           run.finishedAt !== null &&
           run.finishedAt < m.finishedBefore &&
+          // The old container may still run: keep the run to refuse a resurrect.
+          (run.unconfirmedUntil == null ||
+            (Number.isFinite(run.unconfirmedUntil) && run.unconfirmedUntil <= tx.now)) &&
           // Never a retry this very step asked for: its effect is still unapplied.
           !tx.freshRetries.has(run.id) &&
           (!run.retryPending || m.includePendingRetries === true)
@@ -1404,6 +1682,31 @@ function handle(tx: Tx, m: Message): Outcome {
     case 'timer.fired':
       return onTimer(tx, m);
   }
+}
+
+/**
+ * Run the checks of `runner.queue_open` (connection, claim and epoch, the
+ * offer-not-accepted rule, queue ownership) without changing any state.
+ * A host that keeps a named queue itself calls this and answers
+ * `queue_opened` with `hosted: true` only when it returns `{ ok: true }`;
+ * otherwise it relays the rejection. It never steps the machine, so the
+ * host's state stays as it was.
+ */
+export function checkQueueOpen(
+  state: ProtocolState,
+  message: Message,
+  now: number,
+  observed: Observations = {}
+): { ok: true } | { ok: false; rejection: Rejection } {
+  if (message.type !== 'runner.queue_open') {
+    return {
+      ok: false,
+      rejection: { code: 'invalid_message', message: 'checkQueueOpen needs a runner.queue_open' },
+    };
+  }
+  // step is pure: its new state is dropped, so nothing is claimed or sent.
+  const r = step(state, message, now, observed);
+  return r.rejection ? { ok: false, rejection: r.rejection } : { ok: true };
 }
 
 /**
@@ -1478,7 +1781,8 @@ function dispatch(tx: Tx): void {
       return (
         u.slots < r.capacity.slots &&
         u.memoryMb + q.memoryMb <= r.capacity.memoryMb &&
-        q.labels.every((l) => r.labels.includes(l))
+        q.labels.every((l) => r.labels.includes(l)) &&
+        (r.exclusiveLabels ?? []).every((l) => q.labels.includes(l))
       );
     });
 
@@ -1518,7 +1822,14 @@ function dispatch(tx: Tx): void {
       continue;
     }
     const free = (r: RunnerRecord) => r.capacity.slots - (usage.get(r.id)?.slots ?? 0);
-    candidates.sort((a, b) => free(b) - free(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    // Reserved runners first, packed (fewest free) so idle ones show up; then the others, most free first.
+    const reserved = (r: RunnerRecord) => ((r.exclusiveLabels ?? []).length > 0 ? 1 : 0);
+    candidates.sort(
+      (a, b) =>
+        reserved(b) - reserved(a) ||
+        (reserved(a) ? free(a) - free(b) : free(b) - free(a)) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    );
     const chosen = candidates[0]!;
     run.epoch += 1;
     run.runnerId = chosen.id;

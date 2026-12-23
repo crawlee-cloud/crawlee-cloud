@@ -40,6 +40,12 @@ export interface ProtocolConfig {
   offerTimeoutMs: number;
   leaseTtlMs: number;
   lostGraceMs: number;
+  /**
+   * How long past its lease a runner may keep a container running without hearing
+   * from the API. Must be at least the runner's RUNNER_LEASE_GRACE_SECS: it sets how
+   * long a resurrect is held back after the machine ends a life on its own.
+   */
+  runnerLeaseGraceMs: number;
   unhealthyAfterMs: number;
   offlineAfterMs: number;
   keySwapWindowMs: number;
@@ -110,6 +116,15 @@ export interface RunRecord {
   unrecoverable: string | null;
   statusMessage: string | null;
   finishedAt: number | null;
+  /** How many times the run was resurrected. Missing means 0 (a record stored before resurrect existed). */
+  life?: number;
+  /**
+   * Set when the machine itself ended the run (the LOST grace ran out, or a
+   * stop deadline passed) without hearing from the runner. Until then (or until
+   * that runner is told to kill the container) the old container may still be
+   * running, so `api.resurrect_run` is refused. Missing or null: nothing pending.
+   */
+  unconfirmedUntil?: number | null;
 }
 
 export type RunnerMode = 'active' | 'draining' | 'drained';
@@ -137,6 +152,11 @@ export interface RunnerRecord {
   instanceId: string | null;
   capacity: RunnerCapacity;
   labels: string[];
+  /**
+   * Labels the runner is reserved for: it is offered only runs carrying all of them, and such runners are packed
+   * (fewest free slots first). Optional so records persisted without it stay valid; absent means none.
+   */
+  exclusiveLabels?: string[];
   lastSeenAt: number | null;
   offline: boolean;
   /** Deadline for the OFFLINE check. */
@@ -200,6 +220,37 @@ export interface CreateRunMessage {
   attempt?: number;
 }
 
+/**
+ * Bring a finished run back as a new life, at a higher epoch. `minEpoch` is a
+ * floor the host sets to its highest known epoch for the run + 1, and `minLife`
+ * the host's last known life + 1 (at least 1). Both are required when the
+ * machine no longer holds the run (it was pruned): the run then restarts at
+ * exactly that epoch and life. For a known run the result is epoch
+ * `max(epoch, minEpoch - 1) + 1` and life `max(life + 1, minLife ?? 0)`. Both
+ * are at most 2^52, so epoch + 2 stays a safe integer.
+ *
+ * Refused (nothing changes) while: the previous life was ended by the machine
+ * without the runner's word and neither the runner has been fenced since nor
+ * `leaseTtlMs + stopTimeoutMs` has passed (`previous_life_unconfirmed`; retry
+ * later); the run is marked unrecoverable and `clearUnrecoverable` is not true
+ * (`unrecoverable`); its linked retry run is still unfinished (`retry_exists`).
+ */
+export interface ResurrectRunMessage {
+  type: 'api.resurrect_run';
+  runId: string;
+  timeoutMs?: number | null;
+  labels?: string[];
+  maxRetriesOnLost?: number;
+  memoryMb?: number;
+  minEpoch?: number;
+  minLife?: number;
+  /** Only used for a pruned run (the machine holds no record): its retry attempt and original. */
+  attempt?: number;
+  retryOf?: string;
+  /** Required to resurrect a run the host marked unrecoverable; the mark is then cleared. */
+  clearUnrecoverable?: boolean;
+}
+
 export interface AbortRunMessage {
   type: 'api.abort';
   runId: string;
@@ -230,6 +281,17 @@ export interface ReleaseQueueMessage {
 /** The host enrolled (or re-enrolled) a runner key. Clears a revocation. */
 export interface RunnerEnrolledMessage {
   type: 'host.runner_enrolled';
+  runnerId: string;
+}
+
+/**
+ * The host is about to delete a runner's machine: forget the runner. Refused
+ * (`runner_busy`) while it is offered or holds a run, so once accepted no lease
+ * can land on it. A `LOST` run does not count; it keeps its `runnerId` and
+ * resolves as usual. An unknown runner is a no-op.
+ */
+export interface RunnerRemovedMessage {
+  type: 'host.runner_removed';
   runnerId: string;
 }
 
@@ -268,6 +330,13 @@ export interface RunnerHelloMessage {
   instanceId: string;
   capacity: RunnerCapacity;
   labels: string[];
+  /**
+   * Set by the host, on every hello (absent means none). Each must be in `labels`. See `RunnerRecord`.
+   * The runner never supplies it: a host must set it itself and strip any runner-sent value before calling `step`,
+   * or a runner could reserve itself for runs of its choice. A change on the same connection withdraws offers that
+   * no longer fit; leases already running continue.
+   */
+  exclusiveLabels?: string[];
   leases: LeaseClaim[];
   /**
    * What this runner can do beyond the base protocol. Hosts that do not know the field ignore it. Only the literal
@@ -354,12 +423,14 @@ export interface TimerFiredMessage {
 
 export type Message =
   | CreateRunMessage
+  | ResurrectRunMessage
   | AbortRunMessage
   | SetStatusMessage
   | DrainMessage
   | ResumeMessage
   | ReleaseQueueMessage
   | RunnerEnrolledMessage
+  | RunnerRemovedMessage
   | MarkUnrecoverableMessage
   | PruneRunsMessage
   | RunnerHelloMessage
@@ -404,14 +475,24 @@ export type ServerMessage =
   | { type: 'lease_revoked'; runId: string; epoch: number; reason: string }
   | { type: 'abort'; runId: string; epoch: number; reason: 'user' | 'timeout' }
   | { type: 'ack'; runId: string; seq: number }
-  | { type: 'queue_opened'; runId: string; queueName: string }
+  | {
+      type: 'queue_opened';
+      runId: string;
+      queueName: string;
+      /** Set by a host that keeps the named queue itself; then `queueId` is the storage ID to use. */
+      hosted?: true;
+      queueId?: string;
+    }
+  | { type: 'queue_refused'; runId: string; queueName: string; code: string; message: string }
   | { type: 'drain' }
-  | { type: 'resume' };
+  | { type: 'resume' }
+  | { type: 'welcome'; features?: string[] };
 
 export type ServerMessageType = ServerMessage['type'];
 
 export type WebhookEventType =
   | 'ACTOR.RUN.CREATED'
+  | 'ACTOR.RUN.RESURRECTED'
   | 'ACTOR.RUN.SUCCEEDED'
   | 'ACTOR.RUN.FAILED'
   | 'ACTOR.RUN.ABORTED'
@@ -470,9 +551,13 @@ export type RejectionCode =
   | 'not_lease_holder'
   | 'run_terminal'
   | 'illegal_transition'
+  | 'previous_life_unconfirmed'
+  | 'unrecoverable'
+  | 'retry_exists'
   | 'offer_not_pending'
   | 'not_draining'
   | 'leases_active'
+  | 'runner_busy'
   | 'queue_owned_by_other_runner'
   | 'internal_error';
 
