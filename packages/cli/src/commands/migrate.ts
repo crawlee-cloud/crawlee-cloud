@@ -13,7 +13,12 @@
 import { Command } from 'commander';
 import { table } from 'table';
 import { findProfileByApiUrl, getConfig, getProfileConfig } from '../utils/config.js';
-import { ApifyApiClient, MigrateApiError, scrub } from '../utils/migrate/client.js';
+import {
+  ApifyApiClient,
+  MigrateApiError,
+  assertSafeBaseUrl,
+  scrub,
+} from '../utils/migrate/client.js';
 import { plan, type MigrationPlan } from '../utils/migrate/plan.js';
 
 export interface MigrateOptions {
@@ -124,6 +129,7 @@ export async function runMigrate(
   const secrets: string[] = [];
   const safe = (text: string) => secrets.reduce((t, s) => scrub(t, s), text);
   try {
+    assertSafeBaseUrl(to);
     let sourceCfg;
     if (options.profile) {
       sourceCfg = await getProfileConfig(options.profile);
@@ -138,6 +144,7 @@ export async function runMigrate(
       io.err('The source profile has no token. Run `crc login` first.');
       return 1;
     }
+    assertSafeBaseUrl(sourceCfg.apiBaseUrl);
     secrets.push(sourceCfg.token);
 
     const target = await resolveTargetToken(to, options.toToken);

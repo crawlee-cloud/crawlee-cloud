@@ -212,9 +212,17 @@ export async function getProfileConfig(name: string): Promise<CLIConfig | undefi
   return file.profiles?.[name];
 }
 
-/** Compare API base URLs ignoring a trailing slash and letter case of the origin. */
+/** Compare API base URLs ignoring a trailing slash; only the origin is case-insensitive. */
 function sameApiUrl(a: string, b: string): boolean {
-  const norm = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase();
+  // Only the origin is case-insensitive; the path is not.
+  const norm = (u: string) => {
+    try {
+      const x = new URL(u.trim());
+      return `${x.origin}${x.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      return u.trim().replace(/\/+$/, '');
+    }
+  };
   return norm(a) === norm(b);
 }
 

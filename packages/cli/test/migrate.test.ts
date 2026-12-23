@@ -354,3 +354,235 @@ describe('migrate --dry-run', () => {
     expect(program.commands.map((c) => c.name())).toContain('migrate');
   });
 });
+
+async function custom(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void
+): Promise<Fake> {
+  const requests: Fake['requests'] = [];
+  const server = http.createServer((req, res) => {
+    requests.push({
+      method: req.method ?? '',
+      path: req.url ?? '',
+      auth: req.headers.authorization,
+    });
+    handler(req, res);
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const f: Fake = {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    requests,
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  };
+  fakes.push(f);
+  return f;
+}
+
+const WEBHOOK_SECRET = 'whsecret-QQQ999';
+const everything = (c: ReturnType<typeof capture>) => [...c.out, ...c.err].join('\n');
+
+describe('migrate --dry-run hardening', () => {
+  it('rejects base URLs with credentials, query or hash without echoing them', async () => {
+    const ok = await fake({ tasks: [] });
+    const mod = await setup({ default: { apiBaseUrl: ok.url, token: SRC_TOKEN } }, 'default');
+    for (const bad of [
+      `http://user:pw-SECRET@127.0.0.1:1`,
+      `${ok.url}/?key=pw-SECRET`,
+      `${ok.url}/#pw-SECRET`,
+    ]) {
+      const c = capture();
+      expect(await mod.runMigrate({ dryRun: true, to: bad, toToken: TO_FLAG_TOKEN }, c.io)).toBe(1);
+      expect(everything(c)).toContain('Invalid API URL');
+      expect(everything(c)).not.toContain('pw-SECRET');
+    }
+    // A bad source URL in the profile.
+    const mod2 = await setup(
+      { default: { apiBaseUrl: 'http://u:pw-SECRET@127.0.0.1:1', token: SRC_TOKEN } },
+      'default'
+    );
+    const c = capture();
+    expect(await mod2.runMigrate({ dryRun: true, to: ok.url, toToken: TO_FLAG_TOKEN }, c.io)).toBe(
+      1
+    );
+    expect(everything(c)).not.toContain('pw-SECRET');
+    expect(ok.requests).toHaveLength(0);
+  });
+
+  it('reports a thrown fetch error by name and code only', async () => {
+    const src = await fake({ tasks: [] });
+    const mod = await setup({ default: { apiBaseUrl: src.url, token: SRC_TOKEN } }, 'default');
+    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+      Object.assign(new TypeError(`boom ${SRC_TOKEN} ${TO_FLAG_TOKEN}`), {
+        cause: { code: 'ECONNREFUSED' },
+      })
+    );
+    try {
+      const c = capture();
+      expect(
+        await mod.runMigrate({ dryRun: true, to: src.url, toToken: TO_FLAG_TOKEN }, c.io)
+      ).toBe(1);
+      expect(everything(c)).toContain('Cannot reach');
+      expect(everything(c)).toContain('TypeError ECONNREFUSED');
+      expect(everything(c)).not.toContain('boom');
+      for (const t of ALL_TOKENS) expect(everything(c)).not.toContain(t);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('labels webhook conflicts by id and origin only', async () => {
+    const hook = {
+      requestUrl: `https://hooks.example.com/path/x?secret=${WEBHOOK_SECRET}`,
+      eventTypes: ['A'],
+    };
+    const src = await fake({ webhooks: [{ id: 'wh-src', ...hook }], tasks: [] });
+    const tgt = await fake({ webhooks: [{ id: 'wh-tgt', ...hook }], tasks: [] });
+    const mod = await setup({ default: { apiBaseUrl: src.url, token: SRC_TOKEN } }, 'default');
+    for (const json of [true, false]) {
+      const c = capture();
+      expect(
+        await mod.runMigrate({ dryRun: true, json, to: tgt.url, toToken: TO_FLAG_TOKEN }, c.io)
+      ).toBe(0);
+      expect(everything(c)).toContain('wh-src');
+      expect(everything(c)).toContain('https://hooks.example.com');
+      expect(everything(c)).not.toContain(WEBHOOK_SECRET);
+      expect(everything(c)).not.toContain('/path/x');
+    }
+  });
+
+  it('treats a redirect as an error and never follows it', async () => {
+    const landing = await custom((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"data":{}}');
+    });
+    const redirecting = await custom((_req, res) => {
+      res.writeHead(302, { location: `${landing.url}/v2/users/me` });
+      res.end();
+    });
+    const ok = await fake({ tasks: [] });
+    const mod = await setup(
+      { default: { apiBaseUrl: redirecting.url, token: SRC_TOKEN } },
+      'default'
+    );
+    const c = capture();
+    expect(await mod.runMigrate({ dryRun: true, to: ok.url, toToken: TO_FLAG_TOKEN }, c.io)).toBe(
+      1
+    );
+    expect(everything(c)).toContain('redirected to another location; update the URL');
+    expect(landing.requests).toHaveLength(0);
+  });
+
+  it('never leaks any token or secret, on every token path and error path', async () => {
+    const echo = (code: number) =>
+      custom((req, res) => {
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: `bad auth ${req.headers.authorization}` }));
+      });
+    const good = await fake({
+      tasks: [],
+      webhooks: [
+        { id: 'w', requestUrl: `https://h.example/p?secret=${WEBHOOK_SECRET}`, eventTypes: [] },
+      ],
+    });
+    const good2 = await fake({
+      tasks: [],
+      webhooks: [
+        { id: 'w2', requestUrl: `https://h.example/p?secret=${WEBHOOK_SECRET}`, eventTypes: [] },
+      ],
+    });
+    const src401 = await echo(401);
+    const tgt401 = await echo(401);
+    const src500 = await echo(500);
+
+    const cases: Array<{
+      source: string;
+      to: string;
+      toToken?: string;
+      env?: string;
+      profileTarget?: boolean;
+      code: number;
+    }> = [
+      { source: good.url, to: good2.url, toToken: TO_FLAG_TOKEN, code: 0 },
+      { source: good.url, to: good2.url, env: ENV_TOKEN, code: 0 },
+      { source: good.url, to: good2.url, profileTarget: true, code: 0 },
+      { source: src401.url, to: good2.url, toToken: TO_FLAG_TOKEN, code: 1 },
+      { source: good.url, to: tgt401.url, toToken: TO_FLAG_TOKEN, code: 1 },
+      { source: good.url, to: tgt401.url, env: ENV_TOKEN, code: 1 },
+      { source: src500.url, to: good2.url, toToken: TO_FLAG_TOKEN, code: 1 },
+    ];
+    for (const k of cases) {
+      const profiles: Record<string, { apiBaseUrl: string; token: string }> = {
+        default: { apiBaseUrl: k.source, token: SRC_TOKEN },
+      };
+      if (k.profileTarget) profiles.t = { apiBaseUrl: k.to, token: TGT_PROFILE_TOKEN };
+      const mod = await setup(profiles, 'default');
+      if (k.env) process.env.CRAWLEE_CLOUD_TO_TOKEN = k.env;
+      else delete process.env.CRAWLEE_CLOUD_TO_TOKEN;
+      for (const json of [false, true]) {
+        const c = capture();
+        const code = await mod.runMigrate(
+          { dryRun: true, json, to: k.to, toToken: k.toToken },
+          c.io
+        );
+        expect(code).toBe(k.code);
+        for (const t of [...ALL_TOKENS, WEBHOOK_SECRET]) expect(everything(c)).not.toContain(t);
+      }
+    }
+  });
+
+  it('stops paging when the server ignores offset', async () => {
+    const same = Array.from({ length: 100 }, (_, i) => ({ id: `s${i}`, name: `n${i}` }));
+    const stubborn = await custom((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://x');
+      res.writeHead(u.pathname === '/v2/users/me' || u.pathname === '/health' ? 200 : 200, {
+        'content-type': 'application/json',
+      });
+      if (u.pathname === '/v2/schedules') {
+        res.end(JSON.stringify({ data: { items: same, total: 5000 } }));
+      } else if (u.pathname === '/v2/users/me') {
+        res.end('{"data":{}}');
+      } else if (u.pathname === '/health') {
+        res.end('{}');
+      } else {
+        res.end(JSON.stringify({ data: { items: [], total: 0 } }));
+      }
+    });
+    const tgt = await fake({ tasks: [] });
+    const mod = await setup({ default: { apiBaseUrl: stubborn.url, token: SRC_TOKEN } }, 'default');
+    const c = capture();
+    expect(
+      await mod.runMigrate({ dryRun: true, json: true, to: tgt.url, toToken: 'x' }, c.io)
+    ).toBe(0);
+    const row = JSON.parse(c.out.join('\n')).resources.find(
+      (r: { resource: string }) => r.resource === 'schedules'
+    );
+    expect(row.count).toBe(100);
+    expect(stubborn.requests.filter((r) => r.path.startsWith('/v2/schedules'))).toHaveLength(2);
+  });
+
+  it('sums estimatedBytes and matches profile URLs by origin case and trailing slash only', async () => {
+    const src = await fake({
+      datasets: [{ id: 'd', name: 'a', stats: { storageBytes: 100 } }],
+      stores: [{ id: 'k', name: 'b', stats: { storageBytes: 50 } }],
+      tasks: [],
+    });
+    const tgt = await fake({ tasks: [] });
+    const mod = await setup(
+      {
+        default: { apiBaseUrl: src.url, token: SRC_TOKEN },
+        t: {
+          apiBaseUrl: `${tgt.url.replace('127.0.0.1', '127.0.0.1')}/`,
+          token: TGT_PROFILE_TOKEN,
+        },
+      },
+      'default'
+    );
+    const c = capture();
+    await mod.runMigrate({ dryRun: true, json: true, to: tgt.url }, c.io);
+    expect(JSON.parse(c.out.join('\n')).estimatedBytes).toBe(150);
+    expect(tgt.requests.some((r) => r.auth === `Bearer ${TGT_PROFILE_TOKEN}`)).toBe(true);
+
+    const cfg = await import('../src/utils/config.js');
+    expect(await cfg.findProfileByApiUrl(tgt.url.toUpperCase())).toBeDefined();
+    expect(await cfg.findProfileByApiUrl(`${tgt.url}/Other`)).toBeUndefined();
+  });
+});

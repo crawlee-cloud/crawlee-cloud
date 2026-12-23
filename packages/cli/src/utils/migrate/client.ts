@@ -34,6 +34,27 @@ export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
+/** Throws a fixed message (never echoing the URL) unless it is a plain http(s) base URL. */
+export function assertSafeBaseUrl(url: string): void {
+  let u: URL;
+  try {
+    u = new URL(url.trim());
+  } catch {
+    throw new MigrateApiError('Invalid API URL: it must be an http(s) URL');
+  }
+  if (
+    (u.protocol !== 'http:' && u.protocol !== 'https:') ||
+    u.username ||
+    u.password ||
+    u.search ||
+    u.hash
+  ) {
+    throw new MigrateApiError(
+      'Invalid API URL: it must be an http(s) URL without credentials, query or hash'
+    );
+  }
+}
+
 /** The URL without userinfo, query or hash, safe to show in messages. */
 export function displayUrl(url: string): string {
   try {
@@ -57,7 +78,8 @@ export class ApifyApiClient {
   private readonly timeoutMs: number;
 
   constructor(opts: ApiClientOptions) {
-    this.baseUrl = normalizeBaseUrl(opts.baseUrl);
+    assertSafeBaseUrl(opts.baseUrl);
+    this.baseUrl = displayUrl(normalizeBaseUrl(opts.baseUrl));
     this.token = opts.token;
     this.pageSize = opts.pageSize ?? 1000;
     this.timeoutMs = opts.timeoutMs ?? 30_000;
@@ -74,12 +96,21 @@ export class ApifyApiClient {
           Accept: 'application/json',
           ...(authenticated && this.token ? { Authorization: `Bearer ${this.token}` } : {}),
         },
+        redirect: 'manual',
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+      // Only the error's name and code: its message can carry URLs or headers.
+      const e = err as { name?: string; cause?: { code?: string } };
+      const detail = [e.name, e.cause?.code].filter(Boolean).join(' ') || 'error';
       throw new MigrateApiError(
-        `Cannot reach ${displayUrl(this.baseUrl)} (${scrub(reason, this.token)})`
+        scrub(`Cannot reach ${displayUrl(this.baseUrl)} (${detail})`, this.token)
+      );
+    }
+    if (res.status >= 300 && res.status < 400) {
+      throw new MigrateApiError(
+        `${displayUrl(this.baseUrl)} redirected to another location; update the URL`,
+        res.status
       );
     }
     if (!res.ok) {
@@ -103,6 +134,7 @@ export class ApifyApiClient {
     const all: T[] = [];
     let offset = 0;
     let pages = 0;
+    const seen = new Set<string>();
     for (;;) {
       const sep = path.includes('?') ? '&' : '?';
       const body = (await this.get(`${path}${sep}offset=${offset}&limit=${this.pageSize}`)) as {
@@ -110,10 +142,18 @@ export class ApifyApiClient {
       } | null;
       const data = body?.data;
       const items = Array.isArray(data?.items) ? data.items : [];
-      all.push(...items);
+      const fresh = items.filter((it) => {
+        const k = JSON.stringify(it);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      all.push(...fresh);
       offset += items.length;
       const total = typeof data?.total === 'number' ? data.total : undefined;
-      if (items.length === 0) break;
+      // An empty page, or a page with nothing new (a server that ignores
+      // offset), ends the list.
+      if (fresh.length === 0) break;
       if (total !== undefined && offset >= total) break;
       // Without a total, only an empty page ends the list (a server may cap
       // the page size below what we asked for).

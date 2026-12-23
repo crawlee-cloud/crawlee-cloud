@@ -7,7 +7,7 @@
  */
 
 import type { ApifyApiClient } from './client.js';
-import { MigrateApiError } from './client.js';
+import { MigrateApiError, displayUrl } from './client.js';
 
 export type ResourceKey =
   | 'actors'
@@ -45,6 +45,8 @@ export interface PlanItem {
   id: string;
   /** Name, or a derived key for resources without one (webhooks). */
   key: string;
+  /** Safe to print: never contains a URL path, query or credentials. */
+  label: string;
   conflict: boolean;
 }
 
@@ -75,7 +77,7 @@ async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo> {
   } catch (err) {
     if (err instanceof MigrateApiError && (err.status === 401 || err.status === 403)) {
       throw new MigrateApiError(
-        `${client.baseUrl} rejected the token (HTTP ${err.status})`,
+        `${displayUrl(client.baseUrl)} rejected the token (HTTP ${err.status})`,
         err.status
       );
     }
@@ -89,7 +91,7 @@ async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo> {
   } catch {
     // /health is not part of the Apify API; the version is informational.
   }
-  return { url: client.baseUrl, version, user };
+  return { url: displayUrl(client.baseUrl), version, user };
 }
 
 /** GET a list; a 404 means the API doesn't serve it. */
@@ -107,24 +109,36 @@ function webhookKey(w: Obj): string {
   return `${str(w.requestUrl) ?? '(no url)'} [${events.join(',')}]`;
 }
 
+/** Webhook id plus the URL's origin only: paths and queries often carry secrets. */
+function webhookLabel(w: Obj): string {
+  let origin = '(no url)';
+  try {
+    origin = new URL(str(w.requestUrl) ?? '').origin;
+  } catch {
+    origin = '(invalid url)';
+  }
+  return `${String(w.id ?? '?')} (${origin})`;
+}
+
 function buildRow(
   resource: ResourceKey,
   label: string,
   sourceItems: Obj[],
   targetKeys: Set<string>,
   keyOf: (o: Obj) => string,
-  note?: string
+  note?: string,
+  labelOf: (o: Obj, key: string) => string = (_o, key) => key
 ): PlanRow {
   const items: PlanItem[] = sourceItems.map((o) => {
     const key = keyOf(o);
-    return { id: String(o.id ?? ''), key, conflict: targetKeys.has(key) };
+    return { id: String(o.id ?? ''), key, label: labelOf(o, key), conflict: targetKeys.has(key) };
   });
   return {
     resource,
     label,
     status: 'planned',
     count: items.length,
-    conflicts: items.filter((i) => i.conflict).map((i) => i.key),
+    conflicts: items.filter((i) => i.conflict).map((i) => i.label),
     note,
     items,
   };
@@ -260,7 +274,15 @@ export async function plan(source: ApifyApiClient, target: ApifyApiClient): Prom
     await target.listAll<Obj>('/v2/webhooks'),
   ];
   rows.push(
-    buildRow('webhooks', 'Webhooks', srcHooks, new Set(tgtHooks.map(webhookKey)), webhookKey)
+    buildRow(
+      'webhooks',
+      'Webhooks',
+      srcHooks,
+      new Set(tgtHooks.map(webhookKey)),
+      webhookKey,
+      undefined,
+      webhookLabel
+    )
   );
 
   // Named storages, with sizes from their stats.
