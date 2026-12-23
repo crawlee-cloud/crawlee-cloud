@@ -349,13 +349,18 @@ export function parseServerMessage(
     if (!env) return { ok: false, error: 'offer: invalid field "jobSpec"' };
     out.jobSpec = env;
   }
-  if (type === 'queue_opened' && o.hosted !== undefined) {
-    // A host that keeps the queue itself says so and names the storage to use.
-    if (o.hosted !== true || !id(o.queueId)) {
-      return { ok: false, error: 'queue_opened: hosted needs hosted:true and a queueId' };
+  if (type === 'queue_opened' && o.hosted !== undefined && o.hosted !== null) {
+    // hosted absent, false or null is a local open. A host that keeps the
+    // queue itself says hosted:true and names the storage to use.
+    if (o.hosted === true) {
+      if (!id(o.queueId)) {
+        return { ok: false, error: 'queue_opened: hosted needs hosted:true and a queueId' };
+      }
+      out.hosted = true;
+      out.queueId = o.queueId;
+    } else if (o.hosted !== false) {
+      return { ok: false, error: 'queue_opened: hosted must be true, false or absent' };
     }
-    out.hosted = true;
-    out.queueId = o.queueId;
   }
   // Only the known fields are copied: extra fields never reach the runner.
   return { ok: true, message: out as unknown as ServerMessage };

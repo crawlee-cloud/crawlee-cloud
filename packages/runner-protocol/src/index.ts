@@ -21,6 +21,7 @@ export {
 export { runnerHealth, lastSignOfLife, type RunnerHealth } from './health.js';
 export {
   step,
+  checkQueueOpen,
   createState,
   DEFAULT_CONFIG,
   webhookEventId,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseServerMessage } from '../src/runner-guards.js';
+import { checkQueueOpen } from '../src/index.js';
 import { Sim } from './sim.js';
 
 const opened = { type: 'queue_opened', runId: 'r1', queueName: 'q' };
@@ -19,7 +20,21 @@ describe('queue_opened / queue_refused parsing', () => {
     expect(parseServerMessage({ ...opened, hosted: true, queueId: 'x'.repeat(257) }).ok).toBe(
       false
     );
-    expect(parseServerMessage({ ...opened, hosted: false, queueId: 'a' }).ok).toBe(false);
+    expect(parseServerMessage({ ...opened, hosted: 'yes', queueId: 'a' }).ok).toBe(false);
+    expect(parseServerMessage({ ...opened, hosted: 1, queueId: 'a' }).ok).toBe(false);
+  });
+
+  it('hosted false or null is a local open: no queueId needed, stray one dropped (I1)', () => {
+    expect(parseServerMessage({ ...opened, hosted: false })).toEqual({ ok: true, message: opened });
+    expect(parseServerMessage({ ...opened, hosted: null })).toEqual({ ok: true, message: opened });
+    expect(parseServerMessage({ ...opened, hosted: false, queueId: 'a' })).toEqual({
+      ok: true,
+      message: opened,
+    });
+    expect(parseServerMessage({ ...opened, hosted: null, queueId: 'a' })).toEqual({
+      ok: true,
+      message: opened,
+    });
   });
 
   it('does not require a queueId when hosted is absent, and drops a stray one', () => {
@@ -96,5 +111,64 @@ describe('second runner opening an owned queue', () => {
     });
     expect(r.rejection).toBeDefined();
     expect(sim.sent('r1', 'queue_refused')).toEqual([]);
+  });
+});
+
+describe('checkQueueOpen: a host checks an open before answering hosted (I2)', () => {
+  const openMsg = (sim: Sim, runId: string, runnerId: string, epoch: number) => ({
+    type: 'runner.queue_open' as const,
+    runnerId,
+    connectionId: sim.conn(runnerId),
+    runId,
+    epoch,
+    queueName: 'q',
+  });
+
+  it('passes for a running run and changes nothing', () => {
+    const sim = new Sim();
+    sim.enroll('r1', { slots: 1 });
+    const e = sim.startRun('a', 'r1');
+    const before = JSON.stringify(sim.state);
+    expect(checkQueueOpen(sim.state, openMsg(sim, 'a', 'r1', e), sim.now)).toEqual({ ok: true });
+    expect(JSON.stringify(sim.state)).toBe(before);
+  });
+
+  it('refuses a stale epoch', () => {
+    const sim = new Sim();
+    sim.enroll('r1', { slots: 1 });
+    const e = sim.startRun('a', 'r1');
+    const r = checkQueueOpen(sim.state, openMsg(sim, 'a', 'r1', e + 1), sim.now);
+    expect(r.ok).toBe(false);
+    const stale = checkQueueOpen(sim.state, openMsg(sim, 'a', 'r1', e - 1 || 99), sim.now);
+    expect(stale.ok).toBe(false);
+  });
+
+  it('refuses a run whose offer is not accepted yet', () => {
+    const sim = new Sim();
+    sim.enroll('r1', { slots: 1 });
+    sim.send({ type: 'api.create_run', runId: 'a' });
+    const run = sim.run('a');
+    expect(run.status).toBe('LEASED');
+    const r = checkQueueOpen(sim.state, openMsg(sim, 'a', 'r1', run.epoch), sim.now);
+    expect(r).toMatchObject({ ok: false, rejection: { code: 'illegal_transition' } });
+  });
+
+  it('refuses a wrong connection and a queue another runner owns', () => {
+    const sim = new Sim();
+    sim.enroll('r1', { slots: 1 });
+    sim.enroll('r2', { slots: 1 });
+    const e1 = sim.startRun('a', 'r1');
+    const e2 = sim.startRun('b', 'r2');
+    const wrong = { ...openMsg(sim, 'a', 'r1', e1), connectionId: 'other' };
+    expect(checkQueueOpen(sim.state, wrong, sim.now).ok).toBe(false);
+    sim.send(openMsg(sim, 'a', 'r1', e1));
+    const r = checkQueueOpen(sim.state, openMsg(sim, 'b', 'r2', e2), sim.now);
+    expect(r).toMatchObject({ ok: false, rejection: { code: 'queue_owned_by_other_runner' } });
+  });
+
+  it('refuses a message that is not a queue_open', () => {
+    const sim = new Sim();
+    const r = checkQueueOpen(sim.state, { type: 'api.drain', runnerId: 'r1' }, sim.now);
+    expect(r.ok).toBe(false);
   });
 });
