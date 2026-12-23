@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
+import net from 'node:net';
 import { hostname } from 'node:os';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
@@ -7,6 +8,8 @@ import type { JobSpec } from '../src/jobSpec.js';
 import { LABEL_RUN, LABEL_RUNNER, LABEL_EPOCH, RunManager } from '../src/runManager.js';
 import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
 import { LABEL_PROXY, ProxySetupError, RunProxies } from '../src/proxy/runProxy.js';
+import { LABEL_SHIM } from '../src/shim/runShim.js';
+import { ApiShim, type ShimOptions } from '../src/shim/server.js';
 import { validatePullReport, type JobSpecProxy } from '@crawlee-cloud/runner-protocol';
 import { FakeDocker } from './fakeDocker.js';
 import { newSigner, seal } from './seal.js';
@@ -29,6 +32,8 @@ const cfg = (extra: Record<string, string> = {}): RunnerConfig =>
     RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*,crawlee-cloud/actor-*',
     RUNNER_MEMORY_MB: '1024',
     RUNNER_SLOTS: '2',
+    // the shim has its own tests below; the rest run without it
+    RUNNER_API_SHIM: '0',
     ...extra,
   });
 const spec = (over: Partial<JobSpec> = {}): JobSpec => ({
@@ -1559,6 +1564,84 @@ describe('RunManager: the proxy gateway', () => {
     expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
   });
 
+  describe('the run network has an explicit subnet from RUNNER_NETWORK_POOL', () => {
+    it('the first /24 of the default pool, and the next one for the next run', async () => {
+      const rm = makeP(cfg({ RUNNER_SLOTS: '4', RUNNER_MEMORY_MB: '4096' }));
+      await startRun(rm, spec({ runId: 'run1', proxy: { mode: 'direct' } }));
+      rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+      rm.onAck('run2', 1);
+      await until(() => docker.networks.size === 2);
+      expect([...docker.networks.values()].map((n) => n.subnet)).toEqual([
+        '10.213.0.0/24',
+        '10.213.1.0/24',
+      ]);
+      expect(docker.calls.filter((c) => c.startsWith('createNetwork'))[0]).toContain(
+        '10.213.0.0/24'
+      );
+    });
+
+    it('skips subnets other networks use, wherever they came from', async () => {
+      await docker.createNetwork('theirs', {}, '10.213.0.0/24');
+      await docker.createNetwork('bridge', {}, '10.213.1.0/24');
+      const rm = makeP();
+      await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+      const mine = [...docker.networks.values()].find((n) => n.name.startsWith('ccrun-'));
+      expect(mine?.subnet).toBe('10.213.2.0/24');
+    });
+
+    it('a subnet taken between the look and the create moves on to the next one', async () => {
+      const create = docker.createNetwork.bind(docker);
+      let refused = 0;
+      docker.createNetwork = (n, l, subnet) => {
+        if (n.startsWith('ccrun-') && refused++ < 2)
+          return Promise.reject(
+            new Error('(HTTP code 403) Pool overlaps with other one on this address space')
+          );
+        return create(n, l, subnet);
+      };
+      const rm = makeP();
+      await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+      const mine = [...docker.networks.values()].find((n) => n.name.startsWith('ccrun-'));
+      expect(mine?.subnet).toBe('10.213.2.0/24');
+      expect(statuses()).not.toContain('FAILED');
+    });
+
+    it('RUNNER_NETWORK_POOL names another pool', async () => {
+      const rm = makeP(cfg({ RUNNER_NETWORK_POOL: '10.77.8.0/22' }));
+      await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+      expect([...docker.networks.values()][0]?.subnet).toBe('10.77.8.0/24');
+    });
+
+    it('a full pool fails the run with a safe text and declines proxied offers (no_network)', async () => {
+      const logs: string[] = [];
+      await docker.createNetwork('theirs', {}, '10.9.8.0/24');
+      const rm = makeP(cfg({ RUNNER_NETWORK_POOL: '10.9.8.0/24' }), false, undefined, (m) =>
+        logs.push(m)
+      );
+      rm.onOffer(offer(spec({ runId: 'run1', proxy: { mode: 'direct' } })));
+      await until(() => statuses().includes('RUNNING'));
+      rm.onAck('run1', 1);
+      await until(() => statuses().includes('FAILED'));
+      const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+      expect(m).toContain("could not create the run's network");
+      expect(m).not.toContain('10.9.8');
+      expect(logs.join('\n')).toContain('RUNNER_NETWORK_POOL');
+      rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+      expect(declined()).toBe('no_network');
+    });
+
+    it('the daemon refuses a requested address on a network without a configured subnet (as moby does)', async () => {
+      docker.external.set('self1', { name: 'runner' });
+      const id1 = await docker.createNetwork('plain', {});
+      await expect(docker.connectNetwork(id1, 'self1', '172.30.1.9')).rejects.toThrow(
+        /user configured subnets/
+      );
+      const id2 = await docker.createNetwork('mine', {}, '10.213.7.0/24');
+      await docker.connectNetwork(id2, 'self1', '10.213.7.9');
+      expect(docker.networks.get(id2)?.members.get('self1')).toBe('10.213.7.9');
+    });
+  });
+
   it('after a network create fails: logs the fix, declines proxied offers with no_network, takes the rest', async () => {
     const logs: string[] = [];
     const rm = makeP(cfg({ RUNNER_SLOTS: '6', RUNNER_MEMORY_MB: '4096' }), false, undefined, (m) =>
@@ -1755,7 +1838,7 @@ describe('RunManager: the proxy gateway', () => {
     await startRun(rm, spec({ proxy: { mode: 'direct' } }));
     const [net] = [...docker.networks.values()];
     const selfIp = net?.members.get('self1');
-    expect(selfIp).toMatch(/^172\.30\./);
+    expect(selfIp).toMatch(/^10\.213\./);
     expect(selfIp).not.toBe(net?.gateway);
     expect(made[0].o.host).toBe(selfIp);
     expect(envOf(docker.first).APIFY_PROXY_HOSTNAME).toBe(selfIp);
@@ -2008,6 +2091,346 @@ describe('RunProxies: a local Apify upstream', () => {
     await open(proxies({ hostname: '127.0.0.1', port: 18000 }), 'd', apify('127.0.0.1', 18000));
     expect(made.map((m) => m.o.apify?.allowLocalUpstream)).toEqual([false, false, false, true]);
     for (const m of made) await m.g.close();
+  });
+});
+
+// ── the API shim ──
+
+let shims: Array<{ s: ApiShim; o: ShimOptions }>;
+/** Builds shims on loopback (the fake's network addresses are not on this machine), and keeps them to look at. */
+const shimmed = (o: ShimOptions) => {
+  const s = new ApiShim({ ...o, host: '127.0.0.1' });
+  shims.push({ s, o });
+  return s;
+};
+const shimClosed = (s: ApiShim) => (s as unknown as { closed: boolean }).closed;
+const shimAllowed = (s: ApiShim) =>
+  [...((s as unknown as { allowed: Set<string> | null }).allowed ?? [])].sort();
+const makeS = (
+  c = cfg({ RUNNER_API_SHIM: '1' }),
+  inContainer = false,
+  log: (m: string) => void = () => {}
+) =>
+  new RunManager(c, id, docker, (m) => sent.push(m), {
+    log,
+    timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+    fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+    proxyGateway: gw,
+    apiShim: shimmed,
+    inContainer: () => inContainer,
+  });
+
+describe('RunManager: the API shim', () => {
+  beforeEach(() => {
+    made = [];
+    shims = [];
+  });
+
+  it('after a network create fails, an offer that would get a shim is declined no_network, one that needs none is taken', async () => {
+    const rm = makeS(cfg({ RUNNER_API_SHIM: '1', RUNNER_SLOTS: '4', RUNNER_MEMORY_MB: '4096' }));
+    docker.createNetworkFails = 'all predefined address pools have been fully subnetted';
+    rm.onOffer(offer(spec({ runId: 'run1', env: { APIFY_TOKEN: 'tok' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    rm.onOffer(offer(spec({ runId: 'run2', env: { APIFY_TOKEN: 'tok' } })));
+    expect(declined()).toBe('no_network');
+    // no token: no shim, no network needed
+    rm.onOffer(offer(spec({ runId: 'run3', env: {} })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+    expect(sent.filter((m) => m.type === 'decline')).toHaveLength(1);
+  });
+
+  it('on: a run network, a shim, the env pointing at it, the label, and only the container served', async () => {
+    const rm = makeS();
+    await startRun(rm, spec({ env: { APIFY_TOKEN: 'tok', OTHER: 'x' } }));
+    await until(() => shimAllowed(shims[0]?.s ?? ({} as ApiShim)).length === 1);
+    const [net] = [...docker.networks.values()];
+    expect(net?.name).toBe('ccrun-run1-1-api');
+    expect(net?.labels).toEqual({ [LABEL_RUNNER]: 'r1', [LABEL_RUN]: 'run1', [LABEL_EPOCH]: '1' });
+    expect(shims).toHaveLength(1);
+    const { s, o } = shims[0];
+    const port = s.address?.port;
+    const env = envOf(docker.first);
+    expect(env.APIFY_API_BASE_URL).toBe(`http://${net?.gateway}:${port}`);
+    expect(env.APIFY_TOKEN).toBe('tok');
+    expect(env.OTHER).toBe('x');
+    expect(labelsOf(docker.first)[LABEL_SHIM]).toBe('1');
+    expect(o.upstream).toBe('http://127.0.0.1:9');
+    expect([...(net?.members.keys() ?? [])]).toContain(docker.first);
+    const ip = net?.members.get(docker.first);
+    expect(shimAllowed(s)).toEqual([ip]);
+  });
+
+  // I5: the shim forwards to the enrolled origin root; a path on the spec's URL is not carried over
+  it("the spec's own API base URL is never the upstream, and its path is dropped", async () => {
+    const rm = makeS();
+    await startRun(
+      rm,
+      spec({ env: { APIFY_TOKEN: 'tok', APIFY_API_BASE_URL: 'http://evil.example:81/prefix/' } })
+    );
+    expect(shims[0].o.upstream).toBe('http://127.0.0.1:9');
+    const env = envOf(docker.first);
+    expect(env.APIFY_API_BASE_URL).toMatch(/^http:\/\/[\d.]+:\d+$/);
+    expect(env.APIFY_API_BASE_URL).not.toContain('evil');
+  });
+
+  // I1: only APIFY_API_BASE_URL is pointed at the shim; the public base URL stays as the spec gave it
+  it('APIFY_API_PUBLIC_BASE_URL is left as the spec gave it (or absent)', async () => {
+    const rm = makeS();
+    await startRun(
+      rm,
+      spec({ env: { APIFY_TOKEN: 'tok', APIFY_API_PUBLIC_BASE_URL: 'https://public.example/x' } })
+    );
+    expect(envOf(docker.first).APIFY_API_PUBLIC_BASE_URL).toBe('https://public.example/x');
+    expect(envOf(docker.first).APIFY_API_BASE_URL).toMatch(/^http:\/\/[\d.]+:\d+$/);
+  });
+
+  it('without a public base URL in the spec there is none in the container', async () => {
+    const rm = makeS();
+    await startRun(rm, spec({ env: { APIFY_TOKEN: 'tok' } }));
+    expect(envOf(docker.first)).not.toHaveProperty('APIFY_API_PUBLIC_BASE_URL');
+  });
+
+  it('the access headers go to the shim, which sends them to the enrolled origin only', async () => {
+    const rm = makeS(
+      cfg({ RUNNER_API_SHIM: '1', CF_ACCESS_CLIENT_ID: 'cid', CF_ACCESS_CLIENT_SECRET: 'sec' })
+    );
+    await startRun(rm);
+    expect(shims[0].o.extraHeaders).toEqual({
+      'CF-Access-Client-Id': 'cid',
+      'CF-Access-Client-Secret': 'sec',
+    });
+    expect(JSON.stringify(envOf(docker.first))).not.toContain('sec');
+  });
+
+  it('off (RUNNER_API_SHIM=0): no network, no shim, and the env is exactly the spec env', async () => {
+    const rm = makeS(cfg({ RUNNER_API_SHIM: '0' }));
+    await startRun(rm, spec({ env: { APIFY_TOKEN: 'tok', APIFY_API_BASE_URL: 'http://x:1' } }));
+    expect(docker.networks.size).toBe(0);
+    expect(shims).toEqual([]);
+    expect(envOf(docker.first)).toEqual({ APIFY_TOKEN: 'tok', APIFY_API_BASE_URL: 'http://x:1' });
+    expect(labelsOf(docker.first)[LABEL_SHIM]).toBeUndefined();
+  });
+
+  it('no token in the spec: no shim', async () => {
+    const rm = makeS();
+    await startRun(rm, spec({ env: {} }));
+    expect(shims).toEqual([]);
+    expect(docker.networks.size).toBe(0);
+  });
+
+  it('a container with no network: no shim, and the env is the spec env', async () => {
+    const rm = makeS();
+    await startRun(
+      rm,
+      spec({ container: { image: `ghcr.io/acme/actor@${DIGEST}`, networkMode: 'none' } })
+    );
+    expect(shims).toEqual([]);
+    expect(docker.networks.size).toBe(0);
+    expect(envOf(docker.first)).toEqual({ APIFY_TOKEN: 'tok' });
+  });
+
+  it('a proxy gateway and the shim share one network', async () => {
+    const rm = makeS();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    expect(docker.networks.size).toBe(1);
+    const env = envOf(docker.first);
+    expect(env.APIFY_PROXY_HOSTNAME).toBeDefined();
+    expect(env.APIFY_API_BASE_URL).toContain(String(shims[0].s.address?.port));
+    const [net] = [...docker.networks.values()];
+    expect([...(net?.members.keys() ?? [])].filter((m) => m === docker.first)).toHaveLength(1);
+    expect(
+      docker.calls.filter((c) => c.startsWith(`connectNetwork ${net?.id} ${docker.first}`))
+    ).toHaveLength(1);
+  });
+
+  it('a network that cannot be made fails the run with a safe message and starts nothing', async () => {
+    docker.createNetworkFails = 'boom at 10.1.2.3';
+    const rm = makeS();
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.containers.size).toBe(0);
+    const msg = String(sent.filter((m) => m.type === 'run_status').at(-1)?.statusMessage);
+    expect(msg).not.toContain('10.1.2.3');
+  });
+
+  it.each([
+    ['succeeds', (_rm: RunManager) => docker.finish(docker.first, 0), 'SUCCEEDED'],
+    ['fails', (_rm: RunManager) => docker.finish(docker.first, 3), 'FAILED'],
+    ['is aborted', (rm: RunManager) => rm.onAbort('run1', 1), 'ABORTED'],
+  ])(
+    'closes the shim when the run %s, and removes the network with the container',
+    async (_n, end, status) => {
+      const rm = makeS();
+      await startRun(rm);
+      const { s } = shims[0];
+      expect(shimClosed(s)).toBe(false);
+      end(rm);
+      await until(() => statuses().includes(status));
+      expect(shimClosed(s)).toBe(true);
+      rm.onAck('run1', sent.filter((m) => m.type === 'run_status').at(-1)?.seq as number);
+      await until(() => docker.containers.size === 0 && docker.networks.size === 0);
+    }
+  );
+
+  it('closes the shim when the run times out', async () => {
+    const rm = makeS();
+    await startRun(rm, spec({ timeoutSecs: 1 }));
+    const { s } = shims[0];
+    await until(() => statuses().includes('TIMED_OUT'));
+    expect(shimClosed(s)).toBe(true);
+  });
+
+  it('refuses connections once the run is over (the listener is really closed)', async () => {
+    const rm = makeS();
+    await startRun(rm);
+    const { s } = shims[0];
+    const port = s.address?.port ?? 0;
+    const open = () =>
+      new Promise<string>((res) => {
+        const c = net.connect(port, '127.0.0.1');
+        c.on('connect', () => {
+          c.destroy();
+          res('open');
+        });
+        c.on('error', (e: NodeJS.ErrnoException) => res(e.code ?? 'error'));
+      });
+    expect(await open()).toBe('open');
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(await open()).toBe('ECONNREFUSED');
+  });
+
+  it('closes the shim when the runner shuts down (dispose); the container and network stay for the restore', async () => {
+    const rm = makeS();
+    await startRun(rm);
+    const { s } = shims[0];
+    rm.dispose();
+    await until(() => shimClosed(s));
+    expect(docker.networks.size).toBe(1);
+    expect(docker.containers.size).toBe(1);
+  });
+
+  it('closes the shim and removes the network on a revoke (lost)', async () => {
+    const rm = makeS();
+    await startRun(rm);
+    const { s } = shims[0];
+    rm.onRevoked('run1', 1);
+    await until(() => docker.containers.size === 0 && docker.networks.size === 0);
+    expect(shimClosed(s)).toBe(true);
+  });
+
+  it('closes the shim on a runner shutdown (killAll)', async () => {
+    const rm = makeS();
+    await startRun(rm);
+    const { s } = shims[0];
+    expect(await rm.killAll()).toBe(1);
+    expect(shimClosed(s)).toBe(true);
+    expect(docker.networks.size).toBe(0);
+  });
+
+  it('a revoke while the network is being made leaves no network and no open shim', async () => {
+    const rm = makeS();
+    const create = docker.createNetwork.bind(docker);
+    docker.createNetwork = async (n, l) => {
+      rm.onRevoked('run1', 0);
+      await new Promise((r) => setTimeout(r, 20));
+      return create(n, l);
+    };
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(docker.networks.size).toBe(0);
+    expect(docker.containers.size).toBe(0);
+    expect(shims.every((m) => shimClosed(m.s))).toBe(true);
+  });
+
+  it('after a runner restart a running container gets its shim back on the same address and port', async () => {
+    const rm = makeS();
+    await startRun(rm);
+    const first = shims[0];
+    const port = first.s.address?.port;
+    rm.dispose();
+    await first.s.close();
+    shims = [];
+    const rm2 = makeS();
+    expect(await rm2.recover()).toBe(1);
+    await until(() => shims.length === 1);
+    expect(shims[0].o.port).toBe(port);
+    await until(() => shimAllowed(shims[0].s).length === 1);
+    docker.finish(docker.first, 0);
+    await until(() => shimClosed(shims[0].s));
+  });
+
+  // I6: a runner restart never fails a run because of its shim
+  describe('after a runner restart', () => {
+    const selfCfg = () => cfg({ RUNNER_API_SHIM: '1', RUNNER_SELF_CONTAINER: 'runner' });
+    const restart = async (rm: RunManager, first: { s: ApiShim }) => {
+      rm.dispose();
+      await first.s.close();
+      shims = [];
+    };
+
+    it('a shim that cannot be restored is logged and the run stays running (it is not failed)', async () => {
+      const rm = makeS();
+      await startRun(rm);
+      await restart(rm, shims[0]);
+      docker.networks.clear();
+      const logs: string[] = [];
+      const rm2 = makeS(cfg({ RUNNER_API_SHIM: '1' }), false, (m) => logs.push(m));
+      expect(await rm2.recover()).toBe(1);
+      await until(() => logs.some((l) => l.includes('could not restore the API shim')));
+      await new Promise((r) => setTimeout(r, 100));
+      expect(statuses()).not.toContain('FAILED');
+      docker.finish(docker.first, 0);
+      await until(() => statuses().includes('SUCCEEDED'));
+    });
+
+    it('the runner has another address now and the old one is free: it joins with the old one, the shim comes back at the same address', async () => {
+      docker.external.set('self1', { name: 'runner' });
+      const rm = makeS(selfCfg(), true);
+      await startRun(rm);
+      const [net] = [...docker.networks.values()];
+      const oldIp = net?.members.get('self1');
+      expect(oldIp).toBeTruthy();
+      const port = shims[0].s.address?.port;
+      await restart(rm, shims[0]);
+      // the runner's container was replaced: it is not on the network any more
+      net?.members.delete('self1');
+      const rm2 = makeS(selfCfg(), true);
+      expect(await rm2.recover()).toBe(1);
+      await until(() => shims.length === 1);
+      expect(shims[0].o.host).toBe(oldIp);
+      expect(shims[0].o.port).toBe(port);
+      expect(net?.members.get('self1')).toBe(oldIp);
+      expect(statuses()).not.toContain('FAILED');
+      docker.finish(docker.first, 0);
+      await until(() => statuses().includes('SUCCEEDED'));
+    });
+
+    it('the old address is taken by another endpoint: logged, the run keeps running, its shim is not restored', async () => {
+      docker.external.set('self1', { name: 'runner' });
+      const rm = makeS(selfCfg(), true);
+      await startRun(rm);
+      const [net] = [...docker.networks.values()];
+      const oldIp = net?.members.get('self1') ?? '';
+      await restart(rm, shims[0]);
+      net?.members.delete('self1');
+      net?.members.set('stranger', oldIp);
+      const logs: string[] = [];
+      const rm2 = makeS(selfCfg(), true, (m) => logs.push(m));
+      expect(await rm2.recover()).toBe(1);
+      await until(() => logs.some((l) => l.includes('could not restore the API shim')));
+      await new Promise((r) => setTimeout(r, 100));
+      expect(shims).toEqual([]);
+      expect(statuses()).not.toContain('FAILED');
+      docker.finish(docker.first, 0);
+      await until(() => statuses().includes('SUCCEEDED'));
+    });
   });
 });
 

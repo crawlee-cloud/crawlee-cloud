@@ -91,12 +91,18 @@ export interface DockerEngine {
   ): Promise<void>;
   /** Containers (running or exited) carrying every given label. */
   listContainers(labels: Record<string, string>): Promise<ContainerInfo[]>;
-  /** An internal bridge network (no route out, no published ports). Returns its id. */
-  createNetwork(name: string, labels: Record<string, string>): Promise<string>;
+  /**
+   * An internal bridge network (no route out, no published ports). Returns its id. `subnet` (IPv4 CIDR): the
+   * network's own subnet; only a network made with one lets a container ask for its address on it.
+   */
+  createNetwork(name: string, labels: Record<string, string>, subnet?: string): Promise<string>;
+  /** The IPv4 subnets of every network on the daemon, whoever made them. */
+  listSubnets(): Promise<string[]>;
   inspectNetwork(idOrName: string): Promise<NetworkInfo | null>;
   /** Ids of the networks carrying every given label. */
   listNetworks(labels: Record<string, string>): Promise<string[]>;
-  connectNetwork(network: string, container: string): Promise<void>;
+  /** `ipv4`: the address to take on the network (the call fails when it is not free). */
+  connectNetwork(network: string, container: string, ipv4?: string): Promise<void>;
   /** Forced; a container or network that is gone, or not connected, is not an error. */
   disconnectNetwork(network: string, container: string): Promise<void>;
   /** A network that is gone is not an error. */
@@ -458,7 +464,11 @@ export class SocketDocker implements DockerEngine {
     return out;
   }
 
-  async createNetwork(name: string, labels: Record<string, string>): Promise<string> {
+  async createNetwork(
+    name: string,
+    labels: Record<string, string>,
+    subnet?: string
+  ): Promise<string> {
     const r = await this.ok('POST', '/networks/create', {
       Name: name,
       Driver: 'bridge',
@@ -469,6 +479,7 @@ export class SocketDocker implements DockerEngine {
       CheckDuplicate: true,
       Labels: labels,
       Options: { 'com.docker.network.bridge.enable_icc': 'true' },
+      ...(subnet ? { IPAM: { Driver: 'default', Config: [{ Subnet: subnet }] } } : {}),
     });
     return (JSON.parse(r.body.toString()) as { Id: string }).Id;
   }
@@ -496,15 +507,24 @@ export class SocketDocker implements DockerEngine {
     };
   }
 
+  async listSubnets(): Promise<string[]> {
+    const r = await this.ok('GET', '/networks');
+    const rows = JSON.parse(r.body.toString()) as NetworkJson[];
+    return rows.flatMap((n) =>
+      (n.IPAM?.Config ?? []).map((c) => c.Subnet ?? '').filter((s) => s && !s.includes(':'))
+    );
+  }
+
   async listNetworks(labels: Record<string, string>): Promise<string[]> {
     const filters = JSON.stringify({ label: Object.entries(labels).map(([k, v]) => `${k}=${v}`) });
     const r = await this.ok('GET', `/networks?filters=${encodeURIComponent(filters)}`);
     return (JSON.parse(r.body.toString()) as Array<{ Id: string }>).map((n) => n.Id);
   }
 
-  async connectNetwork(network: string, container: string): Promise<void> {
+  async connectNetwork(network: string, container: string, ipv4?: string): Promise<void> {
     await this.ok('POST', `/networks/${encodeURIComponent(network)}/connect`, {
       Container: container,
+      ...(ipv4 ? { EndpointConfig: { IPAMConfig: { IPv4Address: ipv4 } } } : {}),
     });
   }
 
