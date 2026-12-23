@@ -17,6 +17,12 @@ export class MigrateApiError extends Error {
   }
 }
 
+/** A response whose headers arrived, with the controller that can abandon its body. */
+interface Sent {
+  res: Response;
+  ctl: AbortController;
+}
+
 export interface ListPage<T> {
   items: T[];
   total?: number;
@@ -27,8 +33,10 @@ export interface ApiClientOptions {
   token: string;
   /** Items per list request. */
   pageSize?: number;
-  /** Per-request timeout in ms. */
+  /** Time to response headers in ms (default 30000). Body transfers have no total cap. */
   timeoutMs?: number;
+  /** A body that delivers no bytes for this long is abandoned (default 60000). */
+  idleTimeoutMs?: number;
   /** Retries after HTTP 429/503 before giving up (default 5). */
   maxRetries?: number;
   /** Longest single wait for a Retry-After, in ms (default 30000). */
@@ -97,6 +105,7 @@ export class ApifyApiClient {
   private readonly token: string;
   private readonly pageSize: number;
   private readonly timeoutMs: number;
+  private readonly idleTimeoutMs: number;
   private readonly maxRetries: number;
   private readonly maxRetryWaitMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -107,6 +116,7 @@ export class ApifyApiClient {
     this.token = opts.token;
     this.pageSize = opts.pageSize ?? 1000;
     this.timeoutMs = opts.timeoutMs ?? 30_000;
+    this.idleTimeoutMs = opts.idleTimeoutMs ?? 60_000;
     this.maxRetries = opts.maxRetries ?? 5;
     this.maxRetryWaitMs = opts.maxRetryWaitMs ?? 30_000;
     this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -123,11 +133,14 @@ export class ApifyApiClient {
       /** Asked before each 429/503 retry; true means the write already landed, stop. */
       beforeRetry?: () => Promise<boolean>;
     } = {}
-  ): Promise<Response | undefined> {
+  ): Promise<Sent | undefined> {
     const url = `${this.baseUrl}${path}`;
     const where = `${method} ${path.split('?')[0]} on ${displayUrl(this.baseUrl)}`;
     for (let attempt = 0; ; attempt += 1) {
       let res: Response;
+      // The timeout covers the time to headers only; the body has its own idle timeout.
+      const ctl = new AbortController();
+      const headerTimer = setTimeout(() => ctl.abort(), this.timeoutMs);
       try {
         res = await fetch(url, {
           method,
@@ -140,15 +153,19 @@ export class ApifyApiClient {
           },
           body: opts.body as RequestInit['body'],
           redirect: 'manual',
-          signal: AbortSignal.timeout(this.timeoutMs),
+          signal: ctl.signal,
         });
       } catch (err) {
         // Only the error's name and code: its message can carry URLs or headers.
         const e = err as { name?: string; cause?: { code?: string } };
-        const detail = [e.name, e.cause?.code].filter(Boolean).join(' ') || 'error';
+        const detail =
+          [ctl.signal.aborted ? 'timeout' : e.name, e.cause?.code].filter(Boolean).join(' ') ||
+          'error';
         throw new MigrateApiError(
           scrub(`Cannot reach ${displayUrl(this.baseUrl)} (${detail})`, this.token)
         );
+      } finally {
+        clearTimeout(headerTimer);
       }
       if (res.status >= 300 && res.status < 400) {
         throw new MigrateApiError(
@@ -157,7 +174,7 @@ export class ApifyApiClient {
         );
       }
       if ((res.status === 429 || res.status === 503) && attempt < this.maxRetries) {
-        await res.arrayBuffer().catch(() => undefined);
+        await this.readBody({ res, ctl }, where).catch(() => undefined);
         await this.sleep(
           retryDelayMs(res.headers.get('retry-after'), attempt, this.maxRetryWaitMs)
         );
@@ -172,14 +189,52 @@ export class ApifyApiClient {
         );
       }
       if (!res.ok) {
+        void res.body?.cancel().catch(() => undefined);
         throw new MigrateApiError(`${where} failed with HTTP ${res.status}`, res.status);
       }
-      return res;
+      return { res, ctl };
     }
   }
 
-  private async json(res: Response, method: string, path: string, allowEmpty = false) {
-    const text = await res.text().catch(() => '');
+  /**
+   * Reads a body, giving up when no bytes arrive for `idleTimeoutMs`. Any read
+   * failure is a MigrateApiError carrying the HTTP status, so it is an item-level
+   * failure and not fatal to the run.
+   */
+  private async readBody(sent: Sent, where: string): Promise<Buffer> {
+    const { res, ctl } = sent;
+    if (!res.body) return Buffer.alloc(0);
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => ctl.abort(), this.idleTimeoutMs);
+    };
+    try {
+      arm();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        arm();
+      }
+    } catch {
+      throw new MigrateApiError(
+        `${where}: the response body ${ctl.signal.aborted ? 'stalled' : 'could not be read'}`,
+        res.status
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  private async json(sent: Sent, method: string, path: string, allowEmpty = false) {
+    const { res } = sent;
+    const text = (
+      await this.readBody(sent, `${method} ${path.split('?')[0]} on ${displayUrl(this.baseUrl)}`)
+    ).toString('utf8');
     if (allowEmpty && text.trim() === '') return null;
     try {
       return JSON.parse(text) as unknown;
@@ -193,16 +248,17 @@ export class ApifyApiClient {
 
   /** GET a path, returning the parsed JSON body. Throws MigrateApiError. */
   async get(path: string, authenticated = true): Promise<unknown> {
-    const res = (await this.send('GET', path, { authenticated }))!;
-    return this.json(res, 'GET', path);
+    const sent = (await this.send('GET', path, { authenticated }))!;
+    return this.json(sent, 'GET', path);
   }
 
   /** GET a path as bytes plus its content type (key-value store records). */
   async getBytes(path: string): Promise<{ data: Buffer; contentType: string | undefined }> {
-    const res = (await this.send('GET', path, { headers: { Accept: '*/*' } }))!;
+    const sent = (await this.send('GET', path, { headers: { Accept: '*/*' } }))!;
+    const where = `GET ${path.split('?')[0]} on ${displayUrl(this.baseUrl)}`;
     return {
-      data: Buffer.from(await res.arrayBuffer()),
-      contentType: res.headers.get('content-type') ?? undefined,
+      data: await this.readBody(sent, where),
+      contentType: sent.res.headers.get('content-type') ?? undefined,
     };
   }
 
@@ -211,27 +267,23 @@ export class ApifyApiClient {
    * retried blindly: the callback says whether the write already landed, in
    * which case this returns null without sending it again.
    */
-  async post(
-    path: string,
-    body: unknown,
-    beforeRetry?: () => Promise<boolean>
-  ): Promise<unknown> {
-    const res = await this.send('POST', path, {
+  async post(path: string, body: unknown, beforeRetry?: () => Promise<boolean>): Promise<unknown> {
+    const sent = await this.send('POST', path, {
       body: JSON.stringify(body),
       headers: { 'Content-Type': 'application/json' },
       beforeRetry,
     });
-    if (!res) return null;
-    return this.json(res, 'POST', path, true);
+    if (!sent) return null;
+    return this.json(sent, 'POST', path, true);
   }
 
   /** PUT raw bytes with a content type (copy path only). */
   async put(path: string, body: Uint8Array, contentType: string): Promise<void> {
-    const res = (await this.send('PUT', path, {
+    const sent = (await this.send('PUT', path, {
       body,
       headers: { 'Content-Type': contentType },
     }))!;
-    await res.arrayBuffer().catch(() => undefined);
+    await this.readBody(sent, `PUT ${path.split('?')[0]} on ${displayUrl(this.baseUrl)}`);
   }
 
   /** Every item of a list endpoint, following offset/limit pages. */

@@ -20,6 +20,8 @@ interface Store {
   name?: string;
   items: Obj[];
   records: Map<string, { data: Buffer; type: string }>;
+  /** Items counted by itemCount but not readable (core raises the count before the S3 write). */
+  phantom: number;
 }
 
 interface Seed {
@@ -45,6 +47,7 @@ interface Fake {
   versions: Record<string, Obj[]>;
   schedules: Obj[];
   webhooks: Obj[];
+  tasks: Obj[];
   datasets: Store[];
   stores: Store[];
   /** Returns a status to answer with (and consume), or undefined to serve normally. */
@@ -55,6 +58,10 @@ interface Fake {
   }) => { status: number; retryAfter?: string; body?: unknown } | undefined;
   /** Applies a dataset-items POST, then answers with this status instead. */
   failAfterWrite?: () => number | undefined;
+  /** For a create POST (not items): true applies it, then answers 503 instead of its 201. */
+  landThen503?: (method: string, path: string) => boolean;
+  /** Dataset-items POST: count the items but do not store them, then answer with this status. */
+  phantomWrite?: () => number | undefined;
   maxRecordsInFlight: number;
   close: () => Promise<void>;
 }
@@ -68,16 +75,19 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
     versions: { ...(seed.versions ?? {}) },
     schedules: [...(seed.schedules ?? [])],
     webhooks: [...(seed.webhooks ?? [])],
+    tasks: [...(seed.tasks ?? [])],
     datasets: (seed.datasets ?? []).map((d) => ({
       id: d.id,
       name: d.name,
       items: [...(d.items ?? [])],
       records: new Map(),
+      phantom: 0,
     })),
     stores: (seed.stores ?? []).map((s) => ({
       id: s.id,
       name: s.name,
       items: [],
+      phantom: 0,
       records: new Map(
         Object.entries(s.records ?? {}).map(([k, [data, type]]) => [k, { data, type }])
       ),
@@ -96,7 +106,13 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
       const p = u.pathname;
       const method = req.method ?? '';
       f.requests.push({ method, path: p, body: raw.toString('utf8') });
+      const swallow =
+        method === 'POST' && !p.endsWith('/items') && (f.landThen503?.(method, p) ?? false);
       const json = (code: number, body: unknown) => {
+        if (swallow && code === 201) {
+          res.writeHead(503, { 'retry-after': '0' });
+          return res.end();
+        }
         res.writeHead(code, { 'content-type': 'application/json' });
         res.end(JSON.stringify(body));
       };
@@ -148,7 +164,15 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
       if (/^\/v2\/acts\/[^/]+\/builds$/.test(p)) {
         return list(seed.builds?.[p.split('/')[3]] ?? []);
       }
-      if (p === '/v2/actor-tasks') return list(seed.tasks === null ? null : (seed.tasks ?? []));
+      if (p === '/v2/actor-tasks' && method === 'POST') {
+        const b = body() as Obj;
+        f.posted.push({ path: p, body: b });
+        f.tasks.push({ id: `nt-${String(b.name)}`, ...b });
+        return json(201, { data: { id: `nt-${String(b.name)}`, ...b } });
+      }
+      if (p === '/v2/actor-tasks') return list(seed.tasks === null ? null : f.tasks);
+      m = /^\/v2\/actor-tasks\/([^/]+)$/.exec(p);
+      if (m) return json(200, { data: f.tasks.find((x) => x.id === m![1]) });
       if (p === '/v2/schedules' && method === 'GET') return list(f.schedules);
       if (p === '/v2/schedules' && method === 'POST') {
         const b = body() as Obj;
@@ -178,7 +202,7 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         if (p === `/v2/${base}` && method === 'POST') {
           const name = u.searchParams.get('name') ?? undefined;
           if (!find(stores, name ?? '')) {
-            stores.push({ id: `n-${name}`, name, items: [], records: new Map() });
+            stores.push({ id: `n-${name}`, name, items: [], phantom: 0, records: new Map() });
           }
           return json(201, { data: { id: `n-${name}`, name } });
         }
@@ -186,7 +210,7 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         if (!m) continue;
         const s = find(stores, decodeURIComponent(m[1]));
         if (!s) return json(404, { error: 'no store' });
-        if (!m[2]) return json(200, { data: { id: s.id, itemCount: s.items.length } });
+        if (!m[2]) return json(200, { data: { id: s.id, itemCount: s.items.length + s.phantom } });
         if (m[2] === '/items' && method === 'GET') {
           const offset = Number(u.searchParams.get('offset') ?? 0);
           const limit = Math.min(Number(u.searchParams.get('limit') ?? 1000), seed.maxPage ?? 1e9);
@@ -195,6 +219,12 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         if (m[2] === '/items' && method === 'POST') {
           const b = body() as Obj[];
           f.posted.push({ path: p, body: b });
+          const ph = f.phantomWrite?.();
+          if (ph) {
+            s.phantom += b.length;
+            res.writeHead(ph, { 'retry-after': '0' });
+            return res.end();
+          }
           s.items.push(...b);
           const late = f.failAfterWrite?.();
           if (late) {
@@ -400,7 +430,9 @@ describe('migrate --yes', () => {
     const { mod, state } = await setup(src.url);
     let posts = 0;
     tgt.intercept = ({ method, path: p }) =>
-      method === 'POST' && p.endsWith('/items') && (posts += 1) === 2 ? { status: 500 } : undefined;
+      method === 'POST' && p.endsWith('/items') && ((posts += 1) === 2 || posts === 3)
+        ? { status: 500 }
+        : undefined;
     const c1 = capture();
     expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c1.io)).toBe(
       1
@@ -769,7 +801,7 @@ describe('migrate --yes: state identity and ownership', () => {
     const tgt = await fake();
     let n = 0;
     tgt.intercept = ({ method, path: p }) =>
-      method === 'POST' && p.endsWith('/items') && (n += 1) === 1 ? { status: 500 } : undefined;
+      method === 'POST' && p.endsWith('/items') && (n += 1) <= 2 ? { status: 500 } : undefined;
     const { mod, state } = await setup(src.url);
     expect(
       await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
@@ -996,5 +1028,223 @@ describe('migrate --yes: recorded id gone from the target', () => {
     expect(nonGet(tgt)).toHaveLength(0);
     expect(everything(c)).toContain('the Actor this migration created is gone');
     expect(everything(c)).toContain('the store this migration created is gone');
+  });
+});
+
+describe('migrate --yes: delivery is read back, not counted (I1)', () => {
+  const run = async (src: Fake, tgt: Fake, stateOver?: Record<string, unknown>) => {
+    const { mod, state } = await setup(src.url);
+    if (stateOver) await writeState(state, stateOver, src.url, tgt.url);
+    return mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io);
+  };
+
+  it('re-sends a page whose 503 came before the items were readable, though itemCount rose', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake();
+    let n = 0;
+    tgt.phantomWrite = () => ((n += 1) === 1 ? 503 : undefined);
+    expect(await run(src, tgt)).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('on resume, does not trust an itemCount that is ahead of the readable items', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake({ datasets: [{ id: 'n-ds', name: 'ds' }] });
+    tgt.datasets[0].phantom = 10; // count says 10, nothing readable
+    const code = await run(src, tgt, {
+      created: { 'datasets:ds': 'n-ds' },
+      datasetOffsets: { ds: 0 },
+    });
+    expect(code).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('on resume, skips a page that is readable on the target (no duplicates)', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake({ datasets: [{ id: 'n-ds', name: 'ds', items: all.slice(0, 10) }] });
+    expect(
+      await run(src, tgt, { created: { 'datasets:ds': 'n-ds' }, datasetOffsets: { ds: 0 } })
+    ).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('after a 500 that landed, reads back and does not duplicate; after one that did not, re-sends', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake();
+    let w = 0;
+    tgt.failAfterWrite = () => ((w += 1) === 1 ? 500 : undefined);
+    let p = 0;
+    tgt.phantomWrite = () => ((p += 1) === 2 ? 500 : undefined);
+    expect(await run(src, tgt)).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+});
+
+describe('migrate --yes: a create that landed before a 503 is not posted again (I2)', () => {
+  const landed = async (seed: Seed, tgtSeed: Seed, match: string) => {
+    const src = await fake(seed);
+    const tgt = await fake(tgtSeed);
+    let hits = 0;
+    tgt.landThen503 = (_m, p) => p === match && (hits += 1) === 1;
+    const { mod, state } = await setup(src.url);
+    const code = await mod.runMigrate(
+      { yes: true, to: tgt.url, toToken: TGT_TOKEN, state },
+      capture().io
+    );
+    expect(code).toBe(0);
+    expect(hits).toBeGreaterThanOrEqual(1);
+    return tgt;
+  };
+  const act = { id: 'a1', name: 'scraper' };
+
+  it('Actors', async () => {
+    const tgt = await landed({ acts: [act] }, {}, '/v2/acts');
+    expect(tgt.acts.filter((a) => a.name === 'scraper')).toHaveLength(1);
+  });
+  it('versions', async () => {
+    const tgt = await landed(
+      { acts: [act], versions: { a1: [{ versionNumber: '0.1', sourceType: 'SOURCE_FILES' }] } },
+      {},
+      '/v2/acts/new-scraper/versions'
+    );
+    expect(tgt.versions['new-scraper']).toHaveLength(1);
+  });
+  it('schedules', async () => {
+    const tgt = await landed(
+      {
+        acts: [act],
+        schedules: [{ id: 's1', name: 'nightly', actorId: 'a1', cronExpression: '0 3 * * *' }],
+      },
+      {},
+      '/v2/schedules'
+    );
+    expect(tgt.schedules).toHaveLength(1);
+  });
+  it('webhooks', async () => {
+    const tgt = await landed(
+      {
+        acts: [act],
+        webhooks: [
+          {
+            id: 'w1',
+            requestUrl: 'https://h.example.com/x',
+            eventTypes: ['ACTOR.RUN.FAILED'],
+            condition: { actorId: 'a1' },
+          },
+        ],
+      },
+      {},
+      '/v2/webhooks'
+    );
+    expect(tgt.webhooks).toHaveLength(1);
+  });
+  it('tasks', async () => {
+    const tgt = await landed(
+      { acts: [act], tasks: [{ id: 't1', name: 'daily', actId: 'a1', input: { q: 1 } }] },
+      { tasks: [] },
+      '/v2/actor-tasks'
+    );
+    expect(tgt.tasks).toHaveLength(1);
+  });
+  it('datasets', async () => {
+    const tgt = await landed(
+      { datasets: [{ id: 'd', name: 'ds', items: items(3) }] },
+      {},
+      '/v2/datasets'
+    );
+    expect(tgt.datasets).toHaveLength(1);
+    expect(tgt.datasets[0].items).toEqual(items(3));
+  });
+  it('key-value stores', async () => {
+    const tgt = await landed(
+      { stores: [{ id: 'k', name: 'kv', records: { a: [Buffer.from('x'), 'text/plain'] } }] },
+      {},
+      '/v2/key-value-stores'
+    );
+    expect(tgt.stores).toHaveLength(1);
+    expect(tgt.stores[0].records.get('a')?.data.toString()).toBe('x');
+  });
+});
+
+describe('client timeouts (I10)', () => {
+  const serve = async (handler: http.RequestListener) => {
+    const server = http.createServer(handler);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return { url, close: () => new Promise<void>((r) => server.close(() => r())), server };
+  };
+  const mk = async (url: string, over: Record<string, unknown>) => {
+    const { ApifyApiClient } = await import('../src/utils/migrate/client.js');
+    return new ApifyApiClient({ baseUrl: url, token: 'tok-secret-1', ...over });
+  };
+
+  it('a body slower than the header timeout, but never idle, still completes', async () => {
+    const s = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      let i = 0;
+      const t = setInterval(() => {
+        res.write('x');
+        if ((i += 1) === 8) {
+          clearInterval(t);
+          res.end();
+        }
+      }, 60);
+    });
+    try {
+      const client = await mk(s.url, { timeoutMs: 200, idleTimeoutMs: 400 });
+      const rec = await client.getBytes('/v2/r');
+      expect(rec.data.toString()).toBe('xxxxxxxx');
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('a body that stalls fails as a MigrateApiError with the HTTP status, not a fatal one', async () => {
+    const s = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('[1,');
+    });
+    try {
+      const { MigrateApiError } = await import('../src/utils/migrate/client.js');
+      const client = await mk(s.url, { timeoutMs: 1000, idleTimeoutMs: 150 });
+      const err = await client.get('/v2/x').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(MigrateApiError);
+      expect((err as InstanceType<typeof MigrateApiError>).status).toBe(200);
+    } finally {
+      s.server.closeAllConnections();
+      await s.close();
+    }
+  });
+
+  it('a connection dropped mid-body is a MigrateApiError with a status', async () => {
+    const s = await serve((req, res) => {
+      res.writeHead(200, { 'content-length': '100' });
+      res.write('abc');
+      setTimeout(() => req.socket.destroy(), 20);
+    });
+    try {
+      const { MigrateApiError } = await import('../src/utils/migrate/client.js');
+      const client = await mk(s.url, { timeoutMs: 1000, idleTimeoutMs: 1000 });
+      const err = await client.getBytes('/v2/x').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(MigrateApiError);
+      expect((err as InstanceType<typeof MigrateApiError>).status).toBe(200);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('no response headers within the timeout is still "Cannot reach"', async () => {
+    const s = await serve(() => undefined);
+    try {
+      const client = await mk(s.url, { timeoutMs: 100 });
+      await expect(client.get('/v2/x')).rejects.toThrow(/Cannot reach/);
+    } finally {
+      s.server.closeAllConnections();
+      await s.close();
+    }
   });
 });

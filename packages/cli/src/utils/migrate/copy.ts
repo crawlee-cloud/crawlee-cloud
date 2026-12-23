@@ -40,7 +40,7 @@ export interface CopyOptions {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 const enc = encodeURIComponent;
-const data = (body: unknown): Obj => ((body as { data?: Obj } | null)?.data ?? {});
+const data = (body: unknown): Obj => (body as { data?: Obj } | null)?.data ?? {};
 
 /** Runs `fn` over `items` with at most `limit` in flight; the first thrown error wins. */
 export async function mapLimit<T>(
@@ -74,8 +74,7 @@ function isFatal(err: unknown): boolean {
   return err.status === undefined || err.status === 429 || err.status === 503;
 }
 
-const CONFLICT_NOTE =
-  'exists on target, not created by this migration; versions/items not copied';
+const CONFLICT_NOTE = 'exists on target, not created by this migration; versions/items not copied';
 
 /** Allows at most `n` calls of `run` at once; slots are handed to waiters in order. */
 export function limiter(n: number) {
@@ -164,6 +163,45 @@ export async function copy(
       throw err;
     }
   };
+  /**
+   * POST a create that is not idempotent. On a 429/503 it asks `probe` whether the
+   * resource is already on the target (the write may have landed before the
+   * answer was lost); if so it is adopted instead of posted again. Returns the
+   * target id (or the name when the response carries none) and whether it was
+   * found by the probe.
+   */
+  const create = async (
+    path: string,
+    body: unknown,
+    name: string,
+    probe: () => Promise<string | undefined>
+  ): Promise<{ ref: string; adopted: boolean }> => {
+    let found: string | undefined;
+    const resp = await target.post(path, body, async () => {
+      found = await probe();
+      return found !== undefined;
+    });
+    return found !== undefined
+      ? { ref: found, adopted: true }
+      : { ref: idOf(resp, name), adopted: false };
+  };
+  const refOf = async (path: string, name: string) => {
+    const d = await lookup(path);
+    return d ? idOf({ data: d }, name) : undefined;
+  };
+  /** Finds an item of a target list; a missing list endpoint counts as not found. */
+  const findIn = async (path: string, pred: (o: Obj) => boolean) => {
+    try {
+      return (await target.listAll<Obj>(path)).find(pred);
+    } catch (err) {
+      if (err instanceof MigrateApiError && err.status === 404) return undefined;
+      throw err;
+    }
+  };
+  const adoptedNote = (adopted: boolean, extra?: string) =>
+    [adopted ? 'found on the target after a retry; not posted again' : undefined, extra]
+      .filter(Boolean)
+      .join('; ') || undefined;
   let envVarsCopied = false;
 
   // ---- Actors
@@ -208,7 +246,9 @@ export async function copy(
         if (d[k] !== undefined && d[k] !== null) body[k] = d[k];
       }
       if (Object.keys(defaultRunOptions).length > 0) body.defaultRunOptions = defaultRunOptions;
-      const ref = idOf(await target.post('/v2/acts', body), item.key);
+      const { ref } = await create('/v2/acts', body, item.key, () =>
+        refOf(`/v2/acts/${enc(item.key)}`, item.key)
+      );
       await own('actors', item.key, ref);
       await done('actors', item.key);
       onTarget.set(item.key, ref);
@@ -253,9 +293,17 @@ export async function copy(
         } else if (v.envVars && typeof v.envVars === 'object') {
           body.envVars = v.envVars;
         }
-        await target.post(`/v2/acts/${enc(ids.target)}/versions`, body);
+        const { adopted } = await create(
+          `/v2/acts/${enc(ids.target)}/versions`,
+          body,
+          num,
+          async () =>
+            (await findIn(`/v2/acts/${enc(ids.target)}/versions`, (o) => o.versionNumber === num))
+              ? num
+              : undefined
+        );
         await done('versions', key);
-        record('versions', key, 'created');
+        record('versions', key, 'created', adoptedNote(adopted));
       }
     })
   );
@@ -293,9 +341,11 @@ export async function copy(
         const body: Obj = { actId: onTarget.get(actor), name: item.key };
         if (d.options) body.options = d.options;
         if (input !== undefined) body.input = input;
-        await target.post('/v2/actor-tasks', body);
+        const { adopted } = await create('/v2/actor-tasks', body, item.key, async () =>
+          (await findIn('/v2/actor-tasks', (o) => o.name === item.key)) ? item.key : undefined
+        );
         await done('tasks', item.key);
-        record('tasks', item.label, 'created');
+        record('tasks', item.label, 'created', adoptedNote(adopted));
       })
     );
   } else if (taskRow) {
@@ -322,15 +372,20 @@ export async function copy(
       };
       if (d.timezone) body.timezone = d.timezone;
       if (d.input !== undefined && d.input !== null) body.input = d.input;
-      await target.post('/v2/schedules', body);
+      const { adopted } = await create('/v2/schedules', body, item.key, async () =>
+        (await findIn('/v2/schedules', (o) => o.name === item.key)) ? item.key : undefined
+      );
       await done('schedules', item.key);
       record(
         'schedules',
         item.label,
         'created',
-        actions.length > 1
-          ? `disabled; only the first of ${actions.length} actions was copied`
-          : 'disabled'
+        adoptedNote(
+          adopted,
+          actions.length > 1
+            ? `disabled; only the first of ${actions.length} actions was copied`
+            : 'disabled'
+        )
       );
     })
   );
@@ -370,9 +425,16 @@ export async function copy(
         }
         body.condition = { actorId: onTarget.get(actor) };
       }
-      await target.post('/v2/webhooks', body);
+      const sameHook = (o: Obj) =>
+        o.requestUrl === body.requestUrl &&
+        JSON.stringify([...((o.eventTypes as string[]) ?? [])].sort()) ===
+          JSON.stringify([...((body.eventTypes as string[]) ?? [])].sort()) &&
+        str(((o.condition ?? {}) as Obj).actorId) === str(((body.condition ?? {}) as Obj).actorId);
+      const { adopted } = await create('/v2/webhooks', body, item.id, async () =>
+        (await findIn('/v2/webhooks', sameHook)) ? item.id : undefined
+      );
       await done('webhooks', item.id);
-      record('webhooks', item.label, 'created');
+      record('webhooks', item.label, 'created', adoptedNote(adopted));
     })
   );
   if (hooks.length > 0) {
@@ -388,12 +450,17 @@ export async function copy(
         return;
       }
       let id = owned('datasets', name);
+      const fresh = id === undefined;
       if (id === undefined) {
         if (item.conflict) {
           record('datasets', name, 'skipped', CONFLICT_NOTE);
           return;
         }
-        id = idOf(await target.post(`/v2/datasets?name=${enc(name)}`, {}), name);
+        id = (
+          await create(`/v2/datasets?name=${enc(name)}`, {}, name, () =>
+            refOf(`/v2/datasets/${enc(name)}`, name)
+          )
+        ).ref;
         store.state.datasetOffsets[name] = 0;
         await own('datasets', name, id);
       } else if (!(await lookup(`/v2/datasets/${enc(id)}`))) {
@@ -401,16 +468,26 @@ export async function copy(
         return;
       }
       const targetId = id;
-      const countOnTarget = async () =>
-        numberOf((await lookup(`/v2/datasets/${enc(targetId)}`))?.itemCount);
+      /**
+       * Delivered means readable: the target holds `len` items at [start, start+len).
+       * itemCount is no proof (the core raises it before the items are stored).
+       */
+      const holds = async (start: number, len: number): Promise<boolean> => {
+        try {
+          const got = await target.get(
+            `/v2/datasets/${enc(targetId)}/items?offset=${start}&limit=${len}&format=json`
+          );
+          return Array.isArray(got) && got.length === len;
+        } catch (err) {
+          if (err instanceof MigrateApiError) return false;
+          throw err;
+        }
+      };
       const total = numberOf(data(await source.get(`/v2/datasets/${enc(item.id)}`)).itemCount);
       let offset = has(store.state.datasetOffsets, name) ? store.state.datasetOffsets[name]! : 0;
-      // The target is the truth about what already arrived (a crash can fall
-      // between a page landing and the state write).
-      const there = await countOnTarget();
-      if (there !== undefined && there >= offset && (total === undefined || there <= total)) {
-        offset = there;
-      }
+      // The first page of a resumed run may already be on the target (a crash can
+      // fall between a page landing and the state write): read it back first.
+      let resumed = offset > 0 || !fresh;
       let last = '';
       let pushed = 0;
       for (let pages = 0; ; pages += 1) {
@@ -438,11 +515,24 @@ export async function copy(
         }
         last = text;
         const pageStart = offset;
-        // A 503 can arrive after the page landed: look before sending it again.
-        await target.post(`/v2/datasets/${enc(targetId)}/items`, items, async () => {
-          const n = await countOnTarget();
-          return n !== undefined && n >= pageStart + (items as unknown[]).length;
-        });
+        const len = items.length;
+        const send = () =>
+          target.post(`/v2/datasets/${enc(targetId)}/items`, items, () => holds(pageStart, len));
+        if (resumed && (await holds(pageStart, len))) {
+          // already delivered by an earlier run
+        } else {
+          try {
+            await send();
+          } catch (err) {
+            // A timeout or 5xx can arrive after the page landed: read it back, and
+            // send it again only when it is not there.
+            const unsure =
+              err instanceof MigrateApiError && (err.status === undefined || err.status >= 500);
+            if (!unsure) throw err;
+            if (!(await holds(pageStart, len))) await send();
+          }
+        }
+        resumed = false;
         offset += items.length;
         pushed += items.length;
         store.state.datasetOffsets[name] = offset;
@@ -469,7 +559,11 @@ export async function copy(
           record('keyValueStores', name, 'skipped', CONFLICT_NOTE);
           return;
         }
-        id = idOf(await target.post(`/v2/key-value-stores?name=${enc(name)}`, {}), name);
+        id = (
+          await create(`/v2/key-value-stores?name=${enc(name)}`, {}, name, () =>
+            refOf(`/v2/key-value-stores/${enc(name)}`, name)
+          )
+        ).ref;
         store.state.storeCursors[name] = '';
         await own('keyValueStores', name, id);
       } else if (!(await lookup(`/v2/key-value-stores/${enc(id)}`))) {
