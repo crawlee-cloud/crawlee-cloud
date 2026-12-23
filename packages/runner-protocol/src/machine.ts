@@ -37,6 +37,7 @@ export const DEFAULT_CONFIG: Readonly<ProtocolConfig> = {
   offerTimeoutMs: OFFER_TIMEOUT_MS,
   leaseTtlMs: LEASE_TTL_MS,
   lostGraceMs: DEFAULT_LOST_GRACE_MS,
+  runnerLeaseGraceMs: 900_000,
   unhealthyAfterMs: UNHEALTHY_AFTER_MS,
   offlineAfterMs: OFFLINE_AFTER_MS,
   keySwapWindowMs: KEY_SWAP_WINDOW_MS,
@@ -57,7 +58,7 @@ const POSITIVE_CONFIG = [
   'offlineAfterMs',
   'stopTimeoutMs',
 ] as const;
-const NON_NEGATIVE_CONFIG = ['lostGraceMs', 'keySwapWindowMs'] as const;
+const NON_NEGATIVE_CONFIG = ['lostGraceMs', 'runnerLeaseGraceMs', 'keySwapWindowMs'] as const;
 
 /**
  * An empty state. Unlike `step`, this throws (`RangeError`) on an invalid
@@ -585,12 +586,29 @@ function lostMessage(run: RunRecord): string {
 }
 
 /**
- * When the machine ends a run on its own, the runner's container may still be
- * running: for as long as it could (its lease plus a stop) the run can't be
- * resurrected unless the runner is fenced first.
+ * When the machine ends a life on its own, the runner's container may still be
+ * running: until its lease ends, plus the longest it keeps going without the
+ * API (the runner's lease grace, or our LOST grace if longer), plus a stop, the
+ * run can't be resurrected unless that runner is fenced first.
  */
-function unconfirmedUntil(tx: Tx, endedAt: number): number {
-  return endedAt + tx.config.leaseTtlMs + tx.config.stopTimeoutMs;
+function windowEnd(tx: Tx, leaseEnd: number): number {
+  return (
+    leaseEnd +
+    Math.max(tx.config.lostGraceMs, tx.config.runnerLeaseGraceMs) +
+    tx.config.stopTimeoutMs
+  );
+}
+
+/** Keep a finished run's window open (never shorten it). */
+function holdWindow(run: RunRecord, until: number): void {
+  run.unconfirmedUntil = Math.max(run.unconfirmedUntil ?? 0, until);
+}
+
+/** A run ended before any lease while its runner is out of reach: it may still start it. */
+function runnerUnreachable(tx: Tx, runnerId: string | null): boolean {
+  if (runnerId === null) return false;
+  const r = tx.runner(runnerId);
+  return !r || r.connectionId === null || r.offline;
 }
 
 function expireGrace(tx: Tx, run: RunRecord): void {
@@ -602,7 +620,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
       statusMessage: `Run aborted: ${run.unrecoverable}`,
       at: lost.graceEndsAt,
     });
-    run.unconfirmedUntil = unconfirmedUntil(tx, lost.graceEndsAt);
+    holdWindow(run, windowEnd(tx, lost.at));
     return;
   }
   tx.finalize(run, 'FAILED', {
@@ -611,7 +629,7 @@ function expireGrace(tx: Tx, run: RunRecord): void {
     statusMessage: lostMessage(run),
     at: lost.graceEndsAt,
   });
-  run.unconfirmedUntil = unconfirmedUntil(tx, lost.graceEndsAt);
+  holdWindow(run, windowEnd(tx, lost.at));
   if (run.attempt < run.maxRetriesOnLost) {
     run.retryPending = true;
     tx.freshRetries.add(run.id);
@@ -654,7 +672,7 @@ function settleRun(tx: Tx, id: string): void {
           reason: endedAt === run.stopDeadlineAt ? 'stop_timeout' : 'lease_expired',
           at: endedAt,
         });
-        stopping.unconfirmedUntil = unconfirmedUntil(tx, endedAt);
+        holdWindow(stopping, windowEnd(tx, endedAt));
         continue;
       }
     }
@@ -785,9 +803,10 @@ function checkClaim(
     return kill('not_lease_holder', `runner ${runnerId} does not hold run ${runId}`);
   }
   if (isTerminal(run.status)) {
-    // The old runner is told to kill its container: the machine's own ending
-    // of this life no longer waits on it.
-    if (run.unconfirmedUntil != null) tx.mutRun(runId).unconfirmedUntil = null;
+    // The kill needs time to take effect: it extends the window, never closes it
+    // (a final status for the epoch closes it, see onRunStatus).
+    if (run.unconfirmedUntil != null)
+      holdWindow(tx.mutRun(runId), tx.now + tx.config.stopTimeoutMs);
     return kill('run_terminal', `run ${runId} is ${run.status}`);
   }
   return { ok: true, run };
@@ -897,6 +916,10 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
   const current = tx.run(m.runId);
   if (!current) {
     // Pruned: the host knows the run's epoch, the machine does not.
+    if (m.retryOf === m.runId)
+      return reject('invalid_message', `run ${m.runId} can't be a retry of itself`, {
+        runId: m.runId,
+      });
     if (m.minEpoch === undefined || m.minLife === undefined)
       return reject(
         'invalid_message',
@@ -954,13 +977,21 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
     );
   }
   if (current.retryRunId !== null) {
-    const retry = tx.run(current.retryRunId);
-    if (retry && !isTerminal(retry.status)) {
-      return reject(
-        'retry_exists',
-        `run ${m.runId} has a retry run ${current.retryRunId} that is not finished`,
-        { runId: m.runId }
-      );
+    // Walk the chain: the retry may itself have been lost and retried.
+    const seen = new Set<string>([m.runId]);
+    let next: string | null = current.retryRunId;
+    for (let step = 0; next !== null && step < 64 && !seen.has(next); step++) {
+      seen.add(next);
+      const retry = tx.run(next);
+      if (!retry) break;
+      if (!isTerminal(retry.status) || retry.retryPending) {
+        return reject(
+          'retry_exists',
+          `run ${m.runId} has a retry run ${next} that is not finished or still has a retry pending`,
+          { runId: m.runId }
+        );
+      }
+      next = retry.retryRunId;
     }
   }
   if (current.unconfirmedUntil != null && tx.now < current.unconfirmedUntil) {
@@ -1012,15 +1043,18 @@ function onAbort(tx: Tx, runId: string): Outcome {
     case 'QUEUED':
       tx.finalize(run, 'ABORTED', { leaseEnd: tx.now, reason: 'aborted' });
       return {};
-    case 'LEASED':
+    case 'LEASED': {
       tx.sendToRunner(run.runnerId, {
         type: 'lease_revoked',
         runId,
         epoch: run.epoch,
         reason: 'aborted',
       });
+      const unreachable = runnerUnreachable(tx, run.runnerId);
       tx.finalize(run, 'ABORTED', { leaseEnd: tx.now, reason: 'aborted' });
+      if (unreachable) holdWindow(run, windowEnd(tx, tx.now));
       return {};
+    }
     case 'STARTING':
     case 'RUNNING':
       beginStop(tx, run, 'ABORTING', tx.now);
@@ -1029,15 +1063,18 @@ function onAbort(tx: Tx, runId: string): Outcome {
     case 'ABORTING':
     case 'TIMING_OUT':
       return {}; // already stopping; idempotent
-    case 'LOST':
+    case 'LOST': {
       tx.sendToRunner(run.runnerId, {
         type: 'lease_revoked',
         runId,
         epoch: run.epoch,
         reason: 'aborted',
       });
-      tx.finalize(run, 'ABORTED', { leaseEnd: run.lost!.at, reason: 'aborted' });
+      const lostAt = run.lost!.at;
+      tx.finalize(run, 'ABORTED', { leaseEnd: lostAt, reason: 'aborted' });
+      holdWindow(run, windowEnd(tx, lostAt));
       return {};
+    }
     default:
       return reject('illegal_transition', `run ${runId} is ${run.status} and can't be aborted`, {
         runId,
@@ -1172,11 +1209,13 @@ function onMarkUnrecoverable(tx: Tx, runId: string, reason: string): Outcome {
         reason: 'unrecoverable',
       });
     }
+    const unreachable = m.status === 'LEASED' && runnerUnreachable(tx, m.runnerId);
     tx.finalize(m, 'ABORTED', {
       leaseEnd: tx.now,
       reason: 'unrecoverable',
       statusMessage: `Run aborted: ${reason}`,
     });
+    if (unreachable) holdWindow(m, windowEnd(tx, tx.now));
   }
   return {};
 }
@@ -1330,6 +1369,17 @@ function onRunStatus(tx: Tx, m: Extract<Message, { type: 'runner.run_status' }>)
       message: { type: 'ack', runId: m.runId, seq: m.seq },
     });
     return { duplicate: true };
+  }
+  if (
+    known &&
+    isTerminal(known.status) &&
+    known.unconfirmedUntil != null &&
+    known.epoch === m.epoch &&
+    known.runnerId === m.runnerId &&
+    m.status !== 'RUNNING'
+  ) {
+    // The old runner says its container ended: nothing of that life still runs.
+    tx.mutRun(m.runId).unconfirmedUntil = null;
   }
   const claim = checkClaim(tx, m.runnerId, m.connectionId, m.runId, m.epoch);
   if (!claim.ok) return claim.outcome;
@@ -1565,6 +1615,8 @@ function handle(tx: Tx, m: Message): Outcome {
           isTerminal(run.status) &&
           run.finishedAt !== null &&
           run.finishedAt < m.finishedBefore &&
+          // The old container may still run: keep the run to refuse a resurrect.
+          (run.unconfirmedUntil == null || run.unconfirmedUntil <= tx.now) &&
           // Never a retry this very step asked for: its effect is still unapplied.
           !tx.freshRetries.has(run.id) &&
           (!run.retryPending || m.includePendingRetries === true)

@@ -441,7 +441,8 @@ describe('runner-side guards', () => {
 
 describe('host.prune_runs', () => {
   it('drops finished runs before the cutoff, keeps live runs and pending retries', () => {
-    const s = new Sim();
+    // A short window, so the lost run's resurrect hold is over by the prune.
+    const s = new Sim({ runnerLeaseGraceMs: 0, stopTimeoutMs: 1_000 });
     s.enroll('r1', { slots: 4 });
     const e = s.startRun('done', 'r1');
     s.report('done', 'r1', e, 2, 'SUCCEEDED');
@@ -453,6 +454,8 @@ describe('host.prune_runs', () => {
       s.metrics('r1', [{ runId: 'live', epoch: s.run('live').epoch }]);
     }
     expect(s.run('lost')).toMatchObject({ status: 'FAILED', retryPending: true });
+    s.advance(1_000);
+    s.metrics('r1', [{ runId: 'live', epoch: s.run('live').epoch }]);
     s.send({ type: 'host.prune_runs', finishedBefore: s.now + 1 });
     expect(
       listRuns(s.state)

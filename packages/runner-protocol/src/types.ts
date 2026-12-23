@@ -40,6 +40,12 @@ export interface ProtocolConfig {
   offerTimeoutMs: number;
   leaseTtlMs: number;
   lostGraceMs: number;
+  /**
+   * How long past its lease a runner may keep a container running without hearing
+   * from the API. Must be at least the runner's RUNNER_LEASE_GRACE_SECS: it sets how
+   * long a resurrect is held back after the machine ends a life on its own.
+   */
+  runnerLeaseGraceMs: number;
   unhealthyAfterMs: number;
   offlineAfterMs: number;
   keySwapWindowMs: number;
