@@ -65,8 +65,8 @@ async function api(): Promise<Api> {
   return a;
 }
 
-async function shim(a: Api, o: Partial<ShimOptions> = {}, token = 'T') {
-  const s = new ApiShim({ host: '127.0.0.1', upstream: a.url, token, ...o });
+async function shim(a: Api, o: Partial<ShimOptions> = {}, _id = 'T') {
+  const s = new ApiShim({ host: '127.0.0.1', upstream: a.url, ...o });
   shims.push(s);
   const addr = await s.start();
   s.allowSubnet('127.0.0.0/8', []);
@@ -336,4 +336,65 @@ describe('shim: redirects', () => {
     const r = await fetch(`${base}/v2/a?token=T`, { redirect: 'manual' });
     expect(r.headers.get('location')).toBe('/v2/next');
   });
+});
+
+describe('shim: fix round', () => {
+  // I2: whatever the decompress stage fails with is the container's error, not the API's
+  it('a truncated brotli body is 400 and is not counted as an upstream failure', async () => {
+    const a = await api();
+    const { s, port } = await shim(a);
+    const whole = brotliCompressSync(Buffer.alloc(1 << 20, 'abcdefgh'));
+    const body = whole.subarray(0, Math.floor(whole.length / 2));
+    const head = `POST /v2/a HTTP/1.1\r\nHost: x\r\nContent-Encoding: br\r\nContent-Length: ${body.length}\r\n\r\n`;
+    const out = await raw(port, Buffer.concat([Buffer.from(head), body]) as unknown as string, 400);
+    expect(status(out)).toBe(400);
+    expect(out).toContain('bad_request');
+    expect(s.stats.failed).toBe(0);
+  });
+
+  // I4: a body held back by a slow upstream is not a stalled container
+  it('a slow-reading upstream does not trip the body idle timer while the container is still sending', async () => {
+    const got: number[] = [];
+    const server = createServer((req, res) => {
+      // reads nothing for longer than the idle timer, then everything
+      setTimeout(() => {
+        let n = 0;
+        req.on('data', (c: Buffer) => (n += c.length));
+        req.on('end', () => {
+          got.push(n);
+          res.end('ok');
+        });
+      }, 700);
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    servers.push(server);
+    const a = await api();
+    a.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const { port } = await shim(a, { bodyIdleMs: 300 });
+    const total = 48 << 20;
+    const out = await new Promise<string>((resolve) => {
+      const c = net.connect(port, '127.0.0.1');
+      socks.push(c);
+      let o = '';
+      c.on('data', (d: Buffer) => {
+        o += d.toString();
+        if (/\r\n\r\n(ok)?$/.test(o) && status(o) === 408) resolve(o);
+        if (o.endsWith('ok')) resolve(o);
+      });
+      c.on('error', () => resolve(o));
+      c.on('close', () => resolve(o));
+      c.write(`POST /v2/a HTTP/1.1\r\nHost: x\r\nContent-Length: ${total}\r\n\r\n`);
+      const chunk = Buffer.alloc(1 << 20, 1);
+      let sent = 0;
+      const pump = () => {
+        while (sent < total) {
+          sent += chunk.length;
+          if (!c.write(chunk)) return void c.once('drain', pump);
+        }
+      };
+      pump();
+    });
+    expect(status(out)).toBe(200);
+    expect(got).toEqual([total]);
+  }, 20_000);
 });

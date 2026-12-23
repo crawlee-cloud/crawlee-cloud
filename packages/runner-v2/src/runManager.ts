@@ -568,17 +568,18 @@ export class RunManager {
             run.shim = await this.shims.restore(this.runLabels(run), c);
           } catch (e) {
             const why = e instanceof ProxySetupError ? e.message : 'unexpected error';
-            this.log(`run ${runId}: could not restore the API shim: ${why}`);
-            return this.finishFailed(
-              run,
-              `the runner restarted and could not restore the run's API shim (${why})`
+            // never a reason to fail the run: its API calls fail until it ends, the Actor itself keeps running
+            this.log(
+              `run ${runId}: could not restore the API shim: ${why}; the run keeps running without it`
             );
           }
-          if (run.revoked || !run.active) {
-            await run.shim.shim.close().catch(() => {});
-            return;
+          if (run.shim) {
+            if (run.revoked || !run.active) {
+              await run.shim.shim.close().catch(() => {});
+              return;
+            }
+            this.log(`run ${runId}: API shim restored`);
           }
-          this.log(`run ${runId}: API shim restored`);
         }
         if (c.running && proxyMode) {
           try {
@@ -770,8 +771,6 @@ export class RunManager {
           .open(
             `ccrun-${runId}-${epoch}-api`,
             this.runLabels(run),
-            token as string,
-            spec.env.APIFY_API_BASE_URL,
             run.proxy?.networkId ?? null,
             (h) => (run.shim = h)
           )

@@ -15,6 +15,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { isIPv4 } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
 import {
   DEFAULT_APIFY_PROXY_HOST,
@@ -211,14 +212,22 @@ export class RunProxies {
     return this.joined(networkId);
   }
 
-  /** Where the runner can bind on an existing run network (joined already, or joined now in container mode). */
-  async joined(networkId: string): Promise<RunNetwork> {
+  /**
+   * Where the runner can bind on an existing run network (joined already, or joined now in container mode). When it
+   * joins now and `preferIp` is given, it asks for that address first (a restarted runner keeps what its run was
+   * told) and takes any other when it is not free.
+   */
+  async joined(networkId: string, preferIp?: string): Promise<RunNetwork> {
     const selfId = await this.selfId();
     let net = await this.docker.inspectNetwork(networkId).catch(() => null);
     if (selfId && !net?.containers[selfId]) {
-      await this.docker.connectNetwork(networkId, selfId).catch(() => {
-        throw new ProxySetupError("could not join the runner to the run's network");
-      });
+      const again = () =>
+        this.docker.connectNetwork(networkId, selfId).catch(() => {
+          throw new ProxySetupError("could not join the runner to the run's network");
+        });
+      if (preferIp && isIPv4(preferIp))
+        await this.docker.connectNetwork(networkId, selfId, preferIp).catch(again);
+      else await again();
       net = await this.docker.inspectNetwork(networkId).catch(() => null);
     }
     const host = selfId ? net?.containers[selfId] : net?.gateway;

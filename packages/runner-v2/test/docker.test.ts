@@ -278,6 +278,11 @@ it('creates an internal network, reads its subnet and members, and tolerates a r
     containers: { c1: '172.22.0.3' },
   });
   expect(await d.inspectNetwork('gone')).toBeNull();
+  await d.connectNetwork('net1', 'c1', '172.22.0.9');
+  expect(JSON.parse(seen.at(-1)?.body ?? '{}')).toEqual({
+    Container: 'c1',
+    EndpointConfig: { IPAMConfig: { IPv4Address: '172.22.0.9' } },
+  });
   await d.disconnectNetwork('net1', 'c1');
   expect(JSON.parse(seen.at(-1)?.body ?? '{}')).toEqual({ Container: 'c1', Force: true });
   await expect(d.disconnectNetwork('net2', 'c1')).rejects.toThrow(/boom/);

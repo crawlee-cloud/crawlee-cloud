@@ -70,7 +70,6 @@ async function startShim(
   const shim = new ApiShim({
     host: '127.0.0.1',
     upstream: api.url,
-    token: TOKEN,
     ...o,
   });
   shims.push(shim);
@@ -138,13 +137,14 @@ describe('API shim: forwarding', () => {
 
   it('a body that is not valid brotli gets 400 and nothing is forwarded as the full request', async () => {
     const api = await fakeApi();
-    const { base } = await startShim(api);
+    const { shim, base } = await startShim(api);
     const r = await fetch(`${base}/v2/datasets/d/items`, {
       method: 'POST',
       headers: { ...auth, 'content-encoding': 'br' },
       body: 'this is not brotli at all',
-    }).catch(() => null);
-    expect(r === null || r.status === 400 || r.status === 502).toBe(true);
+    });
+    expect(r.status).toBe(400);
+    expect(shim.stats.failed).toBe(0);
   });
 
   it('strips hop-by-hop headers (and those named by Connection) but keeps the rest', async () => {
@@ -241,21 +241,21 @@ describe('API shim: forwarding', () => {
 });
 
 describe('API shim: who may use it', () => {
+  // I3: the shim does not judge tokens; the API does. Cookies, framing and limits apply the same.
   it.each([
     ['no token', {}],
     ['another run token', { authorization: 'Bearer cpr_run_two' }],
-    [
-      'a token that is a prefix of the right one',
-      { authorization: `Bearer ${TOKEN.slice(0, -1)}` },
-    ],
-    ['the right token with more after it', { authorization: `Bearer ${TOKEN}x` }],
-    ['Basic auth', { authorization: `Basic ${TOKEN}` }],
-  ])('%s: 403 and nothing is forwarded', async (_n, headers) => {
+    ['Basic auth', { authorization: 'Basic abc' }],
+  ])('%s: forwarded as sent, for the API to authenticate', async (_n, headers) => {
     const api = await fakeApi();
     const { base } = await startShim(api);
-    const r = await fetch(`${base}/v2/users/me`, { headers });
-    expect(r.status).toBe(403);
-    expect(api.seen).toEqual([]);
+    const r = await fetch(`${base}/v2/users/me`, { headers: { ...headers, cookie: 'a=1' } });
+    expect(r.status).toBe(200);
+    expect(api.seen).toHaveLength(1);
+    expect(api.seen[0]?.headers.authorization).toBe(
+      (headers as { authorization?: string }).authorization
+    );
+    expect(api.seen[0]?.headers.cookie).toBeUndefined();
   });
 
   it('the token may also come as ?token=, and is forwarded as sent', async () => {
@@ -266,11 +266,15 @@ describe('API shim: who may use it', () => {
     expect(api.seen[0]?.url).toBe(`/v2/users/me?token=${TOKEN}`);
   });
 
-  it('a wrong token in the query is refused even with the right header', async () => {
+  it('a request with another token still gets the framing rule: a body on GET is 400', async () => {
     const api = await fakeApi();
     const { base } = await startShim(api);
-    const r = await fetch(`${base}/v2/users/me?token=cpr_run_two`, { headers: auth });
-    expect(r.status).toBe(403);
+    const r = await fetch(`${base}/v2/users/me`, {
+      method: 'DELETE',
+      body: 'x',
+      headers: { authorization: 'Bearer cpr_run_two' },
+    });
+    expect(r.status).toBe(400);
     expect(api.seen).toEqual([]);
   });
 
@@ -286,7 +290,7 @@ describe('API shim: who may use it', () => {
 
   it('serves nobody until a client set is given', async () => {
     const api = await fakeApi();
-    const shim = new ApiShim({ host: '127.0.0.1', upstream: api.url, token: TOKEN });
+    const shim = new ApiShim({ host: '127.0.0.1', upstream: api.url });
     shims.push(shim);
     const a = await shim.start();
     await expect(
@@ -421,16 +425,6 @@ describe('API shim: interceptors and lifetime', () => {
     expect(b.status).toBe(200);
     expect(api.seen).toHaveLength(1);
     expect(calls).toEqual(['POST /v2/datasets/d/items', 'GET /v2/users/me']);
-  });
-
-  it('an interceptor is never asked about an unauthorised request', async () => {
-    const api = await fakeApi();
-    let asked = 0;
-    const { base } = await startShim(api, {
-      interceptors: [{ beforeForward: () => (asked++, undefined) }],
-    });
-    expect((await fetch(`${base}/v2/users/me`)).status).toBe(403);
-    expect(asked).toBe(0);
   });
 
   it('close() refuses new connections, drops open ones, and can be called twice', async () => {

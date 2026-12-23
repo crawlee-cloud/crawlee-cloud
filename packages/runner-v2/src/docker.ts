@@ -95,7 +95,8 @@ export interface DockerEngine {
   inspectNetwork(idOrName: string): Promise<NetworkInfo | null>;
   /** Ids of the networks carrying every given label. */
   listNetworks(labels: Record<string, string>): Promise<string[]>;
-  connectNetwork(network: string, container: string): Promise<void>;
+  /** `ipv4`: the address to take on the network (the call fails when it is not free). */
+  connectNetwork(network: string, container: string, ipv4?: string): Promise<void>;
   /** Forced; a container or network that is gone, or not connected, is not an error. */
   disconnectNetwork(network: string, container: string): Promise<void>;
   /** A network that is gone is not an error. */
@@ -489,9 +490,10 @@ export class SocketDocker implements DockerEngine {
     return (JSON.parse(r.body.toString()) as Array<{ Id: string }>).map((n) => n.Id);
   }
 
-  async connectNetwork(network: string, container: string): Promise<void> {
+  async connectNetwork(network: string, container: string, ipv4?: string): Promise<void> {
     await this.ok('POST', `/networks/${encodeURIComponent(network)}/connect`, {
       Container: container,
+      ...(ipv4 ? { EndpointConfig: { IPAMConfig: { IPv4Address: ipv4 } } } : {}),
     });
   }
 

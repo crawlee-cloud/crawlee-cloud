@@ -2017,9 +2017,13 @@ const shimmed = (o: ShimOptions) => {
 const shimClosed = (s: ApiShim) => (s as unknown as { closed: boolean }).closed;
 const shimAllowed = (s: ApiShim) =>
   [...((s as unknown as { allowed: Set<string> | null }).allowed ?? [])].sort();
-const makeS = (c = cfg({ RUNNER_API_SHIM: '1' }), inContainer = false) =>
+const makeS = (
+  c = cfg({ RUNNER_API_SHIM: '1' }),
+  inContainer = false,
+  log: (m: string) => void = () => {}
+) =>
   new RunManager(c, id, docker, (m) => sent.push(m), {
-    log: () => {},
+    log,
     timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
     fetch: () => Promise.resolve(new Response(null, { status: 200 })),
     proxyGateway: gw,
@@ -2060,18 +2064,17 @@ describe('RunManager: the API shim', () => {
     const port = s.address?.port;
     const env = envOf(docker.first);
     expect(env.APIFY_API_BASE_URL).toBe(`http://${net?.gateway}:${port}`);
-    expect(env.APIFY_API_PUBLIC_BASE_URL).toBe(env.APIFY_API_BASE_URL);
     expect(env.APIFY_TOKEN).toBe('tok');
     expect(env.OTHER).toBe('x');
     expect(labelsOf(docker.first)[LABEL_SHIM]).toBe('1');
-    expect(o.token).toBe('tok');
     expect(o.upstream).toBe('http://127.0.0.1:9');
     expect([...(net?.members.keys() ?? [])]).toContain(docker.first);
     const ip = net?.members.get(docker.first);
     expect(shimAllowed(s)).toEqual([ip]);
   });
 
-  it("the spec's own API base URL is never the upstream, and its path is kept", async () => {
+  // I5: the shim forwards to the enrolled origin root; a path on the spec's URL is not carried over
+  it("the spec's own API base URL is never the upstream, and its path is dropped", async () => {
     const rm = makeS();
     await startRun(
       rm,
@@ -2079,8 +2082,25 @@ describe('RunManager: the API shim', () => {
     );
     expect(shims[0].o.upstream).toBe('http://127.0.0.1:9');
     const env = envOf(docker.first);
-    expect(env.APIFY_API_BASE_URL).toMatch(/^http:\/\/[\d.]+:\d+\/prefix$/);
+    expect(env.APIFY_API_BASE_URL).toMatch(/^http:\/\/[\d.]+:\d+$/);
     expect(env.APIFY_API_BASE_URL).not.toContain('evil');
+  });
+
+  // I1: only APIFY_API_BASE_URL is pointed at the shim; the public base URL stays as the spec gave it
+  it('APIFY_API_PUBLIC_BASE_URL is left as the spec gave it (or absent)', async () => {
+    const rm = makeS();
+    await startRun(
+      rm,
+      spec({ env: { APIFY_TOKEN: 'tok', APIFY_API_PUBLIC_BASE_URL: 'https://public.example/x' } })
+    );
+    expect(envOf(docker.first).APIFY_API_PUBLIC_BASE_URL).toBe('https://public.example/x');
+    expect(envOf(docker.first).APIFY_API_BASE_URL).toMatch(/^http:\/\/[\d.]+:\d+$/);
+  });
+
+  it('without a public base URL in the spec there is none in the container', async () => {
+    const rm = makeS();
+    await startRun(rm, spec({ env: { APIFY_TOKEN: 'tok' } }));
+    expect(envOf(docker.first)).not.toHaveProperty('APIFY_API_PUBLIC_BASE_URL');
   });
 
   it('the access headers go to the shim, which sends them to the enrolled origin only', async () => {
@@ -2252,9 +2272,75 @@ describe('RunManager: the API shim', () => {
     expect(await rm2.recover()).toBe(1);
     await until(() => shims.length === 1);
     expect(shims[0].o.port).toBe(port);
-    expect(shims[0].o.token).toBe('tok');
     await until(() => shimAllowed(shims[0].s).length === 1);
     docker.finish(docker.first, 0);
     await until(() => shimClosed(shims[0].s));
+  });
+
+  // I6: a runner restart never fails a run because of its shim
+  describe('after a runner restart', () => {
+    const selfCfg = () => cfg({ RUNNER_API_SHIM: '1', RUNNER_SELF_CONTAINER: 'runner' });
+    const restart = async (rm: RunManager, first: { s: ApiShim }) => {
+      rm.dispose();
+      await first.s.close();
+      shims = [];
+    };
+
+    it('a shim that cannot be restored is logged and the run stays running (it is not failed)', async () => {
+      const rm = makeS();
+      await startRun(rm);
+      await restart(rm, shims[0]);
+      docker.networks.clear();
+      const logs: string[] = [];
+      const rm2 = makeS(cfg({ RUNNER_API_SHIM: '1' }), false, (m) => logs.push(m));
+      expect(await rm2.recover()).toBe(1);
+      await until(() => logs.some((l) => l.includes('could not restore the API shim')));
+      await new Promise((r) => setTimeout(r, 100));
+      expect(statuses()).not.toContain('FAILED');
+      docker.finish(docker.first, 0);
+      await until(() => statuses().includes('SUCCEEDED'));
+    });
+
+    it('the runner has another address now and the old one is free: it joins with the old one, the shim comes back at the same address', async () => {
+      docker.external.set('self1', { name: 'runner' });
+      const rm = makeS(selfCfg(), true);
+      await startRun(rm);
+      const [net] = [...docker.networks.values()];
+      const oldIp = net?.members.get('self1');
+      expect(oldIp).toBeTruthy();
+      const port = shims[0].s.address?.port;
+      await restart(rm, shims[0]);
+      // the runner's container was replaced: it is not on the network any more
+      net?.members.delete('self1');
+      const rm2 = makeS(selfCfg(), true);
+      expect(await rm2.recover()).toBe(1);
+      await until(() => shims.length === 1);
+      expect(shims[0].o.host).toBe(oldIp);
+      expect(shims[0].o.port).toBe(port);
+      expect(net?.members.get('self1')).toBe(oldIp);
+      expect(statuses()).not.toContain('FAILED');
+      docker.finish(docker.first, 0);
+      await until(() => statuses().includes('SUCCEEDED'));
+    });
+
+    it('the old address is taken by another endpoint: logged, the run keeps running, its shim is not restored', async () => {
+      docker.external.set('self1', { name: 'runner' });
+      const rm = makeS(selfCfg(), true);
+      await startRun(rm);
+      const [net] = [...docker.networks.values()];
+      const oldIp = net?.members.get('self1') ?? '';
+      await restart(rm, shims[0]);
+      net?.members.delete('self1');
+      net?.members.set('stranger', oldIp);
+      const logs: string[] = [];
+      const rm2 = makeS(selfCfg(), true, (m) => logs.push(m));
+      expect(await rm2.recover()).toBe(1);
+      await until(() => logs.some((l) => l.includes('could not restore the API shim')));
+      await new Promise((r) => setTimeout(r, 100));
+      expect(shims).toEqual([]);
+      expect(statuses()).not.toContain('FAILED');
+      docker.finish(docker.first, 0);
+      await until(() => statuses().includes('SUCCEEDED'));
+    });
   });
 });

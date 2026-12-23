@@ -213,7 +213,10 @@ export function forward(
       }
     );
     up.on('timeout', () => up.destroy(new Error('timeout')));
+    // set when the decompress or limit stage was the first to fail: that is the container's error, not the API's
+    let stageFailed = false;
     up.on('error', () => {
+      if (stageFailed) return end();
       o.onFailure?.();
       fail(res, 502, 'bad_gateway', 'the API could not be reached');
       end();
@@ -239,25 +242,41 @@ export function forward(
       idle.unref();
     };
     if (!req.complete) {
+      // the timer measures the container being slow: it is paused while the pipe holds the body back (the API is
+      // slow to drain) and re-armed when the body flows again
       arm();
       req.on('data', arm);
+      req.on('pause', () => clearTimeout(idle));
+      req.on('resume', () => {
+        if (!req.complete) arm();
+      });
       req.once('end', () => clearTimeout(idle));
     }
     res.once('close', () => clearTimeout(idle));
     const source: Readable = req;
-    const stages: Array<Readable | Transform | http.ClientRequest> = decoding
-      ? [source, createBrotliDecompress(), limit(o.maxDecodedBytes ?? MAX_DECODED_BYTES), up]
-      : [source, up];
+    let first: 'source' | 'stage' | 'up' | undefined;
+    const note = (who: 'source' | 'stage' | 'up') => () => {
+      first ??= who;
+      if (who === 'stage') stageFailed = true;
+    };
+    source.once('error', note('source'));
+    up.once('error', note('up'));
+    const decoder = decoding ? createBrotliDecompress() : undefined;
+    const limiter = decoding ? limit(o.maxDecodedBytes ?? MAX_DECODED_BYTES) : undefined;
+    decoder?.once('error', note('stage'));
+    limiter?.once('error', note('stage'));
+    const stages: Array<Readable | Transform | http.ClientRequest> =
+      decoder && limiter ? [source, decoder, limiter, up] : [source, up];
     pipeline(stages as [Readable, ...Transform[], http.ClientRequest], (e) => {
       if (!e) return;
-      // a body that cannot be decoded is the container's error; any other is the leg's
-      if (!res.headersSent && decoding && e.code === 'ERR_DECODED_TOO_LARGE') {
+      // any failure of the decode or limit stage is the container's (a body that cannot be decoded, or is too
+      // large); a failure of the container's own stream or of the API leg is the leg's
+      if (first === 'stage' && !res.headersSent) {
         up.destroy();
         res.setHeader('connection', 'close');
-        fail(res, 413, 'payload_too_large', 'the decoded request body is too large');
-      } else if (!res.headersSent && decoding && e.code?.startsWith('ERR_BROTLI')) {
-        up.destroy();
-        fail(res, 400, 'bad_request', 'the request body is not valid brotli');
+        if (e.code === 'ERR_DECODED_TOO_LARGE')
+          fail(res, 413, 'payload_too_large', 'the decoded request body is too large');
+        else fail(res, 400, 'bad_request', 'the request body is not valid brotli');
       } else if (!res.headersSent) {
         o.onFailure?.();
         fail(res, 502, 'bad_gateway', 'the request could not be forwarded');

@@ -99,7 +99,7 @@ const made = [];
 let h = null;
 const result = {};
 try {
-  h = await shims.open('rv2it-api-' + P + '-' + process.env.MODE, labels, TOKEN, undefined, null, () => {});
+  h = await shims.open('rv2it-api-' + P + '-' + process.env.MODE, labels, null, () => {});
   const req = (name, env) => ({ name: name + '-' + P, image: IMG, env, labels, memoryMb: 256, pidsLimit: 128,
     networkMode: 'bridge', mounts: [] });
   const sdk = {
@@ -244,7 +244,7 @@ describe.skipIf(!enabled)('API shim against a real daemon', () => {
 
   const check = (r: Result) => {
     expect(r.error).toBeUndefined();
-    expect(Object.keys(r.env).sort()).toEqual(['APIFY_API_BASE_URL', 'APIFY_API_PUBLIC_BASE_URL']);
+    expect(Object.keys(r.env).sort()).toEqual(['APIFY_API_BASE_URL']);
     // the SDK program ran to the end through the shim: its input came back, its writes reached the API
     expect(r.actor.noOutput).toBeUndefined();
     expect(r.actor.code).toBe(0);

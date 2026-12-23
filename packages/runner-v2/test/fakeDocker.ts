@@ -247,8 +247,8 @@ export class FakeDocker implements DockerEngine {
     );
   }
 
-  connectNetwork(network: string, container: string): Promise<void> {
-    this.log(`connectNetwork ${network} ${container}`);
+  connectNetwork(network: string, container: string, ipv4?: string): Promise<void> {
+    this.log(`connectNetwork ${network} ${container}${ipv4 ? ` ${ipv4}` : ''}`);
     const n = this.net(network);
     if (!n) return Promise.reject(new Error(`404 no such network ${network}`));
     const c = this.containers.get(container);
@@ -256,7 +256,9 @@ export class FakeDocker implements DockerEngine {
     if (!c && !ext) return Promise.reject(new Error(`404 no such container ${container}`));
     const id = c?.id ?? ext;
     if (n.members.has(id)) return Promise.reject(new Error('403 endpoint already exists'));
-    n.members.set(id, !c || c.running ? this.addr(n) : '');
+    if (ipv4 && [...n.members.values()].includes(ipv4))
+      return Promise.reject(new Error('403 Address already in use'));
+    n.members.set(id, !c || c.running ? (ipv4 ?? this.addr(n)) : '');
     return Promise.resolve();
   }
 

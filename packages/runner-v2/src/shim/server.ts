@@ -3,14 +3,13 @@
  * to the API origin this runner enrolled with. Version 1 changes nothing on the way (see `forward.ts`); later
  * features hook in through `ShimInterceptor`s.
  *
- *  - Who: a request is served only from an allowed source address (the run's container, see `RunShims`) and only
- *    with the run's own token, as `Authorization: Bearer <token>` or `?token=<token>` (compared in constant time).
- *    Anything else gets 403 and nothing is forwarded; an interceptor is never asked about it.
+ *  - Who: a connection is served only from an allowed source address (the run's container, see `RunShims`); any
+ *    other is closed before a byte is read. Tokens are not judged here: a request with another token, or none, is
+ *    forwarded as it is and the API authenticates it (cookies, framing and limits apply to it the same).
  *  - Where to: always `upstream`, the enrolled origin. The request line only contributes a path and a query: a
  *    request naming another host is refused.
  *  - Errors carry fixed texts: they reach the container, so they never hold an address or a credential.
  */
-import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import type { Duplex, Readable } from 'node:stream';
@@ -42,8 +41,6 @@ export interface ShimOptions {
   port?: number;
   /** The enrolled API origin (`https://api.example.com`), never taken from a request or a job spec. */
   upstream: string;
-  /** The run's token. */
-  token: string;
   /** Added to every upstream request (Cloudflare Access service-token headers), replacing the container's own. */
   extraHeaders?: Record<string, string>;
   interceptors?: ShimInterceptor[];
@@ -60,8 +57,6 @@ const MAX_IN_FLIGHT = 32;
 /** The longest a whole request (headers and body) may take to arrive. */
 const REQUEST_TIMEOUT_MS = 15 * 60_000;
 
-const sha = (s: string) => createHash('sha256').update(s).digest();
-
 /** The text of an error answer; no address, no credential. */
 export function errorBody(type: string, message: string): string {
   return JSON.stringify({ error: { type, message } });
@@ -70,7 +65,6 @@ export function errorBody(type: string, message: string): string {
 export class ApiShim {
   private readonly server: http.Server;
   private readonly sockets = new Set<Duplex>();
-  private readonly tokenDigest: Buffer;
   private allowed: Set<string> | null = null;
   private allowedNet: { list: net.BlockList; except: Set<string> } | null = null;
   private closed = false;
@@ -78,10 +72,9 @@ export class ApiShim {
   /** The shim's own connections to the API: no other run's request can ride on them. */
   private readonly agent: http.Agent;
   private inFlight = 0;
-  readonly stats = { requests: 0, forbidden: 0, dropped: 0, failed: 0 };
+  readonly stats = { requests: 0, dropped: 0, failed: 0 };
 
   constructor(private readonly o: ShimOptions) {
-    this.tokenDigest = sha(o.token);
     const agentOptions = { keepAlive: true, maxSockets: 16 };
     this.agent =
       new URL(o.upstream).protocol === 'https:'
@@ -177,25 +170,7 @@ export class ApiShim {
     this.agent.destroy();
     await new Promise<void>((r) => (this.server.listening ? this.server.close(() => r()) : r()));
     const s = this.stats;
-    this.o.log?.(
-      `API shim closed: requests=${s.requests} forbidden=${s.forbidden} dropped=${s.dropped} failed=${s.failed}`
-    );
-  }
-
-  /** True when the request carries the run's token (header or query), and nothing else is claimed. */
-  private authorised(req: http.IncomingMessage, query: URLSearchParams): boolean {
-    const given: string[] = [];
-    const h = req.headers.authorization;
-    if (h !== undefined) {
-      const m = /^Bearer (\S+)$/i.exec(h);
-      if (!m?.[1]) return false;
-      given.push(m[1]);
-    }
-    const q = query.getAll('token');
-    given.push(...q);
-    if (!given.length) return false;
-    // every token given must be the run's: a second, different one is not a way around the check
-    return given.every((t) => timingSafeEqual(sha(t), this.tokenDigest));
+    this.o.log?.(`API shim closed: requests=${s.requests} dropped=${s.dropped} failed=${s.failed}`);
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -221,16 +196,6 @@ export class ApiShim {
       return;
     }
     const target = `${parsed.pathname}${parsed.search}`;
-    const query = parsed.searchParams;
-    if (!this.authorised(req, query)) {
-      this.stats.forbidden++;
-      res.statusCode = 403;
-      res.setHeader('content-type', 'application/json');
-      res.setHeader('connection', 'close');
-      res.end(errorBody('forbidden', 'the token does not belong to this run'));
-      req.resume();
-      return;
-    }
     for (const i of this.o.interceptors ?? []) {
       const answer = await i.beforeForward({
         method: req.method ?? 'GET',
