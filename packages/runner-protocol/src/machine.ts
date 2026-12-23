@@ -942,6 +942,8 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
   run.epoch = Math.max(run.epoch, (m.minEpoch ?? 0) - 1) + 1;
   delete run.lastMetamorphN;
   delete run.lastRebootN;
+  delete run.lastMetamorphDone;
+  delete run.lastRebootDone;
   run.order = tx.takeOrder();
   run.lastSeq = 0;
   run.runnerId = null;
@@ -1034,13 +1036,19 @@ function onTransformed(
     }
     // The completed count goes up by one whatever `n` was: a cleared request leaves a gap in the issued numbers.
     run[field] = (run[field] ?? 0) + 1;
+    if (kind === 'metamorph') run.lastMetamorphDone = pending.n;
+    else run.lastRebootDone = pending.n;
     delete run.pendingTransform;
     if (kind === 'reboot') {
       tx.emit({ type: 'run_restarted', runId: run.id, restartCount: run[field] });
     }
     return {};
   }
-  if (m.n === (claim.run[field] ?? 0)) return { duplicate: true };
+  const lastDone =
+    (kind === 'metamorph' ? claim.run.lastMetamorphDone : claim.run.lastRebootDone) ??
+    claim.run[field] ??
+    0;
+  if (m.n === lastDone) return { duplicate: true };
   return reject(
     'stale_transform',
     `${kind} number ${m.n} of run ${m.runId} is not the pending request`,
@@ -1790,6 +1798,8 @@ function dispatch(tx: Tx): void {
     run.epoch += 1;
     delete run.lastMetamorphN;
     delete run.lastRebootN;
+    delete run.lastMetamorphDone;
+    delete run.lastRebootDone;
     run.runnerId = chosen.id;
     run.offerExpiresAt = tx.now + tx.config.offerTimeoutMs;
     tx.setStatus(run, 'LEASED');

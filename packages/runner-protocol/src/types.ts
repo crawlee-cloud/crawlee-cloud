@@ -125,6 +125,12 @@ export interface RunRecord {
   lastMetamorphN?: number;
   lastRebootN?: number;
   /**
+   * The issued number of the last completed request, per kind and epoch. A repeat of it is a duplicate; missing
+   * means the completed count (a record stored before this field). Reset with `lastMetamorphN` / `lastRebootN`.
+   */
+  lastMetamorphDone?: number;
+  lastRebootDone?: number;
+  /**
    * A metamorph or reboot the runner has been asked for and has not answered. `n` is the number issued
    * (the highest issued so far in this epoch + 1). At most one at a time; cleared when the run finishes or the
    * runner reconnects without the capability.

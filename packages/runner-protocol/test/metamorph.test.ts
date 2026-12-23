@@ -636,3 +636,93 @@ describe('fix round 2: an issued n is never reused', () => {
     });
   });
 });
+
+describe('fix round 3: duplicate check after a numbering gap', () => {
+  describe.each(KINDS)('%s', (kind) => {
+    const done = (sim: Sim) => {
+      const run = sim.run('run1');
+      return kind === 'metamorph' ? run.transformCount : run.restartCount;
+    };
+    function gap() {
+      const { sim, epoch } = running();
+      expect(request(sim, kind).rejection).toBeUndefined();
+      sim.hello('r1', { conn: 'r1-c2', leases: [{ runId: 'run1', epoch }], capabilities: {} });
+      sim.hello('r1', { conn: 'r1-c3', leases: [{ runId: 'run1', epoch }] });
+      expect(request(sim, kind).rejection).toBeUndefined();
+      expect(answer(sim, kind, { epoch, n: 2 }).rejection).toBeUndefined();
+      expect(done(sim)).toBe(1);
+      return { sim, epoch };
+    }
+
+    it('a repeat of the last completed n (2, count 1) is a duplicate and changes nothing', () => {
+      const { sim, epoch } = gap();
+      const before = JSON.stringify(sim.run('run1'));
+      const r = answer(sim, kind, { epoch, n: 2 });
+      expect(r.rejection).toBeUndefined();
+      expect(r.duplicate).toBe(true);
+      expect(JSON.stringify(sim.run('run1'))).toBe(before);
+    });
+
+    it('a late answer for the cleared n = 1 is stale_transform', () => {
+      const { sim, epoch } = gap();
+      const before = JSON.stringify(sim.run('run1'));
+      const r = answer(sim, kind, { epoch, n: 1 });
+      expect(r.rejection?.code).toBe('stale_transform');
+      expect(JSON.stringify(sim.run('run1'))).toBe(before);
+    });
+
+    it('without a gap a repeat is still a duplicate and any other n is stale', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      answer(sim, kind, { epoch, n: 1 });
+      expect(answer(sim, kind, { epoch, n: 1 }).duplicate).toBe(true);
+      expect(answer(sim, kind, { epoch, n: 2 }).rejection?.code).toBe('stale_transform');
+    });
+
+    it('a record without the done field falls back to the completed count', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      answer(sim, kind, { epoch, n: 1 });
+      const run = sim.run('run1') as Record<string, unknown>;
+      expect(run[kind === 'metamorph' ? 'lastMetamorphDone' : 'lastRebootDone']).toBe(1);
+    });
+
+    it('a new epoch forgets the done number (resurrect)', () => {
+      const { sim } = gap();
+      const run = sim.run('run1') as Record<string, unknown>;
+      expect(run[kind === 'metamorph' ? 'lastMetamorphDone' : 'lastRebootDone']).toBe(2);
+    });
+
+    it('fuzz: after random clear/complete cycles a repeat of the last completed answer is a duplicate', () => {
+      let seed = 12345;
+      const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+      for (let i = 0; i < 40; i++) {
+        const { sim, epoch } = running();
+        let lastN = 0;
+        let conn = 1;
+        const cycles = 1 + Math.floor(rnd() * 6);
+        for (let c = 0; c < cycles; c++) {
+          request(sim, kind);
+          const n = sim.run('run1').pendingTransform.n;
+          if (rnd() < 0.5) {
+            conn += 2;
+            sim.hello('r1', {
+              conn: `r1-c${conn - 1}`,
+              leases: [{ runId: 'run1', epoch }],
+              capabilities: {},
+            });
+            sim.hello('r1', { conn: `r1-c${conn}`, leases: [{ runId: 'run1', epoch }] });
+          } else {
+            expect(answer(sim, kind, { epoch, n }).rejection).toBeUndefined();
+            lastN = n;
+          }
+        }
+        if (lastN === 0) continue;
+        const before = JSON.stringify(sim.run('run1'));
+        const r = answer(sim, kind, { epoch, n: lastN });
+        expect(r.duplicate).toBe(true);
+        expect(JSON.stringify(sim.run('run1'))).toBe(before);
+      }
+    });
+  });
+});
