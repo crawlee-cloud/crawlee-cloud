@@ -178,6 +178,7 @@ export class ProxyGateway {
   /** The Actor's username of a status request that arrived inside a CONNECT (apify mode), by client socket. */
   private readonly statusUsers = new WeakMap<object, string>();
   private closed = false;
+  private starting: Promise<void> | null = null;
   private addr: { host: string; port: number } | null = null;
 
   constructor(private readonly o: GatewayOptions) {
@@ -224,13 +225,15 @@ export class ProxyGateway {
   }
 
   async start(): Promise<{ host: string; port: number }> {
-    await new Promise<void>((resolve, reject) => {
+    const listening = new Promise<void>((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen({ host: this.o.host, port: this.o.port ?? 0, exclusive: true }, () => {
         this.server.off('error', reject);
         resolve();
       });
     });
+    this.starting = listening;
+    await listening;
     const a = this.server.address() as net.AddressInfo;
     this.addr = { host: a.address, port: a.port };
     return this.addr;
@@ -274,6 +277,8 @@ export class ProxyGateway {
     this.closed = true;
     for (const s of this.sockets) s.destroy();
     this.sockets.clear();
+    // a start() still pending would otherwise leave its listener behind
+    await this.starting?.catch(() => undefined);
     await new Promise<void>((r) => (this.server.listening ? this.server.close(() => r()) : r()));
     const s = this.stats;
     this.o.log?.(

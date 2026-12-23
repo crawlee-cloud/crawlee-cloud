@@ -68,6 +68,7 @@ export class ApiShim {
   private allowed: Set<string> | null = null;
   private allowedNet: { list: net.BlockList; except: Set<string> } | null = null;
   private closed = false;
+  private starting: Promise<void> | null = null;
   private addr: { host: string; port: number } | null = null;
   /** The shim's own connections to the API: no other run's request can ride on them. */
   private readonly agent: http.Agent;
@@ -117,13 +118,15 @@ export class ApiShim {
   }
 
   async start(): Promise<{ host: string; port: number }> {
-    await new Promise<void>((resolve, reject) => {
+    const listening = new Promise<void>((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen({ host: this.o.host, port: this.o.port ?? 0, exclusive: true }, () => {
         this.server.off('error', reject);
         resolve();
       });
     });
+    this.starting = listening;
+    await listening;
     const a = this.server.address() as net.AddressInfo;
     this.addr = { host: a.address, port: a.port };
     return this.addr;
@@ -168,6 +171,8 @@ export class ApiShim {
     for (const s of this.sockets) s.destroy();
     this.sockets.clear();
     this.agent.destroy();
+    // a start() still pending would otherwise leave its listener behind
+    await this.starting?.catch(() => undefined);
     await new Promise<void>((r) => (this.server.listening ? this.server.close(() => r()) : r()));
     const s = this.stats;
     this.o.log?.(`API shim closed: requests=${s.requests} dropped=${s.dropped} failed=${s.failed}`);
@@ -187,8 +192,14 @@ export class ApiShim {
         parsed = null;
       }
     }
-    // an encoded separator could be decoded and normalised by an origin or CDN further on, leaving /v2/
-    if (parsed && /%(2f|5c)/i.test(raw.split('?')[0] ?? '')) parsed = null;
+    // an encoded separator could be decoded and normalised by an origin or CDN further on, leaving /v2/. The one
+    // place it is allowed is the final key segment of a record URL (keys such as `a/b` are legal). Everything is
+    // judged on the parsed path (dot segments resolved), and that same path is what is forwarded: WHATWG keeps
+    // %2F and %5C encoded, so a key arrives byte for byte.
+    // (the target as sent is judged too: a `%2E%2E` key is a dot segment to the parser, so it would vanish from the
+    // parsed path)
+    if (parsed && !(allowedPath(raw.split('?')[0] ?? '') && allowedPath(parsed.pathname)))
+      parsed = null;
     if (!parsed) {
       res.statusCode = 400;
       res.setHeader('content-type', 'application/json');
@@ -255,6 +266,44 @@ async function sendResponse(res: http.ServerResponse, r: Response): Promise<void
     if (!res.write(value)) await new Promise((ok) => res.once('drain', ok));
   }
   res.end();
+}
+
+/**
+ * The record URLs whose final key segment may hold an encoded separator: group 1 is the store's or run's id, group
+ * 2 the key, both still encoded.
+ */
+const RECORD_PATHS = [
+  /^\/v2\/key-value-stores\/([^/]+)\/records\/([^/]+)$/,
+  /^\/v2\/actor-runs\/([^/]+)\/key-value-store\/records\/([^/]+)$/,
+];
+
+/** Whether `path` carries an encoded separator only where a record key may, and then only a safe key and id. */
+function allowedPath(path: string): boolean {
+  const rec = RECORD_PATHS.map((r) => r.exec(path)).find(Boolean);
+  if (rec) return safeKeySegment(rec[2] ?? '') && safeIdSegment(rec[1] ?? '');
+  return !/%(2f|5c)/i.test(path);
+}
+
+/** An id that is a dot segment once decoded, or holds an encoded separator, is refused. */
+function safeIdSegment(seg: string): boolean {
+  let d: string;
+  try {
+    d = decodeURIComponent(seg);
+  } catch {
+    return false;
+  }
+  return d !== '.' && d !== '..' && !/%(2f|5c)/i.test(seg);
+}
+
+/** A key segment that decodes to, or holds between separators, a dot segment, or holds a NUL (or is not valid percent-encoding) is refused. */
+function safeKeySegment(seg: string): boolean {
+  let d: string;
+  try {
+    d = decodeURIComponent(seg);
+  } catch {
+    return false;
+  }
+  return !d.includes('\0') && !d.split(/[/\\]/).some((x) => x === '.' || x === '..');
 }
 
 /** A fragment, a backslash, a space or a control character: something two parsers may read differently. */

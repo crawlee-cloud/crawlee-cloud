@@ -331,6 +331,31 @@ describe('ProxyGateway direct mode', () => {
     expect(status(await connect(port, 'site.example'))).toBe(400);
   });
 
+  it('close() while start() is pending leaves no listener', async () => {
+    const gw = new ProxyGateway({
+      host: '127.0.0.1',
+      password: PASS,
+      mode: 'direct',
+      lookup,
+      isRefused,
+    });
+    const started = gw.start();
+    const closed = gw.close();
+    await started.catch(() => undefined);
+    await closed;
+    const port = gw.address?.port ?? 0;
+    expect(port).toBeGreaterThan(0);
+    const refused = await new Promise<boolean>((res) => {
+      const c = net.connect(port, '127.0.0.1');
+      c.on('connect', () => {
+        c.destroy();
+        res(false);
+      });
+      c.on('error', () => res(true));
+    });
+    expect(refused).toBe(true);
+  });
+
   it('drops connections from addresses that are not allowed, and all of them until set', async () => {
     const gw = new ProxyGateway({
       host: '127.0.0.1',

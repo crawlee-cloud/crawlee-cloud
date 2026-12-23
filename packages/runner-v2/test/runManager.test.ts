@@ -1767,6 +1767,50 @@ describe('RunManager: the proxy gateway', () => {
     expect(declined()).toBeUndefined();
   });
 
+  it('a stale same-name network holding the only /24 of the pool is removed and the create retried', async () => {
+    await docker.createNetwork('ccrun-run1-1-px', { stale: '1' }, '10.9.8.0/24');
+    const rm = makeP(cfg({ RUNNER_NETWORK_POOL: '10.9.8.0/24' }));
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    await until(() => allowed(made[0]?.g ?? ({} as ProxyGateway)).length === 1);
+    expect(docker.calls).toContain('removeNetwork ccrun-run1-1-px');
+    expect(
+      docker.calls.filter((c) => c.startsWith('createNetwork ccrun-run1-1-px 10.9.8.0'))
+    ).toHaveLength(2);
+    const nets = [...docker.networks.values()];
+    expect(nets).toHaveLength(1);
+    expect(nets[0]?.labels.stale).toBeUndefined();
+  });
+
+  it('a full pool with no same-name network is not cleaned up: one create try, no leftover log', async () => {
+    await docker.createNetwork('other-net', {}, '10.9.8.0/24');
+    const logs: string[] = [];
+    const rm = makeP(cfg({ RUNNER_NETWORK_POOL: '10.9.8.0/24' }), false, undefined, (m) =>
+      logs.push(m)
+    );
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(logs.join('\n')).not.toContain('left behind');
+    expect(docker.calls.filter((c) => c.startsWith('createNetwork ccrun-run1-1-px'))).toHaveLength(
+      0
+    );
+    expect(docker.calls.filter((c) => c.startsWith('removeNetwork'))).toHaveLength(0);
+  });
+
+  it('a stale network holding the only /24 with another container on it is left alone and the run fails', async () => {
+    await docker.createNetwork('ccrun-run1-1-px', { stale: '1' }, '10.9.8.0/24');
+    const [held] = [...docker.networks.values()];
+    held?.members.set('someone-else', '10.9.8.9');
+    const rm = makeP(cfg({ RUNNER_NETWORK_POOL: '10.9.8.0/24' }));
+    rm.onOffer(offer(spec({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => statuses().includes('FAILED'));
+    expect(docker.calls).not.toContain('removeNetwork ccrun-run1-1-px');
+    expect(docker.networks.get(held?.id ?? '')?.members.has('someone-else')).toBe(true);
+  });
+
   it("the gateway refuses the host's own addresses and the run network's gateway", async () => {
     const rm = makeP();
     await startRun(rm, spec({ proxy: { mode: 'direct' } }));
