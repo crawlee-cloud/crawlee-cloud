@@ -20,7 +20,13 @@ import {
   verify,
   type KeyObject,
 } from 'node:crypto';
-import type { JobSpecContainer, JobSpecProxy, SealedJobSpec } from '@crawlee-cloud/runner-protocol';
+import {
+  metamorphAad,
+  offerAad,
+  type JobSpecContainer,
+  type JobSpecProxy,
+  type SealedJobSpec,
+} from '@crawlee-cloud/runner-protocol';
 import { rawPublicKey } from './identity.js';
 
 export const SPEC_CONTEXT = 'crawlee-cloud-jobspec-v1\n';
@@ -48,6 +54,8 @@ export interface JobSpec {
   storageMode: string;
   /** Optional: a per-run proxy gateway. Checked with `checkJobSpecProxy` before anything is reserved. */
   proxy?: JobSpecProxy;
+  /** Only on the spec of a metamorph request: the request's number `n`. An offer's spec never carries it. */
+  metamorph?: number;
 }
 
 /** Why a spec was not accepted. `reason` is a short code safe to send back as the decline reason. */
@@ -68,6 +76,11 @@ export interface OpenOptions {
   /** From the offer, not from the envelope. */
   runId: string;
   epoch: number;
+  /**
+   * Set to `n` to open the spec of a metamorph request (AAD from `metamorphAad`, and the spec must carry
+   * `metamorph: n`). Left out, the envelope is an offer's: AAD from `offerAad`, and the spec must not carry `metamorph`.
+   */
+  metamorph?: number;
 }
 
 export function openJobSpec(env: SealedJobSpec, o: OpenOptions): JobSpec {
@@ -102,7 +115,13 @@ export function openJobSpec(env: SealedJobSpec, o: OpenOptions): JobSpec {
       hkdfSync('sha256', shared, Buffer.concat([epk, runnerPub]), KDF_INFO, 32)
     );
     const d = createDecipheriv('aes-256-gcm', key, iv);
-    d.setAAD(Buffer.from(`${o.runId}\n${o.epoch}`));
+    d.setAAD(
+      Buffer.from(
+        o.metamorph === undefined
+          ? offerAad(o.runId, o.epoch)
+          : metamorphAad(o.runId, o.epoch, o.metamorph)
+      )
+    );
     d.setAuthTag(ct.subarray(ct.length - 16));
     plain = Buffer.concat([d.update(ct.subarray(0, ct.length - 16)), d.final()]);
   } catch {
@@ -137,6 +156,10 @@ export function openJobSpec(env: SealedJobSpec, o: OpenOptions): JobSpec {
   }
   if (typeof spec !== 'object' || spec === null || Array.isArray(spec))
     throw new JobSpecError('malformed');
+  const carried = (spec as { metamorph?: unknown }).metamorph;
+  if (o.metamorph === undefined) {
+    if (carried !== undefined) throw new JobSpecError('spec_has_metamorph');
+  } else if (carried !== o.metamorph) throw new JobSpecError('spec_metamorph_mismatch');
   return spec as JobSpec;
 }
 
