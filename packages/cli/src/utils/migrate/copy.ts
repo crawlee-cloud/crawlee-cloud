@@ -20,7 +20,7 @@ import { has, type StateStore } from './state.js';
 
 type Obj = Record<string, unknown>;
 
-export type CopyStatus = 'created' | 'already-copied' | 'skipped' | 'failed';
+export type CopyStatus = 'created' | 'already-copied' | 'skipped' | 'failed' | 'partial';
 
 export interface CopyResult {
   resource: ResourceKey;
@@ -74,6 +74,31 @@ function isFatal(err: unknown): boolean {
   return err.status === undefined || err.status === 429 || err.status === 503;
 }
 
+/** One item or dataset failed for a reason that says nothing about the rest of the run. */
+class ItemFailure extends Error {}
+
+/** A dataset item page is POSTed in chunks whose JSON stays under this many bytes. */
+export const MAX_POST_BYTES = 5 * 1024 * 1024;
+
+/** Where the source version's code comes from, in the shape the target's version POST takes. */
+function versionSource(v: Obj): { body: Obj } | { skip: string } {
+  const type = str(v.sourceType);
+  const urlKey = (
+    { GIT_REPO: 'gitRepoUrl', TARBALL: 'tarballUrl', GITHUB_GIST: 'gitHubGistUrl' } as Obj
+  )[type ?? ''] as string | undefined;
+  const url = (urlKey ? str(v[urlKey]) : undefined) ?? str(v.sourceUrl);
+  const body: Obj = {};
+  if (type) body.sourceType = type;
+  if (url) body.sourceUrl = url;
+  if (url || (type !== 'SOURCE_FILES' && str(v.dockerfile))) return { body };
+  return {
+    skip:
+      type === 'SOURCE_FILES'
+        ? 'source files are not accepted by the target; the version was not copied'
+        : 'no source the target can take (no URL or Dockerfile); the version was not copied',
+  };
+}
+
 const CONFLICT_NOTE = 'exists on target, not created by this migration; versions/items not copied';
 
 /** Allows at most `n` calls of `run` at once; slots are handed to waiters in order. */
@@ -114,12 +139,18 @@ export async function copy(
   };
 
   /** Runs one item's work, turning an item-level HTTP failure into a failed result. */
-  const guarded = async (resource: ResourceKey, key: string, work: () => Promise<void>) => {
+  const guarded = async (
+    resource: ResourceKey,
+    key: string,
+    work: () => Promise<void>
+  ): Promise<boolean> => {
     try {
       await work();
+      return true;
     } catch (err) {
-      if (isFatal(err)) throw err;
+      if (!(err instanceof ItemFailure) && isFatal(err)) throw err;
       record(resource, key, 'failed', (err as Error).message);
+      return false;
     }
   };
 
@@ -143,6 +174,16 @@ export async function copy(
   const actorItems = rowOf(plan, 'actors')?.items ?? [];
   const idToName = new Map(actorItems.map((i) => [i.id, i.key]));
   const onTarget = new Map<string, string>();
+  // Actors that are on the target but not ours to attach anything to, with the reason.
+  const notOurs = new Map<string, string>();
+  /** True (and reported) when the Actor is not one this migration can attach things to. */
+  const actorMissing = (resource: ResourceKey, label: string, actor: string): boolean => {
+    if (onTarget.has(actor)) return false;
+    const why = notOurs.get(actor);
+    if (why) record(resource, label, 'skipped', why);
+    else record(resource, label, 'failed', 'its Actor is not on the target');
+    return true;
+  };
   const createdHere = new Map<string, { source: string; target: string }>();
   const owned = (resource: ResourceKey, name: string): string | undefined => {
     const k = `${resource}:${name}`;
@@ -219,6 +260,10 @@ export async function copy(
       if (mine !== undefined) {
         // Created by an earlier run that stopped before finishing: continue into it.
         if (!(await lookup(`/v2/acts/${enc(mine)}`))) {
+          notOurs.set(
+            item.key,
+            'its Actor was created by this migration and is gone from the target'
+          );
           record('actors', item.label, 'skipped', 'the Actor this migration created is gone');
           return;
         }
@@ -229,7 +274,10 @@ export async function copy(
         return;
       }
       if (item.conflict) {
-        onTarget.set(item.key, item.key);
+        notOurs.set(
+          item.key,
+          'its Actor already exists on the target and was not created by this migration'
+        );
         record('actors', item.label, 'skipped', CONFLICT_NOTE);
         return;
       }
@@ -271,6 +319,7 @@ export async function copy(
   }
   await mapLimit([...createdHere], concurrency, ([name, ids]) =>
     guarded('versions', name, async () => {
+      let failedVersions = 0;
       for (const v of await source.listAll<Obj>(`/v2/acts/${enc(ids.source)}/versions`)) {
         const num = str(v.versionNumber);
         if (!num) continue;
@@ -283,27 +332,43 @@ export async function copy(
           record('versions', key, 'skipped', 'already on the target');
           continue;
         }
-        const body: Obj = { versionNumber: num };
-        for (const k of ['sourceType', 'sourceUrl', 'dockerfile', 'buildTag']) {
-          if (v[k] !== undefined && v[k] !== null) body[k] = v[k];
-        }
-        if (Array.isArray(v.envVars)) {
-          // Secret values cannot be read back, so they are not copied.
-          body.envVars = (v.envVars as Obj[]).filter((e) => !e.isSecret);
-        } else if (v.envVars && typeof v.envVars === 'object') {
-          body.envVars = v.envVars;
-        }
-        const { adopted } = await create(
-          `/v2/acts/${enc(ids.target)}/versions`,
-          body,
-          num,
-          async () =>
-            (await findIn(`/v2/acts/${enc(ids.target)}/versions`, (o) => o.versionNumber === num))
-              ? num
-              : undefined
+        const ok = await guarded('versions', key, async () => {
+          const src = versionSource(v);
+          if ('skip' in src) {
+            record('versions', key, 'skipped', src.skip);
+            return;
+          }
+          const body: Obj = { versionNumber: num, ...src.body };
+          for (const k of ['dockerfile', 'buildTag']) {
+            if (v[k] !== undefined && v[k] !== null) body[k] = v[k];
+          }
+          if (Array.isArray(v.envVars)) {
+            // Secret values cannot be read back, so they are not copied.
+            body.envVars = (v.envVars as Obj[]).filter((e) => !e.isSecret);
+          } else if (v.envVars && typeof v.envVars === 'object') {
+            body.envVars = v.envVars;
+          }
+          const { adopted } = await create(
+            `/v2/acts/${enc(ids.target)}/versions`,
+            body,
+            num,
+            async () =>
+              (await findIn(`/v2/acts/${enc(ids.target)}/versions`, (o) => o.versionNumber === num))
+                ? num
+                : undefined
+          );
+          await done('versions', key);
+          record('versions', key, 'created', adoptedNote(adopted));
+        });
+        if (!ok) failedVersions += 1;
+      }
+      if (failedVersions > 0) {
+        record(
+          'actors',
+          name,
+          'partial',
+          `${failedVersions} version(s) failed; the rest were copied`
         );
-        await done('versions', key);
-        record('versions', key, 'created', adoptedNote(adopted));
       }
     })
   );
@@ -326,10 +391,11 @@ export async function copy(
         if (!gate('tasks', item, item.key)) return;
         const d = data(await source.get(`/v2/actor-tasks/${enc(item.id)}`));
         const actor = idToName.get(String(d.actId)) ?? str(d.actId);
-        if (!actor || !onTarget.has(actor)) {
+        if (!actor) {
           record('tasks', item.label, 'failed', 'its Actor is not on the target');
           return;
         }
+        if (actorMissing('tasks', item.label, actor)) return;
         let input = d.input;
         if (input === undefined) {
           try {
@@ -360,12 +426,22 @@ export async function copy(
       if (!gate('schedules', item, item.key)) return;
       const d = data(await source.get(`/v2/schedules/${enc(item.id)}`));
       const actions = Array.isArray(d.actions) ? (d.actions as Obj[]) : [];
-      const ref = str(d.actorId) ?? str(actions.find((a) => str(a.actorId))?.actorId);
+      // Only Actor actions are copied; a schedule's task actions are not migrated.
+      const isTask = (a: Obj) =>
+        a.type === 'RUN_ACTOR_TASK' || (!str(a.actorId) && !!a.actorTaskId);
+      const action = actions.find((a) => !isTask(a) && str(a.actorId));
+      const taskActions = actions.filter(isTask).length;
+      const ref = str(d.actorId) ?? str(action?.actorId);
+      if (!ref && taskActions > 0) {
+        record('schedules', item.label, 'skipped', 'tasks in schedules are not migrated');
+        return;
+      }
       const actor = ref ? (idToName.get(ref) ?? ref) : undefined;
-      if (!actor || !onTarget.has(actor)) {
+      if (!actor) {
         record('schedules', item.label, 'failed', 'its Actor is not on the target');
         return;
       }
+      if (actorMissing('schedules', item.label, actor)) return;
       const body: Obj = {
         actorId: onTarget.get(actor),
         name: item.key,
@@ -373,7 +449,20 @@ export async function copy(
         isEnabled: false,
       };
       if (d.timezone) body.timezone = d.timezone;
-      if (d.input !== undefined && d.input !== null) body.input = d.input;
+      // The input lives in the action's runInput ({ body, contentType }).
+      const runInput = (action?.runInput ?? undefined) as Obj | undefined;
+      let inputNote: string | undefined;
+      if (runInput && typeof runInput.body === 'string') {
+        if (runInput.body.trim() !== '') {
+          try {
+            body.input = JSON.parse(runInput.body);
+          } catch {
+            inputNote = `input not kept: its body (${str(runInput.contentType) ?? 'unknown type'}) is not JSON`;
+          }
+        }
+      } else if (d.input !== undefined && d.input !== null) {
+        body.input = d.input;
+      }
       const { adopted } = await create('/v2/schedules', body, item.key, async () =>
         (await findIn('/v2/schedules', (o) => o.name === item.key)) ? item.key : undefined
       );
@@ -384,9 +473,15 @@ export async function copy(
         'created',
         adoptedNote(
           adopted,
-          actions.length > 1
-            ? `disabled; only the first of ${actions.length} actions was copied`
-            : 'disabled'
+          [
+            actions.length > 1
+              ? `disabled; only the first of ${actions.length} actions was copied`
+              : 'disabled',
+            taskActions > 0 ? 'tasks in schedules are not migrated' : undefined,
+            inputNote,
+          ]
+            .filter(Boolean)
+            .join('; ')
         )
       );
     })
@@ -421,10 +516,7 @@ export async function copy(
       const scope = str(cond.actorId) ?? str(d.actorId);
       if (scope) {
         const actor = idToName.get(scope) ?? scope;
-        if (!onTarget.has(actor)) {
-          record('webhooks', item.label, 'failed', 'its Actor is not on the target');
-          return;
-        }
+        if (actorMissing('webhooks', item.label, actor)) return;
         body.condition = { actorId: onTarget.get(actor) };
       }
       const sameHook = (o: Obj) =>
@@ -476,7 +568,18 @@ export async function copy(
         if (n === undefined) {
           throw new MigrateApiError(`dataset "${name}": cannot read the target's item count`);
         }
-        return n;
+        return checkBase(n);
+      };
+      // Every delivered item sits at its own index, so a base below this is suspect.
+      let floor = 0;
+      const checkBase = (b: number): number => {
+        if (b < floor) {
+          throw new ItemFailure(
+            `dataset "${name}": the target's item count (${b}) is behind the ${floor} indices this ` +
+              'migration already used (itemCount lags, or another writer is adding items); stopped'
+          );
+        }
+        return b;
       };
       /**
        * How many items are readable at [start, start+len) on the target. itemCount is
@@ -496,8 +599,9 @@ export async function copy(
       };
       const total = numberOf(data(await source.get(`/v2/datasets/${enc(item.id)}`)).itemCount);
       let offset = has(store.state.datasetOffsets, name) ? store.state.datasetOffsets[name]! : 0;
-      let last = '';
+      let first: string | undefined; // the page fetched at offset 0 in this run
       let pushed = 0;
+      floor = offset;
       for (let pages = 0; ; pages += 1) {
         if (total !== undefined && offset >= total) break;
         const raw = await source.getBytes(
@@ -518,18 +622,39 @@ export async function copy(
           );
         }
         if (items.length === 0) break;
-        if (text === last) {
+        // A source that ignores offset answers every page with the first one. Only that,
+        // at an offset below the total, proves it; equal consecutive pages can be real.
+        if (offset === 0) first ??= text;
+        else if (first !== undefined && text === first && total !== undefined && offset < total) {
           throw new MigrateApiError(`dataset "${name}": the source ignores offset; stopped paging`);
         }
-        last = text;
         const pageStart = offset;
         const len = items.length;
+        // Size of each item as it is POSTed, to split the page under the byte budget.
+        const sizes = (items as unknown[]).map((it) => Buffer.byteLength(JSON.stringify(it)));
+        const chunkEnd = (from: number): number => {
+          let bytes = 2 + sizes[from]!;
+          if (bytes >= MAX_POST_BYTES) {
+            throw new ItemFailure(
+              `dataset "${name}": the item at offset ${pageStart + from} is ${sizes[from]} bytes, ` +
+                `over the ${MAX_POST_BYTES} byte limit of one request; stopped`
+            );
+          }
+          let end = from + 1;
+          while (end < len && bytes + 1 + sizes[end]! < MAX_POST_BYTES) {
+            bytes += 1 + sizes[end]!;
+            end += 1;
+          }
+          return end;
+        };
         // The in-flight record (written before each POST) says where the page was
         // reserved on the target; the target index is not the source offset.
         const rec = store.state.datasetInflight[name];
         const same = rec !== undefined && rec.offset === pageStart;
         let skip = same ? Math.min(rec.skip, len) : 0;
         let base: number | undefined = same ? rec.base : undefined;
+        floor = Math.max(floor, pageStart + skip);
+        if (base !== undefined) checkBase(base);
         let uncertain = base !== undefined;
         const remember = async () => {
           store.state.datasetInflight[name] = { offset: pageStart, base: base!, skip };
@@ -541,12 +666,13 @@ export async function copy(
             base = await countOnTarget();
             await remember();
           }
-          const rem = (items as unknown[]).slice(skip);
+          const rem = (items as unknown[]).slice(skip, chunkEnd(skip));
           if (uncertain) {
             // A previous attempt may have landed in whole or in part: read it back.
             uncertain = false;
             const k = await readable(base, rem.length);
             skip += k;
+            floor = Math.max(floor, base + k);
             // The reservation at the old base is spent: take a fresh one.
             base = skip < len ? await countOnTarget() : base;
             await remember();
@@ -562,10 +688,14 @@ export async function copy(
               await remember();
               return false;
             });
-            skip = len;
+            floor = Math.max(floor, base! + rem.length);
+            skip += rem.length;
+            base = undefined; // the next chunk is reserved at a fresh count
+            attempts = 0;
           } catch (err) {
             if (err instanceof PartialPage) {
               skip += err.stored;
+              floor = Math.max(floor, base! + err.stored);
               base = undefined;
               continue;
             }
@@ -617,6 +747,7 @@ export async function copy(
       const targetId = id;
       let cursor = has(store.state.storeCursors, name) ? store.state.storeCursors[name]! : '';
       let records = 0;
+      let failedRecords = 0;
       for (;;) {
         const page = data(
           await source.get(
@@ -629,17 +760,31 @@ export async function copy(
           .filter((k): k is string => k !== undefined);
         await mapLimit(keys, concurrency, (key) =>
           slot(async () => {
-            const rec = await source.getBytes(
-              `/v2/key-value-stores/${enc(item.id)}/records/${enc(key)}`
-            );
-            await target.put(
-              `/v2/key-value-stores/${enc(targetId)}/records/${enc(key)}`,
-              rec.data,
-              rec.contentType ?? 'application/octet-stream'
-            );
+            // Each record has its own guard: one bad record does not stop the store.
+            const ok = await guarded('keyValueStores', `${name}/${key}`, async () => {
+              const rec = await source.getBytes(
+                `/v2/key-value-stores/${enc(item.id)}/records/${enc(key)}`
+              );
+              const path = `/v2/key-value-stores/${enc(targetId)}/records/${enc(key)}`;
+              const type = rec.contentType ?? 'application/octet-stream';
+              try {
+                await target.put(path, rec.data, type);
+              } catch (err) {
+                // A target that refuses the content type still takes the bytes.
+                if (
+                  !(err instanceof MigrateApiError && err.status === 415) ||
+                  type === 'application/octet-stream'
+                ) {
+                  throw err;
+                }
+                await target.put(path, rec.data, 'application/octet-stream');
+                record('keyValueStores', `${name}/${key}`, 'created', 'content type not kept');
+              }
+            });
+            if (!ok) failedRecords += 1;
+            else records += 1;
           })
         );
-        records += keys.length;
         const next =
           str(page.nextExclusiveStartKey) ?? (keys.length > 0 ? keys[keys.length - 1] : undefined);
         if (page.isTruncated !== true || !next || next === cursor) break;
@@ -649,7 +794,16 @@ export async function copy(
         log(`[keyValueStores] ${name}: ${records} records`);
       }
       await done('keyValueStores', name);
-      record('keyValueStores', name, 'created', `${records} records copied this run`);
+      if (failedRecords > 0) {
+        record(
+          'keyValueStores',
+          name,
+          'partial',
+          `${records} records copied this run, ${failedRecords} failed (listed above; a re-run does not retry them)`
+        );
+      } else {
+        record('keyValueStores', name, 'created', `${records} records copied this run`);
+      }
     })
   );
 

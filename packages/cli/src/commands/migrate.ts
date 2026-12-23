@@ -247,10 +247,11 @@ export async function runMigrate(
       return 1;
     }
     const count = (s: CopyResult['status']) => results.filter((r) => r.status === s).length;
-    const failed = results.filter((r) => r.status === 'failed');
+    const failed = results.filter((r) => r.status === 'failed' || r.status === 'partial');
     const summary =
       `Done: ${count('created')} created, ${count('already-copied')} already copied, ` +
-      `${count('skipped')} skipped, ${failed.length} failed.`;
+      `${count('skipped')} skipped, ${count('failed')} failed` +
+      (count('partial') > 0 ? `, ${count('partial')} partial.` : '.');
     if (options.json) {
       io.out(safe(formatPlanJson(result, { dryRun: false, results }).replace(/\n$/, '')));
     }

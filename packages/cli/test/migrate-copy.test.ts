@@ -40,6 +40,8 @@ interface Seed {
   userId?: string;
   /** Delay (ms) before serving a KV record, to observe concurrency. */
   recordDelay?: number;
+  /** Dataset items GETs ignore `offset` (a broken source). */
+  ignoreOffset?: boolean;
 }
 
 interface Fake {
@@ -58,7 +60,10 @@ interface Fake {
     method: string;
     path: string;
     auth: string;
+    type: string;
   }) => { status: number; retryAfter?: string; body?: unknown } | undefined;
+  /** Subtracted from the itemCount a dataset reports (a count that lags). */
+  itemCountLag?: () => number;
   /** Applies a dataset-items POST, then answers with this status instead. */
   failAfterWrite?: () => number | undefined;
   /** For a create POST (not items): true applies it, then answers 503 instead of its 201. */
@@ -130,7 +135,12 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         return json(200, { data: { items: page, total: all.length, offset, limit } });
       };
       const body = () => (raw.length ? (JSON.parse(raw.toString('utf8')) as unknown) : undefined);
-      const hit = f.intercept?.({ method, path: p, auth: String(req.headers.authorization ?? '') });
+      const hit = f.intercept?.({
+        method,
+        path: p,
+        auth: String(req.headers.authorization ?? ''),
+        type: String(req.headers['content-type'] ?? ''),
+      });
       if (hit) {
         if (hit.body !== undefined) return json(hit.status, hit.body);
         res.writeHead(hit.status, hit.retryAfter ? { 'retry-after': hit.retryAfter } : {});
@@ -215,9 +225,13 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         if (!m) continue;
         const s = find(stores, decodeURIComponent(m[1]));
         if (!s) return json(404, { error: 'no store' });
-        if (!m[2]) return json(200, { data: { id: s.id, itemCount: s.slots.length } });
+        if (!m[2]) {
+          return json(200, {
+            data: { id: s.id, itemCount: s.slots.length - (f.itemCountLag?.() ?? 0) },
+          });
+        }
         if (m[2] === '/items' && method === 'GET') {
-          const offset = Number(u.searchParams.get('offset') ?? 0);
+          const offset = seed.ignoreOffset ? 0 : Number(u.searchParams.get('offset') ?? 0);
           const limit = Math.min(Number(u.searchParams.get('limit') ?? 1000), seed.maxPage ?? 1e9);
           return json(
             200,
@@ -498,7 +512,10 @@ describe('migrate --yes', () => {
         { id: 'a1', name: 'same' },
         { id: 'a2', name: 'fresh' },
       ],
-      versions: { a1: [{ versionNumber: '1' }], a2: [{ versionNumber: '1' }] },
+      versions: {
+        a1: [{ versionNumber: '1', sourceUrl: 'https://g/x' }],
+        a2: [{ versionNumber: '1', sourceUrl: 'https://g/x' }],
+      },
       schedules: [{ id: 's', name: 'dup', actorId: 'a1', cronExpression: '* * * * *' }],
       datasets: [{ id: 'd', name: 'ds', items: items(3) }],
       stores: [{ id: 'k', name: 'kv', records: { r: [Buffer.from('src'), 'text/plain'] } }],
@@ -836,7 +853,9 @@ describe('migrate --yes: state identity and ownership', () => {
   it('gives an Actor that was created but not marked done its versions on resume', async () => {
     const src = await fake({
       acts: [{ id: 'a', name: 'x' }],
-      versions: { a: [{ versionNumber: '1', sourceType: 'GIT_REPO' }] },
+      versions: {
+        a: [{ versionNumber: '1', sourceType: 'GIT_REPO', sourceUrl: 'https://g/x' }],
+      },
     });
     const tgt = await fake({ acts: [{ id: 'new-x', name: 'x' }] });
     const { mod, state } = await setup(src.url);
@@ -1197,7 +1216,12 @@ describe('migrate --yes: a create that landed before a 503 is not posted again (
   });
   it('versions', async () => {
     const tgt = await landed(
-      { acts: [act], versions: { a1: [{ versionNumber: '0.1', sourceType: 'SOURCE_FILES' }] } },
+      {
+        acts: [act],
+        versions: {
+          a1: [{ versionNumber: '0.1', sourceType: 'GIT_REPO', gitRepoUrl: 'https://g/x' }],
+        },
+      },
       {},
       '/v2/acts/new-scraper/versions'
     );
@@ -1356,5 +1380,250 @@ describe('client timeouts (I10)', () => {
       s.server.closeAllConnections();
       await s.close();
     }
+  });
+});
+
+describe('migrate --yes: copy mapping (I3-I9)', () => {
+  const go = async (src: Fake, tgt: Fake, stateOver?: Record<string, unknown>) => {
+    const { mod, state } = await setup(src.url);
+    if (stateOver) await writeState(state, stateOver, src.url, tgt.url);
+    const c = capture();
+    const code = await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io);
+    return { code, text: everything(c), state };
+  };
+  const itemPosts = (f: Fake) =>
+    f.posted.filter((p) => p.path.endsWith('/items')).map((p) => p.body as Obj[]);
+  const big = (n: number, bytes: number) =>
+    Array.from({ length: n }, (_, i) => ({ n: i, pad: 'x'.repeat(bytes) }));
+
+  it('I3: a conflicting Actor gets no tasks, schedules or webhooks; they are skipped', async () => {
+    const src = await fake({
+      acts: [{ id: 'a1', name: 'scraper' }],
+      tasks: [{ id: 't1', name: 'daily', actId: 'a1', input: { a: 1 } }],
+      schedules: [{ id: 's1', name: 'nightly', actorId: 'a1', cronExpression: '0 3 * * *' }],
+      webhooks: [
+        {
+          id: 'w1',
+          requestUrl: 'https://h.example.com/p',
+          eventTypes: ['ACTOR.RUN.FAILED'],
+          condition: { actorId: 'a1' },
+        },
+      ],
+    });
+    const tgt = await fake({ acts: [{ id: 'other', name: 'scraper' }] });
+    const r = await go(src, tgt);
+    expect(r.code).toBe(0);
+    expect(nonGet(tgt)).toHaveLength(0);
+    expect(r.text).toContain('already exists on the target and was not created by this migration');
+    expect(r.text).not.toContain('not on the target');
+  });
+
+  it('I4: item pages are POSTed in chunks under 5 MB', async () => {
+    const all = big(4, 2_000_000);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }] });
+    const tgt = await fake();
+    expect((await go(src, tgt)).code).toBe(0);
+    const posts = itemPosts(tgt);
+    expect(posts.length).toBeGreaterThan(1);
+    for (const p of posts)
+      expect(Buffer.byteLength(JSON.stringify(p))).toBeLessThan(5 * 1024 * 1024);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('I4: a single item over 5 MB fails that dataset with its offset', async () => {
+    const all = [...big(1, 100), { n: 1, pad: 'x'.repeat(5_300_000) }, ...big(1, 100)];
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }] });
+    const tgt = await fake();
+    const r = await go(src, tgt);
+    expect(r.code).toBe(1);
+    expect(r.text).toMatch(/item at offset 1 is/);
+  });
+
+  it('I5: equal consecutive pages that are real content are copied', async () => {
+    const a = items(10);
+    const b = items(10, 100);
+    const all = [...a, ...b, ...b];
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake();
+    expect((await go(src, tgt)).code).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('I5: a source that ignores offset is still caught', async () => {
+    const src = await fake({
+      datasets: [{ id: 'd', name: 'ds', items: items(30) }],
+      maxPage: 10,
+      ignoreOffset: true,
+    });
+    const tgt = await fake();
+    const r = await go(src, tgt);
+    expect(r.code).toBe(1);
+    expect(r.text).toContain('ignores offset');
+  });
+
+  it('I6: version sources map to sourceUrl; unrepresentable ones are skipped, not created', async () => {
+    const src = await fake({
+      acts: [{ id: 'a1', name: 'x' }],
+      versions: {
+        a1: [
+          { versionNumber: '1', sourceType: 'GIT_REPO', gitRepoUrl: 'https://g/r.git' },
+          { versionNumber: '2', sourceType: 'TARBALL', tarballUrl: 'https://t/x.tgz' },
+          { versionNumber: '3', sourceType: 'GITHUB_GIST', gitHubGistUrl: 'https://gist/1' },
+          { versionNumber: '4', sourceType: 'SOURCE_FILES', sourceFiles: [{ name: 'a' }] },
+          { versionNumber: '5' },
+        ],
+      },
+    });
+    const tgt = await fake();
+    const r = await go(src, tgt);
+    expect(r.code).toBe(0);
+    const v = tgt.versions['new-x'] ?? [];
+    expect(v.map((x) => [x.versionNumber, x.sourceType, x.sourceUrl])).toEqual([
+      ['1', 'GIT_REPO', 'https://g/r.git'],
+      ['2', 'TARBALL', 'https://t/x.tgz'],
+      ['3', 'GITHUB_GIST', 'https://gist/1'],
+    ]);
+    expect(r.text).toMatch(/\[versions\] x@4: skipped/);
+    expect(r.text).toMatch(/\[versions\] x@5: skipped/);
+    expect(r.text).not.toMatch(/\[versions\] x@[45]: created/);
+  });
+
+  it('I7: schedule input comes from the action runInput; task actions are not migrated', async () => {
+    const src = await fake({
+      acts: [{ id: 'a1', name: 'x' }],
+      schedules: [
+        {
+          id: 's1',
+          name: 'withInput',
+          cronExpression: '0 3 * * *',
+          actions: [
+            {
+              type: 'RUN_ACTOR',
+              actorId: 'a1',
+              runInput: { body: '{"q":2}', contentType: 'application/json; charset=utf-8' },
+            },
+          ],
+        },
+        {
+          id: 's2',
+          name: 'onlyTask',
+          cronExpression: '0 4 * * *',
+          actions: [{ type: 'RUN_ACTOR_TASK', actorTaskId: 't1' }],
+        },
+      ],
+    });
+    const tgt = await fake();
+    const r = await go(src, tgt);
+    expect(r.code).toBe(0);
+    expect(tgt.schedules).toHaveLength(1);
+    expect(tgt.schedules[0]).toMatchObject({
+      name: 'withInput',
+      input: { q: 2 },
+      isEnabled: false,
+    });
+    expect(r.text).toMatch(/onlyTask: skipped \(tasks in schedules are not migrated\)/);
+  });
+
+  it('I8: a failing KV record is recorded with its key, the rest is copied, the store is partial', async () => {
+    const rec = (s: string): [Buffer, string] => [Buffer.from(s), 'text/plain'];
+    const src = await fake({
+      stores: [{ id: 'k', name: 'kv', records: { a: rec('A'), b: rec('B'), c: rec('C') } }],
+    });
+    src.intercept = ({ method, path: p }) =>
+      method === 'GET' && p.endsWith('/records/b') ? { status: 500 } : undefined;
+    const tgt = await fake();
+    const r = await go(src, tgt);
+    expect(r.code).toBe(1);
+    expect([...tgt.stores[0].records.keys()].sort()).toEqual(['a', 'c']);
+    expect(r.text).toMatch(/\[keyValueStores\] kv\/b: failed/);
+    expect(r.text).toMatch(/\[keyValueStores\] kv: partial/);
+    expect((await fs.readJson(r.state)).completed['keyValueStores:kv']).toBe(true);
+  });
+
+  it('I8: a failing version is recorded; the other versions are created and the Actor is partial', async () => {
+    const src = await fake({
+      acts: [{ id: 'a1', name: 'x' }],
+      versions: {
+        a1: ['1', '2', '3'].map((n) => ({
+          versionNumber: n,
+          sourceType: 'GIT_REPO',
+          sourceUrl: `https://g/${n}`,
+        })),
+      },
+    });
+    const tgt = await fake();
+    tgt.intercept = ({ method, path: p }) =>
+      method === 'POST' && p.endsWith('/versions') && tgt.requests.at(-1)?.body.includes('"2"')
+        ? { status: 400 }
+        : undefined;
+    const r = await go(src, tgt);
+    expect(r.code).toBe(1);
+    expect((tgt.versions['new-x'] ?? []).map((v) => v.versionNumber)).toEqual(['1', '3']);
+    expect(r.text).toMatch(/\[versions\] x@2: failed/);
+    expect(r.text).toMatch(/\[actors\] x: partial/);
+  });
+
+  it('I9: a 415 on a KV PUT is retried as application/octet-stream and noted', async () => {
+    const bytes = Buffer.from([1, 2, 3, 4]);
+    const src = await fake({
+      stores: [{ id: 'k', name: 'kv', records: { r: [bytes, 'image/png'] } }],
+    });
+    const tgt = await fake();
+    tgt.intercept = ({ method, type }) =>
+      method === 'PUT' && type === 'image/png' ? { status: 415 } : undefined;
+    const r = await go(src, tgt);
+    expect(r.code).toBe(0);
+    expect(tgt.stores[0].records.get('r')).toEqual({
+      data: bytes,
+      type: 'application/octet-stream',
+    });
+    expect(r.text).toContain('content type not kept');
+  });
+
+  it('A: a base behind the indices already used fails the dataset (itemCount lags)', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake();
+    tgt.itemCountLag = () => (tgt.datasets[0].slots.length >= 10 ? 5 : 0);
+    const r = await go(src, tgt);
+    expect(r.code).toBe(1);
+    expect(r.text).toContain('itemCount lags');
+    expect(itemPosts(tgt)).toHaveLength(1);
+  });
+
+  it('A: resume with a recorded {offset, base, skip > 0} completes only the missing items', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake({ datasets: [{ id: 'n-ds', name: 'ds', items: all.slice(0, 10) }] });
+    // Page 2: 4 items landed at 10..13 (14..19 reserved, empty); the rest was reserved at 20
+    // and 2 of its 6 items landed.
+    const ds = tgt.datasets[0];
+    ds.slots.push(...all.slice(10, 14));
+    ds.slots.length = 20;
+    ds.slots.push(all[14], all[15], undefined, undefined, undefined, undefined);
+    ds.items = ds.slots.filter((x): x is Obj => x !== undefined);
+    const r = await go(src, tgt, {
+      created: { 'datasets:ds': 'n-ds' },
+      datasetOffsets: { ds: 10 },
+      datasetInflight: { ds: { offset: 10, base: 20, skip: 4 } },
+    });
+    expect(r.code).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('A: a second uncertain error on the same page throws and keeps the in-flight state', async () => {
+    const all = items(10);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }] });
+    const tgt = await fake();
+    tgt.intercept = ({ method, path: p }) =>
+      method === 'POST' && p.endsWith('/items') ? { status: 500 } : undefined;
+    const r = await go(src, tgt);
+    expect(r.code).toBe(1);
+    expect(
+      tgt.requests.filter((q) => q.method === 'POST' && q.path.endsWith('/items'))
+    ).toHaveLength(2);
+    const saved = await fs.readJson(r.state);
+    expect(saved.datasetInflight.ds).toMatchObject({ offset: 0, skip: 0 });
+    expect(saved.completed['datasets:ds']).toBeUndefined();
   });
 });
