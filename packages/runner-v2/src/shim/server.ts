@@ -1,0 +1,239 @@
+/**
+ * The per-run API shim: an HTTP listener that only the run's own container can use, which forwards every request
+ * to the API origin this runner enrolled with. Version 1 changes nothing on the way (see `forward.ts`); later
+ * features hook in through `ShimInterceptor`s.
+ *
+ *  - Who: a request is served only from an allowed source address (the run's container, see `RunShims`) and only
+ *    with the run's own token, as `Authorization: Bearer <token>` or `?token=<token>` (compared in constant time).
+ *    Anything else gets 403 and nothing is forwarded; an interceptor is never asked about it.
+ *  - Where to: always `upstream`, the enrolled origin. The request line only contributes a path and a query: a
+ *    request naming another host is refused.
+ *  - Errors carry fixed texts: they reach the container, so they never hold an address or a credential.
+ */
+import { createHash, timingSafeEqual } from 'node:crypto';
+import http from 'node:http';
+import net from 'node:net';
+import type { Duplex, Readable } from 'node:stream';
+import { forward } from './forward.js';
+
+/** What an interceptor sees of a request that passed the checks. */
+export interface ShimRequest {
+  method: string;
+  /** Path and query, as sent. */
+  url: string;
+  headers: http.IncomingHttpHeaders;
+  /**
+   * The request body as it arrived (not decoded). An interceptor that returns `undefined` must not have read it:
+   * the request is then forwarded with whatever is left.
+   */
+  body: Readable;
+}
+
+export interface ShimInterceptor {
+  /** A response to answer with instead of forwarding, or `undefined` to let the request through. */
+  beforeForward(req: ShimRequest): Response | undefined | Promise<Response | undefined>;
+}
+
+export interface ShimOptions {
+  /** The address to listen on. */
+  host: string;
+  /** 0: any free port. */
+  port?: number;
+  /** The enrolled API origin (`https://api.example.com`), never taken from a request or a job spec. */
+  upstream: string;
+  /** The run's token. */
+  token: string;
+  /** Added to every upstream request (Cloudflare Access service-token headers), replacing the container's own. */
+  extraHeaders?: Record<string, string>;
+  interceptors?: ShimInterceptor[];
+  log?: (m: string) => void;
+}
+
+const sha = (s: string) => createHash('sha256').update(s).digest();
+
+/** The text of an error answer; no address, no credential. */
+export function errorBody(type: string, message: string): string {
+  return JSON.stringify({ error: { type, message } });
+}
+
+export class ApiShim {
+  private readonly server: http.Server;
+  private readonly sockets = new Set<Duplex>();
+  private readonly tokenDigest: Buffer;
+  private allowed: Set<string> | null = null;
+  private allowedNet: { list: net.BlockList; except: Set<string> } | null = null;
+  private closed = false;
+  private addr: { host: string; port: number } | null = null;
+  readonly stats = { requests: 0, forbidden: 0, dropped: 0, failed: 0 };
+
+  constructor(private readonly o: ShimOptions) {
+    this.tokenDigest = sha(o.token);
+    this.server = http.createServer((req, res) => {
+      this.handle(req, res).catch(() => {
+        this.stats.failed++;
+        if (!res.headersSent) {
+          res.statusCode = 502;
+          res.setHeader('content-type', 'application/json');
+          res.end(errorBody('bad_gateway', 'the API shim failed'));
+        } else res.destroy();
+      });
+    });
+    this.server.on('connection', (s: net.Socket) => {
+      if (this.closed || !this.isAllowedClient(plain(s.remoteAddress ?? ''))) {
+        this.stats.dropped++;
+        s.destroy();
+        return;
+      }
+      this.sockets.add(s);
+      s.once('close', () => this.sockets.delete(s));
+      s.on('error', () => s.destroy());
+    });
+    this.server.on('clientError', (_e, s: Duplex) => s.destroy());
+    // an upgrade or CONNECT is no part of the API
+    this.server.on('upgrade', (_r, s: Duplex) => s.destroy());
+    this.server.on('connect', (_r, s: Duplex) => s.destroy());
+    this.server.on('error', () => this.stats.failed++);
+    // an idle kept-alive connection must not hold the run's network for long
+    this.server.keepAliveTimeout = 30_000;
+    this.server.requestTimeout = 0;
+    this.server.headersTimeout = 60_000;
+  }
+
+  async start(): Promise<{ host: string; port: number }> {
+    await new Promise<void>((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen({ host: this.o.host, port: this.o.port ?? 0, exclusive: true }, () => {
+        this.server.off('error', reject);
+        resolve();
+      });
+    });
+    const a = this.server.address() as net.AddressInfo;
+    this.addr = { host: a.address, port: a.port };
+    return this.addr;
+  }
+
+  get address(): { host: string; port: number } | null {
+    return this.addr;
+  }
+
+  /** The only source addresses whose connections are served. */
+  setAllowedClients(ips: string[]): void {
+    this.allowed = new Set(ips.map(plain));
+    this.allowedNet = null;
+  }
+
+  /**
+   * Serves any IPv4 source in `cidr` but the `except` addresses, until the run's container has an address to name
+   * with `setAllowedClients` (which replaces this).
+   */
+  allowSubnet(cidr: string, except: string[]): void {
+    const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(cidr);
+    const prefix = m ? Number(m[2]) : NaN;
+    if (!m?.[1] || !net.isIPv4(m[1]) || !(prefix >= 8 && prefix <= 32))
+      throw new Error('bad subnet');
+    const list = new net.BlockList();
+    list.addSubnet(m[1], prefix, 'ipv4');
+    this.allowedNet = { list, except: new Set(except.map(plain)) };
+    this.allowed = null;
+  }
+
+  private isAllowedClient(from: string): boolean {
+    if (this.allowed) return this.allowed.has(from);
+    const n = this.allowedNet;
+    if (!n || !net.isIPv4(from) || n.except.has(from)) return false;
+    return n.list.check(from, 'ipv4');
+  }
+
+  /** Stops listening and drops every open connection. Idempotent. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const s of this.sockets) s.destroy();
+    this.sockets.clear();
+    await new Promise<void>((r) => (this.server.listening ? this.server.close(() => r()) : r()));
+    const s = this.stats;
+    this.o.log?.(
+      `API shim closed: requests=${s.requests} forbidden=${s.forbidden} dropped=${s.dropped} failed=${s.failed}`
+    );
+  }
+
+  /** True when the request carries the run's token (header or query), and nothing else is claimed. */
+  private authorised(req: http.IncomingMessage, query: URLSearchParams): boolean {
+    const given: string[] = [];
+    const h = req.headers.authorization;
+    if (h !== undefined) {
+      const m = /^Bearer (\S+)$/i.exec(h);
+      if (!m?.[1]) return false;
+      given.push(m[1]);
+    }
+    const q = query.getAll('token');
+    given.push(...q);
+    if (!given.length) return false;
+    // every token given must be the run's: a second, different one is not a way around the check
+    return given.every((t) => timingSafeEqual(sha(t), this.tokenDigest));
+  }
+
+  private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    this.stats.requests++;
+    const target = req.url ?? '';
+    // origin-form only: an absolute URI or an authority would name a host
+    if (!target.startsWith('/') || target.startsWith('//')) {
+      res.statusCode = 400;
+      res.setHeader('content-type', 'application/json');
+      res.end(errorBody('bad_request', 'invalid request target'));
+      req.resume();
+      return;
+    }
+    let query: URLSearchParams;
+    try {
+      query = new URL(target, 'http://shim.invalid').searchParams;
+    } catch {
+      res.statusCode = 400;
+      res.end(errorBody('bad_request', 'invalid request target'));
+      req.resume();
+      return;
+    }
+    if (!this.authorised(req, query)) {
+      this.stats.forbidden++;
+      res.statusCode = 403;
+      res.setHeader('content-type', 'application/json');
+      res.setHeader('connection', 'close');
+      res.end(errorBody('forbidden', 'the token does not belong to this run'));
+      req.resume();
+      return;
+    }
+    for (const i of this.o.interceptors ?? []) {
+      const answer = await i.beforeForward({
+        method: req.method ?? 'GET',
+        url: target,
+        headers: req.headers,
+        body: req,
+      });
+      if (answer) return void (await sendResponse(res, answer));
+    }
+    await forward(req, res, {
+      upstream: this.o.upstream,
+      extraHeaders: this.o.extraHeaders ?? {},
+      onFailure: () => this.stats.failed++,
+    });
+  }
+}
+
+async function sendResponse(res: http.ServerResponse, r: Response): Promise<void> {
+  res.statusCode = r.status;
+  for (const [k, v] of r.headers) res.setHeader(k, v);
+  if (!r.body) return void res.end();
+  const reader = r.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!res.write(value)) await new Promise((ok) => res.once('drain', ok));
+  }
+  res.end();
+}
+
+/** One spelling per address: IPv4-mapped as IPv4, no zone. */
+function plain(ip: string): string {
+  const s = ip.replace(/%.*$/, '').replace(/^\[|\]$/g, '');
+  return s.toLowerCase().startsWith('::ffff:') && net.isIPv4(s.slice(7)) ? s.slice(7) : s;
+}

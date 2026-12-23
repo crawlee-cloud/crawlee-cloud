@@ -72,6 +72,18 @@ function apifyOptions(
   };
 }
 
+/** A run's network as the runner sees it. */
+export interface RunNetwork {
+  networkId: string;
+  /** The runner's own container, joined to the network (container mode), or null (host mode). */
+  selfId: string | null;
+  /** The address a listener of the runner's binds to. */
+  host: string;
+  subnet: string;
+  /** The network's own gateway address. */
+  gateway: string;
+}
+
 export type GatewayFactory = (o: GatewayOptions) => ProxyGateway;
 
 export interface ProxyHandle {
@@ -190,6 +202,60 @@ export class RunProxies {
   }
 
   /**
+   * Makes a run's network and, in container mode, joins the runner's container to it. Returns where a listener of
+   * the runner's can bind (`host`) and which addresses are the network's own. On failure whatever was made is left
+   * for `release` (it finds the network by its labels), and the error has a safe text.
+   */
+  async network(name: string, labels: Record<string, string>): Promise<RunNetwork> {
+    const networkId = await this.createNetwork(name, labels);
+    return this.joined(networkId);
+  }
+
+  /** Where the runner can bind on an existing run network (joined already, or joined now in container mode). */
+  async joined(networkId: string): Promise<RunNetwork> {
+    const selfId = await this.selfId();
+    let net = await this.docker.inspectNetwork(networkId).catch(() => null);
+    if (selfId && !net?.containers[selfId]) {
+      await this.docker.connectNetwork(networkId, selfId).catch(() => {
+        throw new ProxySetupError("could not join the runner to the run's network");
+      });
+      net = await this.docker.inspectNetwork(networkId).catch(() => null);
+    }
+    const host = selfId ? net?.containers[selfId] : net?.gateway;
+    if (!net?.subnet || !net.gateway || !host)
+      throw new ProxySetupError("the run's network has no usable address");
+    return { networkId, selfId, host, subnet: net.subnet, gateway: net.gateway };
+  }
+
+  /**
+   * The address of a container on a run network, or null when the container is not running (Docker clears the
+   * address of one that exited). A daemon hiccup is retried before it fails.
+   */
+  async addressOn(networkId: string, containerId: string): Promise<string | null> {
+    let c: ContainerInfo | null | undefined;
+    for (let i = 0; c === undefined; i++) {
+      try {
+        c = await this.docker.inspectContainer(containerId);
+      } catch {
+        if (i >= PIN_RETRIES_MS.length)
+          throw new ProxySetupError("could not look up the container's address");
+        await new Promise((r) => setTimeout(r, PIN_RETRIES_MS[i]));
+      }
+    }
+    if (c && !c.running) return null;
+    const ip = c?.networks?.[networkId];
+    if (!ip) throw new ProxySetupError("the container has no address on the run's network");
+    return ip;
+  }
+
+  /** Joins a created (not yet started) container to a run network. */
+  async join(networkId: string, containerId: string): Promise<void> {
+    await this.docker.connectNetwork(networkId, containerId).catch(() => {
+      throw new ProxySetupError("could not join the container to the run's network");
+    });
+  }
+
+  /**
    * Makes the run's network and starts its gateway. On failure whatever was made is left for `release` (it finds
    * the network by its labels), and the error has a safe text.
    */
@@ -199,18 +265,9 @@ export class RunProxies {
     p: JobSpecProxy,
     keep: (h: ProxyHandle) => void
   ): Promise<ProxyHandle> {
-    const networkId = await this.createNetwork(name, labels);
-    const selfId = await this.selfId();
-    if (selfId)
-      await this.docker.connectNetwork(networkId, selfId).catch(() => {
-        throw new ProxySetupError("could not join the runner to the run's network");
-      });
-    const net = await this.docker.inspectNetwork(networkId).catch(() => null);
-    const host = selfId ? net?.containers[selfId] : net?.gateway;
-    if (!net?.subnet || !net.gateway || !host)
-      throw new ProxySetupError("the run's network has no usable address");
+    const { networkId, selfId, host, subnet, gateway: netGateway } = await this.network(name, labels);
     const password = randomBytes(32).toString('hex');
-    const gateway = this.factory(this.gatewayOptions(host, password, p, 0, net.gateway));
+    const gateway = this.factory(this.gatewayOptions(host, password, p, 0, netGateway));
     const h: ProxyHandle = {
       gateway,
       networkId,
@@ -227,7 +284,7 @@ export class RunProxies {
       throw new ProxySetupError('could not start the proxy gateway');
     }
     // until the Actor container has an address: anyone on this network but the network gateway and ourselves
-    gateway.allowSubnet(net.subnet, [net.gateway, host]);
+    gateway.allowSubnet(subnet, [netGateway, host]);
     h.env = {
       APIFY_PROXY_HOSTNAME: host,
       APIFY_PROXY_PORT: String(port),
@@ -280,10 +337,8 @@ export class RunProxies {
   }
 
   /** Joins the created (not yet started) Actor container to the run's network. */
-  async attach(h: ProxyHandle, containerId: string): Promise<void> {
-    await this.docker.connectNetwork(h.networkId, containerId).catch(() => {
-      throw new ProxySetupError("could not join the container to the run's network");
-    });
+  attach(h: ProxyHandle, containerId: string): Promise<void> {
+    return this.join(h.networkId, containerId);
   }
 
   /**
@@ -291,21 +346,8 @@ export class RunProxies {
    * (Docker clears it): nothing is served, and the run ends with the container's own exit.
    */
   async pin(h: ProxyHandle, containerId: string): Promise<void> {
-    // a daemon hiccup is not "no address": ask again before failing a container that is running
-    let c: ContainerInfo | null | undefined;
-    for (let i = 0; c === undefined; i++) {
-      try {
-        c = await this.docker.inspectContainer(containerId);
-      } catch {
-        if (i >= PIN_RETRIES_MS.length)
-          throw new ProxySetupError("could not look up the container's address");
-        await new Promise((r) => setTimeout(r, PIN_RETRIES_MS[i]));
-      }
-    }
-    if (c && !c.running) return h.gateway.setAllowedClients([]);
-    const ip = c?.networks?.[h.networkId];
-    if (!ip) throw new ProxySetupError("the container has no address on the run's network");
-    h.gateway.setAllowedClients([ip]);
+    const ip = await this.addressOn(h.networkId, containerId);
+    h.gateway.setAllowedClients(ip ? [ip] : []);
   }
 
   /**

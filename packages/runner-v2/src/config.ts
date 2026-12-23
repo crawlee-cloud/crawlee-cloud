@@ -38,6 +38,11 @@ export interface RunnerConfig {
    */
   selfContainer: string | null;
   /**
+   * Whether each run's container reaches the API through the run's local API shim (`RUNNER_API_SHIM`, on unless
+   * it is `0`; see the README, "API shim"). Off: the container gets the environment from the job spec as it is.
+   */
+  apiShim: boolean;
+  /**
    * Tests and explicit setups only (`RUNNER_APIFY_PROXY_HOST`, `host` or `host:port`): the one other upstream an
    * apify-mode job spec may name, in place of proxy.apify.com:8000. Never set it on a production runner.
    */
@@ -139,6 +144,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     pullTimeoutSecs: pull,
     jobSpecSigningKey: specKey,
     selfContainer: self,
+    apiShim: env.RUNNER_API_SHIM?.trim() !== '0',
     apifyProxyUpstream,
   };
 }
