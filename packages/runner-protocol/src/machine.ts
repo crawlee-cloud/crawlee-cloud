@@ -92,6 +92,7 @@ export function createState(config: Partial<ProtocolConfig> = {}): ProtocolState
     runners: {},
     namedQueues: {},
     nextOrder: 0,
+    lineageStamped: true,
   };
 }
 
@@ -369,6 +370,21 @@ class Tx {
     this.changed = true;
   }
 
+  /**
+   * A state saved before `lineageId` existed: give every held record its
+   * lineage now, while its ancestors are still held (a prune may remove them
+   * later). Once per state; the flag is then kept.
+   */
+  stampLegacy(): void {
+    if (this.base.lineageStamped === true) return;
+    this.stamped = true;
+    this.changed = true;
+    for (const r of this.allRuns()) {
+      if (r.lineageId === undefined) this.mutRun(r.id).lineageId = lineageOf(this, r);
+    }
+  }
+  private stamped = false;
+
   finish(): ProtocolState {
     if (!this.changed) return this.base;
     // Keep the state minimal: drop shards that deletions emptied.
@@ -387,6 +403,7 @@ class Tx {
       runners: this.runners,
       namedQueues: this.queues,
       nextOrder: this.nextOrder,
+      ...(this.stamped ? { lineageStamped: true as const } : {}),
     };
   }
 
@@ -619,8 +636,9 @@ function heldLiveRetry(tx: Tx, run: RunRecord): boolean {
   let next = run.retryRunId;
   const seen = new Set<string>([run.id]);
   for (let step = 0; next != null && !seen.has(next); step++) {
-    // A chain past the cap can't be shown finished: keep the run.
-    if (step >= CHAIN_CAP) return true;
+    // A chain past the cap can't be walked to its end: keep the run only while
+    // some held member of its lineage is going or inside a window.
+    if (step >= CHAIN_CAP) return lineageActive(tx, run, lineageOf(tx, run));
     seen.add(next);
     const retry = tx.run(next);
     if (!retry) return false;
@@ -646,6 +664,15 @@ function lineageOf(tx: Tx, run: RunRecord): string {
     oldest = parent;
   }
   return oldest.id;
+}
+
+/** Some held run other than `run` in the lineage is going, has a retry pending, or is inside its window. */
+function lineageActive(tx: Tx, run: { id: string }, lineage: string): boolean {
+  for (const r of tx.allRuns()) {
+    if (r.id === run.id || lineageOf(tx, r) !== lineage) continue;
+    if (isLive(r) || windowOpen(tx, r.unconfirmedUntil)) return true;
+  }
+  return false;
 }
 
 /**
@@ -674,6 +701,12 @@ function lineageScan(tx: Tx, run: { id: string }, lineage: string): Outcome | nu
     );
   }
   return null;
+}
+
+/** The first refusal, a live one (`retry_exists`) before an open window, from checks that both ran. */
+function firstRefusal(...outcomes: (Outcome | null)[]): Outcome | null {
+  const refused = outcomes.filter((o): o is Outcome => o !== null);
+  return refused.find((o) => o.rejection?.code === 'retry_exists') ?? refused[0] ?? null;
 }
 
 interface LineageScan {
@@ -1042,6 +1075,13 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
         { runId: m.runId, from: original.status }
       );
     }
+    if (m.lineageId !== undefined && m.lineageId !== lineageOf(tx, original)) {
+      return reject(
+        'invalid_message',
+        `lineageId ${m.lineageId} is not the lineage of run ${m.retryOf}`,
+        { runId: m.runId }
+      );
+    }
   }
   tx.addRun({
     id: m.runId,
@@ -1100,15 +1140,44 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
         `run ${m.runId} is unknown: minEpoch and minLife are required`,
         { runId: m.runId }
       );
-    const lineage = m.lineageId ?? m.runId;
+    // A retry belongs to its original's family: the machine's own record of it wins.
+    const original = m.retryOf !== undefined ? tx.run(m.retryOf) : undefined;
+    let lineage: string;
+    if (original) {
+      lineage = lineageOf(tx, original);
+      if (m.lineageId !== undefined && m.lineageId !== lineage) {
+        return reject(
+          'invalid_message',
+          `lineageId ${m.lineageId} is not the lineage of run ${m.retryOf}`,
+          { runId: m.runId }
+        );
+      }
+    } else if (m.retryOf !== undefined || (m.attempt ?? 0) > 0) {
+      // A pruned retry's family can't be derived: the host must name it.
+      if (m.lineageId === undefined) {
+        // Best effort first: a retry of a lineage root that still runs is a live family.
+        const live =
+          m.retryOf !== undefined ? lineageScan(tx, { id: m.runId }, m.retryOf) : null;
+        return (
+          live ??
+          reject('invalid_message', 'lineageId is required to resurrect a pruned retry', {
+            runId: m.runId,
+          })
+        );
+      }
+      lineage = m.lineageId;
+    } else {
+      lineage = m.lineageId ?? m.runId;
+    }
     // Runs the machine still holds may be retries of this one (or of its ancestors).
     const children = tx
       .allRuns()
       .filter((r) => r.retryOf === m.runId)
       .map((r) => r.id);
-    const blocked =
-      lineageBlock(tx, m.runId, m.retryOf, children) ??
-      lineageScan(tx, { id: m.runId }, lineage);
+    const blocked = firstRefusal(
+      lineageBlock(tx, m.runId, m.retryOf, children),
+      lineageScan(tx, { id: m.runId }, lineage)
+    );
     if (blocked) return blocked;
     tx.addRun({
       id: m.runId,
@@ -1162,17 +1231,18 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
     );
   }
   const lineage = lineageOf(tx, current);
-  const blocked =
-    lineageBlock(tx, m.runId, current.retryOf, [current.retryRunId]) ??
-    lineageScan(tx, current, lineage);
+  const blocked = firstRefusal(
+    lineageBlock(tx, m.runId, current.retryOf, [current.retryRunId]),
+    lineageScan(tx, current, lineage),
+    windowOpen(tx, current.unconfirmedUntil)
+      ? reject(
+          'previous_life_unconfirmed',
+          `the previous life of run ${m.runId} was ended without the runner's word; retry after ${current.unconfirmedUntil}`,
+          { runId: m.runId }
+        )
+      : null
+  );
   if (blocked) return blocked;
-  if (windowOpen(tx, current.unconfirmedUntil)) {
-    return reject(
-      'previous_life_unconfirmed',
-      `the previous life of run ${m.runId} was ended without the runner's word; retry after ${current.unconfirmedUntil}`,
-      { runId: m.runId }
-    );
-  }
   const run = tx.mutRun(m.runId);
   run.lineageId = lineage;
   run.unconfirmedUntil = null;
@@ -2197,6 +2267,7 @@ export function step(
       };
     }
     const tx = new Tx(state, now, sanePings(observed, now));
+    tx.stampLegacy();
     settleAll(tx);
     reviveFromPings(tx);
     const outcome = handle(tx, message);

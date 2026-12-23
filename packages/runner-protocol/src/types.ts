@@ -232,6 +232,12 @@ export interface ProtocolState {
   /** Named local queue → owning runner. */
   namedQueues: Record<string, string>;
   nextOrder: number;
+  /**
+   * Set once every held run has a `lineageId`. A state saved before the field
+   * existed lacks it: the first step stamps each held record from its retry
+   * chain, before a prune can remove its ancestors.
+   */
+  lineageStamped?: true;
 }
 
 // ── Timers ─────────────────────────────────────────────────────────────────
