@@ -171,7 +171,8 @@ class Tx {
     readonly now: number,
     readonly pings: Record<string, number>
   ) {
-    this.config = base.config;
+    // A state saved by an older version may lack newer keys: backfill once, here.
+    this.config = { ...DEFAULT_CONFIG, ...base.config };
     this.shards = base.runShards;
     this.runners = base.runners;
     this.queues = base.namedQueues;
@@ -994,7 +995,11 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       next = retry.retryRunId;
     }
   }
-  if (current.unconfirmedUntil != null && tx.now < current.unconfirmedUntil) {
+  // Fails closed: a non-finite window (corrupted record) counts as open.
+  if (
+    current.unconfirmedUntil != null &&
+    !(Number.isFinite(current.unconfirmedUntil) && tx.now >= current.unconfirmedUntil)
+  ) {
     return reject(
       'previous_life_unconfirmed',
       `the previous life of run ${m.runId} was ended without the runner's word; retry after ${current.unconfirmedUntil}`,
@@ -1616,7 +1621,8 @@ function handle(tx: Tx, m: Message): Outcome {
           run.finishedAt !== null &&
           run.finishedAt < m.finishedBefore &&
           // The old container may still run: keep the run to refuse a resurrect.
-          (run.unconfirmedUntil == null || run.unconfirmedUntil <= tx.now) &&
+          (run.unconfirmedUntil == null ||
+            (Number.isFinite(run.unconfirmedUntil) && run.unconfirmedUntil <= tx.now)) &&
           // Never a retry this very step asked for: its effect is still unapplied.
           !tx.freshRetries.has(run.id) &&
           (!run.retryPending || m.includePendingRetries === true)
