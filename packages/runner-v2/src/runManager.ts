@@ -321,7 +321,9 @@ export class RunManager {
     // given the spec's own repository, so it only checks that the image is pinned
     const repo = pinnedRepository(spec.container.image);
     if (!repo) return decline('image_not_pinned');
-    const check = checkJobSpec(spec.container, [repo], { volumePrefix: volumePrefix(runId) });
+    const check = checkJobSpec(spec.container, [repo], {
+      volumePrefix: volumePrefix(runId, epoch),
+    });
     if (!check.ok || !check.vetted) return decline('refused', check.refusals.join(','));
     let proxy: JobSpecProxy | null = null;
     if (spec.proxy !== undefined) {
@@ -1247,9 +1249,13 @@ export class RunManager {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** This run's volume names must start with this (see `checkJobSpec`). */
-export function volumePrefix(runId: string): string {
-  return `ccrun-${runId}-`;
+/**
+ * This life's volume names must start with this (see `checkJobSpec`). The epoch is in it, so a run brought back as a
+ * new life never meets a volume the earlier one left, and the one-prefix-per-name rule still holds: what follows the
+ * prefix has no separator.
+ */
+export function volumePrefix(runId: string, epoch: number): string {
+  return `ccrun-${runId}-${epoch}-`;
 }
 
 /** The longest prefix of `s` whose frame stays under the size limit (JSON escapes can grow the text). */
