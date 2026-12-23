@@ -143,6 +143,48 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
   const highTransform = new Map<string, number>();
   // Highest issued n per run, epoch and kind: it only grows, so an issued number is never issued twice.
   const highIssued = new Map<string, number>();
+  // The retry family of every run id, tracked here from what happened when the run was
+  // created (a retry joins the family its original had; a new run starts its own or the
+  // one it named), never read back from the machine. Kept across prunes.
+  const family = new Map<string, string>();
+  // Attempt and original of each run as created: what a host passes for a pruned run.
+  const origin = new Map<string, { attempt: number; retryOf: string | null }>();
+  // The family a new run (created, or recreated after a prune) belongs to, by history.
+  const familyOf = (m: { runId: string; retryOf?: string; lineageId?: string }): string =>
+    m.retryOf !== undefined && getRun(state, m.retryOf) !== undefined
+      ? (family.get(m.retryOf) ?? m.retryOf)
+      : (m.lineageId ?? m.runId);
+  /** A copy of the state as an older version saved it: no lineage on runs whose family is derivable. */
+  const legacy = (st: ProtocolState): ProtocolState => {
+    const copy: ProtocolState = JSON.parse(JSON.stringify(st));
+    delete copy.lineageStamped;
+    const held = (id: string) => copy.runShards[runShardKey(id, copy.runShardCount)]?.[id];
+    for (const shard of Object.values(copy.runShards)) {
+      for (const run of Object.values(shard)) {
+        // Only where the old rule gives the true family: the chain up is held and its root names no other family.
+        let root = run;
+        const seenIds = new Set([run.id]);
+        let complete = true;
+        while (root.retryOf != null) {
+          const parent = held(root.retryOf);
+          if (!parent || seenIds.has(parent.id)) {
+            complete = false;
+            break;
+          }
+          seenIds.add(parent.id);
+          root = parent;
+        }
+        if (
+          complete &&
+          family.get(root.id) === root.id &&
+          family.get(run.id) === root.id &&
+          chance(0.7)
+        )
+          delete run.lineageId;
+      }
+    }
+    return copy;
+  };
 
   const epochFor = (runId: string): number => {
     const e = getRun(state, runId)?.epoch ?? 0;
@@ -175,6 +217,16 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       ...(chance(0.5) ? { minEpoch: Math.floor(rnd() * 8) } : {}),
       ...(chance(0.5) ? { minLife: 1 + Math.floor(rnd() * 4) } : {}),
     };
+  };
+
+  /** Another held run of the same family as `id`, live or unconfirmed, or null. */
+  const familyLive = (id: string, at: number): string | null => {
+    const mine = family.get(id);
+    for (const r of allHeld(state)) {
+      if (r.id !== id && mine !== undefined && family.get(r.id) === mine && isLiveRun(r, at))
+        return r.id;
+    }
+    return null;
   };
 
   const randomMessage = (): unknown => {
@@ -250,6 +302,8 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       pick([
         'create',
         'create',
+        'retry',
+        'retry',
         'resurrect',
         'resurrect',
         'abort',
@@ -288,9 +342,43 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           memoryMb: pick([0, 512, 2048]),
           labels: chance(0.2) ? ['browser'] : [],
           timeoutMs: chance(0.3) ? pick([10_000, 120_000]) : null,
-          maxRetriesOnLost: pick([0, 0, 1]),
+          maxRetriesOnLost: pick([0, 1, 1, 2]),
+          ...(chance(0.1) ? { lineageId: pick(RUNS) } : {}),
         };
-      case 'resurrect':
+      case 'retry': {
+        // The host creating the retry the machine asked for.
+        const pending = listRuns(state).filter((r) => r.retryPending);
+        if (pending.length === 0) return { type: 'api.create_run', runId };
+        const original = pick(pending);
+        const free = RUNS.filter((id) => getRun(state, id) === undefined);
+        return {
+          type: 'api.create_run',
+          runId: free.length > 0 ? pick(free) : runId,
+          retryOf: original.id,
+          attempt: original.attempt + 1,
+          maxRetriesOnLost: pick([0, 1, 1, 2]),
+          ...(chance(0.2) ? { lineageId: family.get(original.id) } : {}),
+        };
+      }
+      case 'resurrect': {
+        // A host that kept its records recreates a pruned run with what it knows.
+        const o = getRun(state, runId) === undefined ? origin.get(runId) : undefined;
+        const passPair = chance(0.8);
+        const known = o
+          ? {
+              ...(passPair
+                ? { attempt: o.attempt, ...(o.retryOf !== null ? { retryOf: o.retryOf } : {}) }
+                : {}),
+              // With and without the family it knows (never a wrong one: the machine can't tell).
+              // A host that names no original has to name the family when it isn't the run's own.
+              ...(chance(0.5) || (family.get(runId) !== runId && (!passPair || o.retryOf === null))
+                ? { lineageId: family.get(runId) }
+                : {}),
+            }
+          : {
+              ...(chance(0.2) ? { attempt: pick([0, 1, 2]), retryOf: pick(RUNS) } : {}),
+              ...(chance(0.3) ? { lineageId: pick(RUNS) } : {}),
+            };
         return {
           type: 'api.resurrect_run',
           runId,
@@ -298,10 +386,10 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           ...(chance(0.2) ? { memoryMb: pick([0, 512, 2048]) } : {}),
           ...(chance(0.2) ? { labels: chance(0.5) ? ['browser'] : [] } : {}),
           ...(chance(0.2) ? { timeoutMs: pick([null, 10_000]) } : {}),
-          ...(chance(0.2) ? { attempt: pick([0, 1, 2]), retryOf: pick(RUNS) } : {}),
           ...(chance(0.4) ? { clearUnrecoverable: chance(0.5) } : {}),
-          ...(chance(0.3) ? { lineageId: pick(RUNS) } : {}),
+          ...known,
         };
+      }
       case 'abort':
         return { type: 'api.abort', runId };
       case 'transform': {
@@ -512,11 +600,17 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           () => `${where()}: resurrect of ${id} with a live retry ${before.retryRunId}`
         );
         // No other run of its lineage (retryOf up, retryRunId down) may be going or inside a window.
-        const bad = lineageLive(prev, before, now) ?? sameLineageLive(prev, before, now);
+        const bad = lineageLive(prev, before, now) ?? familyLive(id, now);
         check(bad === null, () => `${where()}: resurrect of ${id} with ${bad} live in its lineage`);
         seen.add('resurrect');
       } else if (resurrect && result.rejection !== undefined && TERMINAL.has(before.status)) {
-        check(after === before, () => `${where()}: refused resurrect changed ${id}`);
+        // A saved record without a lineage is stamped by the first step; nothing else changes.
+        check(
+          after === before ||
+            (before.lineageId === undefined &&
+              JSON.stringify({ ...after, lineageId: undefined }) === JSON.stringify(before)),
+          () => `${where()}: refused resurrect changed ${id}`
+        );
       }
       if (TERMINAL.has(before.status) && !resurrected) {
         check(
@@ -539,16 +633,24 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
         (message as { type?: unknown; runId?: unknown } | null)?.type === 'api.resurrect_run' &&
         (message as { runId?: unknown }).runId === run.id
       ) {
-        // A pruned run came back: nothing in its lineage (by id, default its own) may be live.
-        const lineage = (message as { lineageId?: string }).lineageId ?? run.id;
+        // A pruned run came back: nothing of its family may be live (family by history, not by the machine's record).
+        const lineage = family.get(run.id) ?? familyOf(message as { runId: string });
         const other = allHeld(prev).find(
-          (r) => r.id !== run.id && rootOf(prev, r) === lineage && isLiveRun(r, now)
+          (r) => r.id !== run.id && family.get(r.id) === lineage && isLiveRun(r, now)
         );
         check(
           other === undefined,
           () =>
-            `${where()}: pruned resurrect of ${run.id} with ${other?.id} live in lineage ${lineage}`
+            `${where()}: pruned resurrect of ${run.id} with ${other?.id} live in family ${lineage}`
         );
+        if (!family.has(run.id)) {
+          family.set(run.id, lineage);
+          origin.set(run.id, {
+            attempt: run.attempt,
+            retryOf: (message as { retryOf?: string }).retryOf ?? null,
+          });
+        }
+        if (origin.get(run.id)?.retryOf != null) seen.add('pruned resurrect of a retry');
       }
       if (!getRun(prev, run.id)) {
         highRestart.delete(run.id);
@@ -650,6 +752,20 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       highRestart.set(run.id, Math.max(highRestart.get(run.id) ?? 0, run.restartCount ?? 0));
       highTransform.set(run.id, Math.max(highTransform.get(run.id) ?? 0, run.transformCount ?? 0));
       if (created) {
+        const m = message as { retryOf?: string; attempt?: number };
+        // A real host never reuses an id: when the fuzz does, what it knew of pruned runs
+        // (their family, original and attempt) may name the old run, so forget it.
+        if (family.has(run.id)) {
+          for (const k of [...family.keys()]) {
+            if (getRun(next, k) === undefined) {
+              family.delete(k);
+              origin.delete(k);
+            }
+          }
+        }
+        family.set(run.id, familyOf(message as { runId: string }));
+        origin.set(run.id, { attempt: m.attempt ?? 0, retryOf: m.retryOf ?? null });
+        if (m.retryOf !== undefined) seen.add('retry created');
         highEpoch.delete(run.id);
         lastLife.delete(run.id);
         for (const k of [...terminalEvents.keys()])
@@ -832,6 +948,10 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
   };
 
   for (let i = 0; i < steps; i++) {
+    if (chance(0.02)) {
+      state = deepFreeze(legacy(state));
+      seen.add('legacy state');
+    }
     // Advance the clock, firing due timers the way a host would.
     if (chance(0.4)) {
       const target = now + Math.floor(rnd() * pick([5_000, 30_000, 60_000, 400_000]));
@@ -878,32 +998,8 @@ function liveBelow(state: ProtocolState, run: RunRecord, now: number): string | 
   return null;
 }
 
-/** The lineage a record belongs to, written independently of src: stored id, else the oldest held ancestor. */
-function rootOf(state: ProtocolState, run: RunRecord): string {
-  if (run.lineageId !== undefined) return run.lineageId;
-  let cur = run;
-  const seen = new Set<string>([run.id]);
-  for (let i = 0; i < 64 && cur.retryOf != null; i++) {
-    const parent = getRun(state, cur.retryOf);
-    if (!parent || seen.has(parent.id)) break;
-    if (parent.lineageId !== undefined) return parent.lineageId;
-    seen.add(parent.id);
-    cur = parent;
-  }
-  return cur.id;
-}
-
 function allHeld(state: ProtocolState): RunRecord[] {
   return Object.values(state.runShards).flatMap((shard) => Object.values(shard ?? {}));
-}
-
-/** Any other held run with the same lineage that is live or unconfirmed, or null. */
-function sameLineageLive(state: ProtocolState, run: RunRecord, now: number): string | null {
-  const root = rootOf(state, run);
-  for (const r of allHeld(state)) {
-    if (r.id !== run.id && rootOf(state, r) === root && isLiveRun(r, now)) return r.id;
-  }
-  return null;
 }
 
 /** A run, other than `run`, in its lineage that is live or unconfirmed, or null. */
@@ -931,13 +1027,16 @@ describe('fuzz: random message sequences', () => {
     for (let seed = 1; seed <= 1000; seed++) runSequence(seed, 250, edges, seen);
     expect([...seen].sort()).toEqual([
       'exclusive offer',
+      'legacy state',
       'metamorph done',
       'pending transform',
       'pruned resurrect',
+      'pruned resurrect of a retry',
       'reboot done',
       'removal',
       'removal refused',
       'resurrect',
+      'retry created',
     ]);
     // The generator is not vacuous: across the seeds it walks every edge of
     // the lifecycle, so the invariants above were checked on all of them.

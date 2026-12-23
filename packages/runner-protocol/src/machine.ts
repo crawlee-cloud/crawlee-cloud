@@ -859,6 +859,8 @@ function settleRun(tx: Tx, id: string): void {
       if (run.lease.expiresAt <= now) {
         const stopping = tx.mutRun(id);
         const endedAt = run.lease.expiresAt;
+        // Read before finalize: `run` may already be this tx's own copy (stamped), which finalize clears.
+        const granted = run.lease.grantedUntil ?? endedAt;
         tx.finalize(stopping, run.status === 'ABORTING' ? 'ABORTED' : 'TIMED_OUT', {
           leaseEnd: endedAt,
           // A renewed lease only lapses at the stop deadline (capLease).
@@ -866,7 +868,7 @@ function settleRun(tx: Tx, id: string): void {
           at: endedAt,
         });
         // The runner kept the lease it was granted, not the one capLease shortened.
-        holdWindow(stopping, windowEnd(tx, Math.max(endedAt, run.lease.grantedUntil ?? endedAt)));
+        holdWindow(stopping, windowEnd(tx, Math.max(endedAt, granted)));
         continue;
       }
     }
@@ -1099,7 +1101,8 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
     maxRetriesOnLost: m.maxRetriesOnLost ?? 0,
     attempt: m.attempt ?? 0,
     retryOf: m.retryOf ?? null,
-    lineageId: m.retryOf !== undefined ? lineageOf(tx, tx.run(m.retryOf)!) : (m.lineageId ?? m.runId),
+    lineageId:
+      m.retryOf !== undefined ? lineageOf(tx, tx.run(m.retryOf)!) : (m.lineageId ?? m.runId),
     retryRunId: null,
     retryPending: false,
     offerExpiresAt: null,
@@ -1156,8 +1159,7 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       // A pruned retry's family can't be derived: the host must name it.
       if (m.lineageId === undefined) {
         // Best effort first: a retry of a lineage root that still runs is a live family.
-        const live =
-          m.retryOf !== undefined ? lineageScan(tx, { id: m.runId }, m.retryOf) : null;
+        const live = m.retryOf !== undefined ? lineageScan(tx, { id: m.runId }, m.retryOf) : null;
         return (
           live ??
           reject('invalid_message', 'lineageId is required to resurrect a pruned retry', {
