@@ -636,3 +636,58 @@ describe('api.resurrect_run: round 2 (re-review probe scenarios)', () => {
     expect(getRun(sim.state, 'run1')).toBeUndefined();
   });
 });
+
+describe('api.resurrect_run: round 3 (persisted state without newer config keys)', () => {
+  /** A state saved before `runnerLeaseGraceMs` existed. */
+  const legacy = (sim: Sim, ...keys: (keyof ProtocolState['config'])[]) => {
+    const config = { ...sim.state.config } as Record<string, unknown>;
+    for (const k of keys) delete config[k];
+    sim.state = { ...sim.state, config: config as ProtocolState['config'] };
+  };
+
+  it('a config lacking runnerLeaseGraceMs still holds the window after LOST grace expiry', () => {
+    const sim = new Sim();
+    sim.enroll('r1');
+    legacy(sim, 'runnerLeaseGraceMs');
+    sim.startRun('run1', 'r1');
+    sim.advance(LEASE_TTL_MS + DEFAULT_CONFIG.lostGraceMs + 1);
+    expect(sim.run('run1').status).toBe('FAILED');
+    expect(Number.isFinite(sim.run('run1').unconfirmedUntil)).toBe(true);
+    expect(resurrect(sim).rejection?.code).toBe('previous_life_unconfirmed');
+  });
+
+  it('a config lacking every numeric key still computes finite windows', () => {
+    const sim = new Sim();
+    sim.enroll('r1');
+    legacy(
+      sim,
+      ...(Object.keys(DEFAULT_CONFIG).filter(
+        (k) => k !== 'leaseTtlMs'
+      ) as (keyof ProtocolState['config'])[])
+    );
+    sim.startRun('run1', 'r1');
+    sim.advance(LEASE_TTL_MS + DEFAULT_CONFIG.lostGraceMs + 1);
+    expect(Number.isFinite(sim.run('run1').unconfirmedUntil)).toBe(true);
+    expect(resurrect(sim).rejection?.code).toBe('previous_life_unconfirmed');
+  });
+
+  it.each([NaN, Infinity])('a non-finite stored unconfirmedUntil (%s) refuses', (bad) => {
+    const sim = new Sim();
+    sim.enroll('r1');
+    sim.startRun('run1', 'r1');
+    sim.advance(LEASE_TTL_MS + DEFAULT_CONFIG.lostGraceMs + 1);
+    sim.run('run1').unconfirmedUntil = bad;
+    sim.advance(10 * 24 * 3600_000);
+    expect(resurrect(sim).rejection?.code).toBe('previous_life_unconfirmed');
+  });
+
+  it('prune keeps a run whose window is non-finite', () => {
+    const sim = new Sim();
+    sim.enroll('r1');
+    sim.startRun('run1', 'r1');
+    sim.advance(LEASE_TTL_MS + DEFAULT_CONFIG.lostGraceMs + 1);
+    sim.run('run1').unconfirmedUntil = NaN;
+    sim.send({ type: 'host.prune_runs', finishedBefore: sim.now + 1 } as never);
+    expect(getRun(sim.state, 'run1')).toBeDefined();
+  });
+});
