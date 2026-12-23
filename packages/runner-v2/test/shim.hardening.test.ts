@@ -55,7 +55,8 @@ async function api(): Promise<Api> {
         res.setHeader('location', a.location);
         return void res.end();
       }
-      res.end(`resp-for ${req.url}`);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ respFor: req.url }));
     });
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -193,7 +194,7 @@ describe('shim: runs share nothing upstream', () => {
       `POST /v2/a?token=TA HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n${chunked.replace('T HTTP', 'TA HTTP')}`
     );
     const r = await fetch(`${B.base}/v2/b?token=TB`);
-    expect(await r.text()).toBe('resp-for /v2/b?token=TB');
+    expect(await r.json()).toEqual({ respFor: '/v2/b?token=TB' });
   });
 });
 
@@ -286,7 +287,7 @@ describe('shim: request target', () => {
   it.each([
     ['a fragment', '/v2/a?token=T#&token=OTHER'],
     ['a backslash', '/\\evil.example/v2?token=T'],
-    ['a control character', '/v2/a%00?token=T'.replace('%00', '\u0001')],
+    ['a control character', '/v2/a\u0001?token=T'],
   ])('%s is refused 400 before authorising', async (_n, target) => {
     const a = await api();
     const { port } = await shim(a);
