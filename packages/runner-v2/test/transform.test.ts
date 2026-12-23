@@ -15,6 +15,8 @@ import {
 } from '../src/runManager.js';
 import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
 import { LABEL_PROXY } from '../src/proxy/runProxy.js';
+import { LABEL_SHIM } from '../src/shim/runShim.js';
+import { ApiShim, type ShimOptions } from '../src/shim/server.js';
 import type { ContainerRequest } from '../src/docker.js';
 import { FakeDocker } from './fakeDocker.js';
 import { newSigner, seal } from './seal.js';
@@ -1032,5 +1034,181 @@ describe('review findings (fix round 3)', () => {
     await until(() => answers('runner.metamorphed').length === 1);
     const fresh = [...docker.containers.values()][0]!;
     expect(fresh.req.env.ACTOR_TIMEOUT_AT).toBeUndefined();
+  });
+});
+
+describe('the API shim through a metamorph and a reboot', () => {
+  const shimCfg = (): RunnerConfig =>
+    loadConfig({
+      RUNNER_API_URL: 'http://127.0.0.1:9',
+      RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*',
+      RUNNER_MEMORY_MB: '1024',
+      RUNNER_SLOTS: '2',
+      RUNNER_API_SHIM: '1',
+    });
+  let shims: ApiShim[];
+  let closes: Map<ApiShim, number>;
+  let gws: ProxyGateway[];
+  const makeSh = () =>
+    new RunManager(shimCfg(), id, docker, (m) => sent.push(m), {
+      log: () => {},
+      timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+      fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+      proxyGateway: (o: GatewayOptions) => {
+        const g = new ProxyGateway({ ...o, host: '127.0.0.1' });
+        gws.push(g);
+        return g;
+      },
+      apiShim: (o: ShimOptions) => {
+        const s = new ApiShim({ ...o, host: '127.0.0.1' });
+        const close = s.close.bind(s);
+        s.close = () => {
+          closes.set(s, (closes.get(s) ?? 0) + 1);
+          return close();
+        };
+        shims.push(s);
+        return s;
+      },
+      inContainer: () => false,
+    });
+  const allowed = (s: ApiShim) =>
+    [...((s as unknown as { allowed: Set<string> | null }).allowed ?? [])].sort();
+  const newest = () => [...docker.containers.values()].at(-1)!;
+  const ipOf = (cid: string) => {
+    for (const n of docker.networks.values()) {
+      const ip = n.members.get(cid);
+      if (ip) return ip;
+    }
+    return undefined;
+  };
+  beforeEach(() => {
+    shims = [];
+    closes = new Map();
+    gws = [];
+  });
+  afterEach(() => {
+    for (const g of gws) void g.close().catch(() => {});
+    for (const s of shims) void s.close().catch(() => {});
+  });
+
+  for (const withProxy of [false, true]) {
+    const proxy = withProxy ? { proxy: { mode: 'direct' as const } } : {};
+    describe(withProxy ? 'a run with a proxy' : 'a run without a proxy', () => {
+      it('keeps its one shim: same URL, label, network and exactly the new container served', async () => {
+        const rm = makeSh();
+        await startRun(rm, spec(proxy));
+        const oldId = docker.first;
+        const oldEnv = docker.containers.get(oldId).req.env;
+        expect(shims).toHaveLength(1);
+        rm.onMetamorph(metamorph(next(proxy)));
+        await until(() => answers('runner.metamorphed').length === 1);
+        expect(shims).toHaveLength(1);
+        const fresh = newest();
+        expect(fresh.id).not.toBe(oldId);
+        expect(fresh.req.env.APIFY_API_BASE_URL).toBe(oldEnv.APIFY_API_BASE_URL);
+        expect(fresh.req.labels[LABEL_SHIM]).toBe('1');
+        expect(docker.networks.size).toBe(1);
+        const [net] = [...docker.networks.values()];
+        const ip = net!.members.get(fresh.id);
+        expect(ip).toBeTruthy();
+        expect(allowed(shims[0])).toEqual([ip]);
+        // joined once (the proxy's network is the shim's)
+        expect(calls(`connectNetwork ${net!.id} ${fresh.id}`)).toHaveLength(1);
+        expect(closes.get(shims[0]) ?? 0).toBe(0);
+      });
+
+      it('closes the shim exactly once when the run ends after a metamorph', async () => {
+        const rm = makeSh();
+        await startRun(rm, spec(proxy));
+        rm.onMetamorph(metamorph(next(proxy)));
+        await until(() => answers('runner.metamorphed').length === 1);
+        docker.finish(newest().id, 0);
+        await until(() => statuses().includes('SUCCEEDED'));
+        expect(closes.get(shims[0])).toBe(1);
+      });
+    });
+  }
+
+  it('a failed metamorph closes the shim exactly once', async () => {
+    const rm = makeSh();
+    await startRun(rm, spec());
+    docker.startFails = 'no way';
+    rm.onMetamorph(metamorph(next()));
+    await until(() => statuses().includes('FAILED'));
+    expect(shims).toHaveLength(1);
+    expect(closes.get(shims[0])).toBe(1);
+  });
+
+  it('after a runner restart following a metamorph the shim is back, serving the new container', async () => {
+    const rm = makeSh();
+    await startRun(rm, spec());
+    const port = shims[0].address?.port;
+    rm.onMetamorph(metamorph(next()));
+    await until(() => answers('runner.metamorphed').length === 1);
+    const fresh = newest();
+    rm.dispose();
+    await shims[0].close();
+    const before = shims.length;
+    const rm2 = makeSh();
+    expect(await rm2.recover()).toBe(1);
+    await until(() => shims.length === before + 1);
+    const back = shims.at(-1);
+    await until(() => allowed(back).length === 1);
+    expect(back.address?.port).toBe(port);
+    expect(allowed(back)).toEqual([ipOf(fresh.id)]);
+    rm2.dispose();
+  });
+
+  it('a reboot pins the shim to the container after the restart', async () => {
+    const rm = makeSh();
+    await startRun(rm, spec());
+    const pins: string[][] = [];
+    const orig = shims[0].setAllowedClients.bind(shims[0]);
+    shims[0].setAllowedClients = (ips: string[]) => {
+      pins.push(ips);
+      return orig(ips);
+    };
+    const c = docker.first;
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+    expect(pins.length).toBeGreaterThan(0);
+    expect(pins.at(-1)).toEqual([ipOf(c)]);
+    expect(allowed(shims[0])).toEqual([ipOf(c)]);
+  });
+
+  it('a metamorph that needs a shim the run does not have is refused (spec_shim_changed), the old container keeps running', async () => {
+    const rm = makeSh();
+    await startRun(rm, spec({ env: {} }));
+    expect(shims).toHaveLength(0);
+    const old = docker.first;
+    rm.onMetamorph(metamorph(next({ env: { APIFY_TOKEN: 'tok' } })));
+    await until(() => statuses().includes('FAILED'));
+    expect(String(sent.filter((m) => m.status === 'FAILED')[0].statusMessage)).toMatch(
+      /spec_shim_changed/
+    );
+    expect(calls('stopContainer')).toHaveLength(0);
+    expect(calls('pullImage')).toHaveLength(1); // the run's own
+    expect(calls(`startContainer ${old}`)).toHaveLength(1);
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+  });
+
+  it('a metamorph from a shim run to a container with no network is allowed, and gets no shim', async () => {
+    const rm = makeSh();
+    await startRun(rm, spec());
+    rm.onMetamorph(
+      metamorph(
+        next({
+          container: {
+            image: `ghcr.io/acme/other@${DIGEST2}`,
+            networkMode: 'none',
+            mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+          },
+        })
+      )
+    );
+    await until(() => answers('runner.metamorphed').length === 1);
+    const fresh = newest();
+    expect(fresh.req.labels[LABEL_SHIM]).toBeUndefined();
+    expect(fresh.req.env.APIFY_API_BASE_URL).toBeUndefined();
   });
 });

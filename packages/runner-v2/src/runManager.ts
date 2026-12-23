@@ -1242,6 +1242,8 @@ export class RunManager {
       run.followSince = Math.floor((this.deps.now ?? Date.now)() / 1000);
       await this.docker.startContainer(cid);
       if (run.proxy && run.onNetwork && !run.revoked) await this.proxies.pin(run.proxy, cid);
+      // Docker may give the restarted container another address: serve that one
+      if (run.shim && !run.revoked) await this.shims.pin(run.shim, cid);
     } catch (e) {
       if (await this.transformGone(run)) return 'ended';
       await this.finishFailed(
@@ -1322,6 +1324,10 @@ export class RunManager {
     const noNet = vetted.networkMode === 'none';
     if (!noNet && (spec.proxy?.mode ?? null) !== (run.proxy?.mode ?? null))
       return refuse('spec_proxy_changed');
+    // the run's shim stays as it is too: a run that has none cannot get one now (its network and listener are made
+    // before the container). Going to a container with no network is allowed: it gets no shim, as with the proxy.
+    if (!noNet && !run.shim && this.cfg.apiShim && spec.env.APIFY_TOKEN)
+      return refuse('spec_shim_changed');
     if (
       !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
       !isAllowed(repo, this.cfg.allowedImages)
@@ -1397,6 +1403,7 @@ export class RunManager {
       if (await this.transformGone(run)) return 'ended';
       if (spec.input) run.inputKey = inputKey;
       const px = noNet ? null : run.proxy;
+      const sh = noNet ? null : run.shim;
       run.onNetwork = false;
       const env: Record<string, string> = {
         ...spec.env,
@@ -1409,6 +1416,8 @@ export class RunManager {
           : {}),
         // the runner's own APIFY_PROXY_* win over the spec's
         ...(px ? px.env : {}),
+        // and the shim's: the same address as before, whatever the spec's APIFY_API_BASE_URL says
+        ...(sh ? sh.env : {}),
       };
       if (run.deadline) {
         env.ACTOR_TIMEOUT_AT = new Date(run.deadline).toISOString();
@@ -1426,6 +1435,7 @@ export class RunManager {
           [LABEL_METAMORPH]: String(n),
           ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
           ...(px ? { [LABEL_PROXY]: px.mode } : {}),
+          ...(sh ? { [LABEL_SHIM]: '1' } : {}),
           ...(run.inputKey !== 'INPUT' ? { [LABEL_INPUT_KEY]: run.inputKey } : {}),
         },
         // the run's memory is kept (it is what the slot was reserved for), and so is its timeout
@@ -1445,8 +1455,13 @@ export class RunManager {
         run.onNetwork = true;
         if (await this.transformGone(run)) return 'ended';
       }
+      if (sh) {
+        await this.shims.attach(sh, run.containerId, px?.networkId === sh.networkId);
+        if (await this.transformGone(run)) return 'ended';
+      }
       await this.docker.startContainer(run.containerId);
       if (px && !run.revoked) await this.proxies.pin(px, run.containerId);
+      if (sh && !run.revoked) await this.shims.pin(sh, run.containerId);
     } catch (e) {
       if (await this.transformGone(run)) return 'ended';
       await this.finishFailed(
