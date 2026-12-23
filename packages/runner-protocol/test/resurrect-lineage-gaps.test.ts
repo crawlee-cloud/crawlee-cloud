@@ -6,7 +6,8 @@ const CHEAP = { lostGraceMs: 0, runnerLeaseGraceMs: 0, stopTimeoutMs: 1 };
 const resurrect = (sim: Sim, runId: string, extra: object = {}) =>
   sim.send({ type: 'api.resurrect_run', runId, ...extra } as never);
 const drop = (sim: Sim, id: string) => {
-  for (const s of Object.values(sim.state.runShards)) if (s && id in s) delete (s as Record<string, unknown>)[id];
+  for (const s of Object.values(sim.state.runShards))
+    if (s && id in s) delete (s as Record<string, unknown>)[id];
 };
 const held = (sim: Sim) =>
   Object.values(sim.state.runShards).reduce((n, s) => n + Object.keys(s ?? {}).length, 0);
@@ -20,7 +21,13 @@ function liveChain(ids: string[]) {
   ids.forEach((id, i) => {
     sim.advance(LEASE_TTL_MS + 2);
     sim.enroll(`r-${id}`, { slots: 4 });
-    sim.send({ type: 'api.create_run', runId: id, retryOf: prev, attempt: i + 1, maxRetriesOnLost: 10 } as never);
+    sim.send({
+      type: 'api.create_run',
+      runId: id,
+      retryOf: prev,
+      attempt: i + 1,
+      maxRetriesOnLost: 10,
+    } as never);
     const e = sim.run(id).epoch;
     sim.accept(id, `r-${id}`, e);
     sim.report(id, `r-${id}`, e, 1, 'RUNNING');
@@ -45,7 +52,13 @@ function finishedChain(n: number) {
     sim.advance(LEASE_TTL_MS + 2);
     const id = `x${i}`;
     sim.enroll(`r-${id}`);
-    sim.send({ type: 'api.create_run', runId: id, retryOf: prev, attempt: i, maxRetriesOnLost: i < n ? 100 : 0 } as never);
+    sim.send({
+      type: 'api.create_run',
+      runId: id,
+      retryOf: prev,
+      attempt: i,
+      maxRetriesOnLost: i < n ? 100 : 0,
+    } as never);
     const e = sim.run(id).epoch;
     sim.accept(id, `r-${id}`, e);
     sim.report(id, `r-${id}`, e, 1, 'RUNNING');
@@ -109,7 +122,9 @@ describe('round-3 rulings', () => {
 
   it('a pruned resurrect of B under held A joins A, so A is then refused retry_exists while B runs', () => {
     const sim = finishedRun('A');
-    expect(resurrect(sim, 'B', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'A' }).rejection).toBeUndefined();
+    expect(
+      resurrect(sim, 'B', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'A' }).rejection
+    ).toBeUndefined();
     expect(sim.run('B').lineageId).toBe('A');
     expect(resurrect(sim, 'A').rejection?.code).toBe('retry_exists');
   });
@@ -120,9 +135,19 @@ describe('round-3 rulings', () => {
     const noId = resurrect(sim, 'B', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'gone' });
     expect(noId.rejection?.code).toBe('invalid_message');
     expect(noId.rejection?.message).toContain('lineageId is required');
-    expect(resurrect(sim, 'B', { minEpoch: 5, minLife: 2, attempt: 2 }).rejection?.code).toBe('invalid_message');
+    expect(resurrect(sim, 'B', { minEpoch: 5, minLife: 2, attempt: 2 }).rejection?.code).toBe(
+      'invalid_message'
+    );
     expect(sim.state).toBe(before);
-    expect(resurrect(sim, 'B', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'gone', lineageId: 'gone' }).rejection).toBeUndefined();
+    expect(
+      resurrect(sim, 'B', {
+        minEpoch: 5,
+        minLife: 2,
+        attempt: 1,
+        retryOf: 'gone',
+        lineageId: 'gone',
+      }).rejection
+    ).toBeUndefined();
     expect(sim.run('B').lineageId).toBe('gone');
     expect(resurrect(sim, 'F', { minEpoch: 5, minLife: 2 }).rejection).toBeUndefined();
     expect(sim.run('F').lineageId).toBe('F');
@@ -131,20 +156,41 @@ describe('round-3 rulings', () => {
   it('a lineageId that differs from the held original is invalid_message on a pruned resurrect and on create_run', () => {
     const sim = finishedRun('R');
     const before = sim.state;
-    const r = resurrect(sim, 'X', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'R', lineageId: 'OTHER' });
+    const r = resurrect(sim, 'X', {
+      minEpoch: 5,
+      minLife: 2,
+      attempt: 1,
+      retryOf: 'R',
+      lineageId: 'OTHER',
+    });
     expect(r.rejection?.code).toBe('invalid_message');
     expect(sim.state).toBe(before);
-    expect(resurrect(sim, 'X', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'R', lineageId: 'R' }).rejection).toBeUndefined();
+    expect(
+      resurrect(sim, 'X', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'R', lineageId: 'R' })
+        .rejection
+    ).toBeUndefined();
 
     const lost = new Sim(CHEAP);
     lost.enroll('r1', { slots: 4 });
     lost.startRun('L', 'r1', { maxRetriesOnLost: 1 });
     lost.advance(LEASE_TTL_MS + 2);
     expect(lost.run('L').retryPending).toBe(true);
-    const bad = lost.send({ type: 'api.create_run', runId: 'L2', retryOf: 'L', attempt: 1, lineageId: 'OTHER' } as never);
+    const bad = lost.send({
+      type: 'api.create_run',
+      runId: 'L2',
+      retryOf: 'L',
+      attempt: 1,
+      lineageId: 'OTHER',
+    } as never);
     expect(bad.rejection?.code).toBe('invalid_message');
     expect(getRun(lost.state, 'L2')).toBeUndefined();
-    const ok = lost.send({ type: 'api.create_run', runId: 'L2', retryOf: 'L', attempt: 1, lineageId: 'L' } as never);
+    const ok = lost.send({
+      type: 'api.create_run',
+      runId: 'L2',
+      retryOf: 'L',
+      attempt: 1,
+      lineageId: 'L',
+    } as never);
     expect(ok.rejection).toBeUndefined();
     expect(lost.run('L2').lineageId).toBe('L');
   });
@@ -158,7 +204,13 @@ describe('round-3 rulings', () => {
       sim.advance(LEASE_TTL_MS + 2);
       const id = `x${i}`;
       sim.enroll(`r-${id}`);
-      sim.send({ type: 'api.create_run', runId: id, retryOf: prev, attempt: i, maxRetriesOnLost: 100 } as never);
+      sim.send({
+        type: 'api.create_run',
+        runId: id,
+        retryOf: prev,
+        attempt: i,
+        maxRetriesOnLost: 100,
+      } as never);
       const e = sim.run(id).epoch;
       sim.accept(id, `r-${id}`, e);
       sim.report(id, `r-${id}`, e, 1, 'RUNNING');
@@ -190,7 +242,9 @@ describe('round-3 rulings', () => {
     sim.startRun('A', 'r1', {});
     sim.report('A', 'r1', sim.run('A').epoch, 2, 'SUCCEEDED');
     sim.advance(60_000);
-    expect(resurrect(sim, 'B', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'A' }).rejection).toBeUndefined();
+    expect(
+      resurrect(sim, 'B', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'A' }).rejection
+    ).toBeUndefined();
     // Give the finished A an open window as well as a live retry B.
     sim.run('A').unconfirmedUntil = sim.now + 1_000_000;
     expect(resurrect(sim, 'A').rejection?.code).toBe('retry_exists');

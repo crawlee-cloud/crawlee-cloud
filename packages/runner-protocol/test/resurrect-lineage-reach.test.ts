@@ -16,7 +16,13 @@ function chain(ids: string[]) {
   ids.forEach((id, i) => {
     sim.advance(LEASE_TTL_MS + 2);
     sim.enroll(`r-${id}`, { slots: 4 });
-    const r = sim.send({ type: 'api.create_run', runId: id, retryOf: prev, attempt: i + 1, maxRetriesOnLost: 10 } as never);
+    const r = sim.send({
+      type: 'api.create_run',
+      runId: id,
+      retryOf: prev,
+      attempt: i + 1,
+      maxRetriesOnLost: 10,
+    } as never);
     expect(r.rejection).toBeUndefined();
     const e = sim.run(id).epoch;
     sim.accept(id, `r-${id}`, e);
@@ -41,7 +47,11 @@ describe('reachable by messages only', () => {
     expect(TERMINAL.has(sim.run('D').status)).toBe(false);
     sim.advance(60_000);
     sim.send({ type: 'host.prune_runs', finishedBefore: sim.now } as never);
-    expect(['run1', 'B', 'C'].map((id) => getRun(sim.state, id) === undefined)).toEqual([true, true, true]);
+    expect(['run1', 'B', 'C'].map((id) => getRun(sim.state, id) === undefined)).toEqual([
+      true,
+      true,
+      true,
+    ]);
     // The host brings back B (it knows attempt and original, not the new field).
     const r = resurrect(sim, 'B', { minEpoch: 50, minLife: 3, attempt: 1, retryOf: 'run1' });
     expect(r.rejection?.code).toBe('retry_exists');
@@ -65,7 +75,13 @@ describe('reachable by messages only', () => {
     sim.startRun('R', 'r1', {});
     sim.report('R', 'r1', sim.run('R').epoch, 2, 'SUCCEEDED');
     sim.advance(60_000);
-    const x = resurrect(sim, 'X', { minEpoch: 5, minLife: 2, attempt: 1, retryOf: 'R', lineageId: 'OTHER' });
+    const x = resurrect(sim, 'X', {
+      minEpoch: 5,
+      minLife: 2,
+      attempt: 1,
+      retryOf: 'R',
+      lineageId: 'OTHER',
+    });
     if (x.rejection) return;
     expect(sim.run('X').lineageId).toBe('R');
   });

@@ -371,7 +371,8 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
                 : {}),
               // With and without the family it knows (never a wrong one: the machine can't tell).
               // A host that names no original has to name the family when it isn't the run's own.
-              ...(chance(0.5) || (family.get(runId) !== runId && (!passPair || o.retryOf === null))
+              ...(chance(0.5) ||
+              (family.get(runId) !== runId && (!passPair || o.retryOf === null || chance(0.75)))
                 ? { lineageId: family.get(runId) }
                 : {}),
             }
@@ -635,6 +636,15 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       ) {
         // A pruned run came back: nothing of its family may be live (family by history, not by the machine's record).
         const lineage = family.get(run.id) ?? familyOf(message as { runId: string });
+        const msg = message as { retryOf?: string; attempt?: number; lineageId?: string };
+        // A pruned retry whose original is gone cannot be placed without a lineageId.
+        check(
+          msg.lineageId !== undefined ||
+            (msg.retryOf !== undefined
+              ? getRun(prev, msg.retryOf) !== undefined
+              : (msg.attempt ?? 0) === 0),
+          () => `${where()}: pruned retry ${run.id} accepted with no lineageId and no held original`
+        );
         const other = allHeld(prev).find(
           (r) => r.id !== run.id && family.get(r.id) === lineage && isLiveRun(r, now)
         );

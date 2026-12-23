@@ -265,7 +265,7 @@ export interface CreateRunMessage {
   /** Set when the host creates this run as a retry of a lost run. */
   retryOf?: string;
   attempt?: number;
-  /** A new run starts its own lineage (default: its id); a retry takes its original's. The host may name one for a run it recreates. */
+  /** A new run starts its own lineage (default: its id); a retry takes its original's. The host may name one for a run it recreates. A retry's `lineageId`, if given, must equal its held original's lineage (else `invalid_message`). */
   lineageId?: string;
 }
 
@@ -282,7 +282,7 @@ export interface CreateRunMessage {
  * without the runner's word and neither the runner has been fenced since nor
  * `leaseEnd + max(lostGraceMs, runnerLeaseGraceMs) + stopTimeoutMs` has passed (a kill extends it) (`previous_life_unconfirmed`; retry
  * later); the run is marked unrecoverable and `clearUnrecoverable` is not true
- * (`unrecoverable`); any other run the machine holds with the same `lineageId` (or in its retry links, up or down) is unfinished or has a retry pending, or has a missing or over-long link (`retry_exists`); or is inside its own window (`previous_life_unconfirmed`).
+ * (`unrecoverable`); any other run the machine holds with the same `lineageId` (or in its retry links, up or down) is unfinished or has a retry pending, or has a missing or over-long link (`retry_exists`); or is inside its own window (`previous_life_unconfirmed`). A live or retry-pending run wins: if any such run exists the answer is `retry_exists`, even when another run is inside a window.
  */
 export interface ResurrectRunMessage {
   type: 'api.resurrect_run';
@@ -296,7 +296,13 @@ export interface ResurrectRunMessage {
   /** Only used for a pruned run (the machine holds no record): its retry attempt and original. */
   attempt?: number;
   retryOf?: string;
-  /** Only used for a pruned run: the lineage it belongs to (default: its own id). */
+  /**
+   * Only used for a pruned run: the lineage it belongs to. If `retryOf` names a run the machine
+   * holds, that run's lineage is used and a different `lineageId` is `invalid_message`. If the
+   * run is a retry (`retryOf` set or `attempt` > 0) and its original is no longer held,
+   * `lineageId` is required (`invalid_message` without it). Only a run with no `retryOf` and
+   * attempt 0 defaults to its own id.
+   */
   lineageId?: string;
   /** Required to resurrect a run the host marked unrecoverable; the mark is then cleared. */
   clearUnrecoverable?: boolean;
