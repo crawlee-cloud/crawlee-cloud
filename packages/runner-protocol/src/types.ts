@@ -267,7 +267,7 @@ export interface CreateRunMessage {
  * without the runner's word and neither the runner has been fenced since nor
  * `leaseEnd + max(lostGraceMs, runnerLeaseGraceMs) + stopTimeoutMs` has passed (a kill extends it) (`previous_life_unconfirmed`; retry
  * later); the run is marked unrecoverable and `clearUnrecoverable` is not true
- * (`unrecoverable`); its linked retry run is still unfinished (`retry_exists`).
+ * (`unrecoverable`); a run in its retry lineage (retries above it, retries below it) is unfinished, has a retry pending, or has a missing or over-long link (`retry_exists`).
  */
 export interface ResurrectRunMessage {
   type: 'api.resurrect_run';

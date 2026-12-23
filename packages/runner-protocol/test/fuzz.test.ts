@@ -471,6 +471,12 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           (TERMINAL.has(before.status) || endedNow.has(id)) && !before.retryPending,
           () => `${where()}: pruned ${id} (${before.status}, retryPending ${before.retryPending})`
         );
+        // Never a run whose held retry chain (64 links) is live or inside its window.
+        const live = liveBelow(prev, before, now);
+        check(
+          live === null || getRun(next, live) === undefined,
+          () => `${where()}: pruned ${id} while its retry ${live} is live or unconfirmed`
+        );
         pruned.push(id);
         continue;
       }
@@ -504,6 +510,9 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           retry === undefined || TERMINAL.has(retry.status),
           () => `${where()}: resurrect of ${id} with a live retry ${before.retryRunId}`
         );
+        // No other run of its lineage (retryOf up, retryRunId down) may be going or inside a window.
+        const bad = lineageLive(prev, before, now);
+        check(bad === null, () => `${where()}: resurrect of ${id} with ${bad} live in its lineage`);
         seen.add('resurrect');
       } else if (resurrect && result.rejection !== undefined && TERMINAL.has(before.status)) {
         check(after === before, () => `${where()}: refused resurrect changed ${id}`);
@@ -830,6 +839,44 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       `seed ${seed}: run ${run.id}`
     ).toBe(TERMINAL.has(run.status) ? 1 : 0);
   }
+}
+
+const isLiveRun = (r: RunRecord, now: number) =>
+  !TERMINAL.has(r.status) ||
+  r.retryPending ||
+  (r.unconfirmedUntil != null &&
+    !(Number.isFinite(r.unconfirmedUntil) && r.unconfirmedUntil <= now));
+
+/** First live or unconfirmed run in the retry chain below `run` (64 links), or null. */
+function liveBelow(state: ProtocolState, run: RunRecord, now: number): string | null {
+  let next = run.retryRunId;
+  const seen = new Set<string>([run.id]);
+  for (let i = 0; next != null && i < 64 && !seen.has(next); i++) {
+    seen.add(next);
+    const r = getRun(state, next);
+    if (!r) return null;
+    if (isLiveRun(r, now)) return r.id;
+    next = r.retryRunId;
+  }
+  return null;
+}
+
+/** A run, other than `run`, in its lineage that is live or unconfirmed, or null. */
+function lineageLive(state: ProtocolState, run: RunRecord, now: number): string | null {
+  const down = liveBelow(state, run, now);
+  if (down !== null) return down;
+  const seen = new Set<string>([run.id]);
+  let up = run.retryOf;
+  for (let i = 0; up != null && i < 64 && !seen.has(up); i++) {
+    seen.add(up);
+    const a = getRun(state, up);
+    if (!a) return null;
+    if (isLiveRun(a, now)) return a.id;
+    const below = liveBelow(state, a, now);
+    if (below !== null && !seen.has(below)) return below;
+    up = a.retryOf;
+  }
+  return null;
 }
 
 describe('fuzz: random message sequences', () => {

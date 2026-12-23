@@ -87,8 +87,15 @@ describe('resurrect follow-ups', () => {
     expect(sim.run('C').status).toBe('RUNNING');
     sim.send({ type: 'host.prune_runs', finishedBefore: sim.now + 1 } as never);
     expect(getRun(sim.state, 'B')).toBeDefined();
-    expect(getRun(sim.state, 'run1')).toBeUndefined();
+    // The whole chain is kept while C is live, and the head is refused.
+    expect(getRun(sim.state, 'run1')).toBeDefined();
+    expect(resurrect(sim, 'run1').rejection?.code).toBe('retry_exists');
     expect(resurrect(sim, 'B').rejection?.code).toBe('retry_exists');
+    // Even if the head was pruned by an older machine: the pruned path looks at the held retries.
+    drop(sim, 'run1');
+    expect(resurrect(sim, 'run1', { minEpoch: 9, minLife: 1 }).rejection?.code).toBe(
+      'retry_exists'
+    );
   });
 
   it('2b: a missing link in the retry chain refuses retry_exists', () => {
@@ -148,9 +155,7 @@ describe('resurrect follow-ups', () => {
     const granted = sim.now + LEASE_TTL_MS;
     sim.advance(60_000);
     expect(sim.run('run1').status).toBe('ABORTED');
-    expect(sim.run('run1').unconfirmedUntil).toBeGreaterThanOrEqual(
-      granted + 1_000 + 60_000
-    );
+    expect(sim.run('run1').unconfirmedUntil).toBeGreaterThanOrEqual(granted + 1_000 + 60_000);
   });
 
   it('6: a stored lease without grantedUntil computes the old window', () => {
@@ -176,11 +181,149 @@ describe('resurrect follow-ups', () => {
     sim.send({ type: 'host.mark_unrecoverable', runId: 'run1', reason: 'cap' });
     sim.metrics('r1', [{ runId: 'run1', epoch: e }]);
     expect(sim.run('run1')).toMatchObject({ status: 'ABORTED' });
-    expect(sim.run('run1').unconfirmedUntil).toBe(sim.now + DEFAULT_CONFIG.stopTimeoutMs);
+    const until = sim.run('run1').unconfirmedUntil;
+    expect(until).toBe(
+      sim.now +
+        Math.max(DEFAULT_CONFIG.lostGraceMs, DEFAULT_CONFIG.runnerLeaseGraceMs) +
+        DEFAULT_CONFIG.stopTimeoutMs
+    );
     expect(resurrect(sim, 'run1', { clearUnrecoverable: true }).rejection?.code).toBe(
       'previous_life_unconfirmed'
     );
-    sim.advance(DEFAULT_CONFIG.stopTimeoutMs);
+    sim.advance(until - sim.now);
     expect(resurrect(sim, 'run1', { clearUnrecoverable: true }).rejection).toBeUndefined();
+  });
+
+  it('7b/D6: the runner reporting a terminal status for an unrecoverable LOST run closes the window', () => {
+    const sim = new Sim();
+    sim.enroll('r1');
+    const e = sim.startRun('run1', 'r1');
+    sim.advance(LEASE_TTL_MS + 1);
+    sim.send({ type: 'host.mark_unrecoverable', runId: 'run1', reason: 'cap' });
+    const r = sim.report('run1', 'r1', e, 2, 'FAILED');
+    expect(r.rejection?.code).toBe('run_terminal');
+    expect(sim.run('run1').status).toBe('ABORTED');
+    expect(sim.run('run1').unconfirmedUntil ?? null).toBeNull();
+    expect(resurrect(sim, 'run1', { clearUnrecoverable: true }).rejection).toBeUndefined();
+  });
+
+  it('7c: the terminal report closes the window opened by an unrecoverable recover', () => {
+    const sim = new Sim();
+    sim.enroll('r1');
+    const e = sim.startRun('run1', 'r1');
+    sim.advance(LEASE_TTL_MS + 1);
+    sim.send({ type: 'host.mark_unrecoverable', runId: 'run1', reason: 'cap' });
+    sim.metrics('r1', [{ runId: 'run1', epoch: e }]);
+    expect(sim.run('run1').unconfirmedUntil).not.toBeNull();
+    sim.report('run1', 'r1', e, 2, 'FAILED');
+    expect(sim.run('run1').unconfirmedUntil ?? null).toBeNull();
+  });
+});
+
+/** Quick chain: run1 lost, then `n` lost retries x1..xn (the last one runs when `liveTail`). */
+function chain(sim: Sim, n: number, liveTail: boolean) {
+  sim.enroll('r1', { slots: 4 });
+  sim.startRun('run1', 'r1', { maxRetriesOnLost: 100 });
+  let prev = 'run1';
+  for (let i = 1; i <= n; i++) {
+    sim.advance(LEASE_TTL_MS + 2);
+    const id = `x${i}`;
+    sim.enroll(`r-${id}`);
+    sim.send({
+      type: 'api.create_run',
+      runId: id,
+      retryOf: prev,
+      attempt: i,
+      maxRetriesOnLost: i < n || liveTail ? 100 : 0,
+    } as never);
+    const e = sim.run(id).epoch;
+    sim.accept(id, `r-${id}`, e);
+    sim.report(id, `r-${id}`, e, 1, 'RUNNING');
+    prev = id;
+  }
+  if (!liveTail) sim.advance(LEASE_TTL_MS + 10);
+}
+
+const CHEAP = { lostGraceMs: 0, runnerLeaseGraceMs: 0, stopTimeoutMs: 1 };
+
+describe('resurrect follow-ups: lineage (round 1)', () => {
+  it('D8: a chain of exactly 64 retries is accepted', () => {
+    const sim = new Sim(CHEAP);
+    chain(sim, 64, false);
+    expect(resurrect(sim).rejection).toBeUndefined();
+  });
+
+  it('D2: a 70-link chain with a live tail keeps what reaches the tail and prunes the oldest', () => {
+    const sim = new Sim(CHEAP);
+    chain(sim, 70, true);
+    sim.send({ type: 'host.prune_runs', finishedBefore: sim.now + 1 } as never);
+    expect(getRun(sim.state, 'run1')).toBeUndefined();
+    expect(getRun(sim.state, 'x1')).toBeUndefined();
+    expect(getRun(sim.state, 'x69')).toBeDefined();
+    expect(getRun(sim.state, 'x10')).toBeDefined();
+  });
+
+  it('D1a: A->B->C finished, A resurrected: C is refused', () => {
+    const sim = new Sim(CHEAP);
+    chain(sim, 2, false);
+    expect(resurrect(sim, 'run1').rejection).toBeUndefined();
+    expect(resurrect(sim, 'x2').rejection?.code).toBe('retry_exists');
+    expect(resurrect(sim, 'x1').rejection?.code).toBe('retry_exists');
+  });
+
+  it('D1b: A resurrected and lost again with a new retry: the old retry B is refused', () => {
+    const sim = new Sim(CHEAP);
+    sim.enroll('r1', { slots: 4 });
+    sim.startRun('run1', 'r1', { maxRetriesOnLost: 1 });
+    sim.advance(LEASE_TTL_MS + 2);
+    sim.enroll('r2', { slots: 4 });
+    sim.send({ type: 'api.create_run', runId: 'B', retryOf: 'run1', attempt: 1 } as never);
+    const eb = sim.run('B').epoch;
+    sim.accept('B', 'r2', eb);
+    sim.report('B', 'r2', eb, 1, 'RUNNING');
+    sim.report('B', 'r2', eb, 2, 'FAILED');
+    sim.enroll('r3', { slots: 4 });
+    expect(resurrect(sim, 'run1').rejection).toBeUndefined();
+    const ra = sim.run('run1').runnerId;
+    const ea = sim.run('run1').epoch;
+    sim.accept('run1', ra, ea);
+    sim.report('run1', ra, ea, 1, 'RUNNING');
+    sim.run('run1').maxRetriesOnLost = 1;
+    sim.advance(LEASE_TTL_MS + 2);
+    expect(sim.run('run1')).toMatchObject({ status: 'FAILED', retryPending: true });
+    sim.enroll('r4', { slots: 4 });
+    sim.send({ type: 'api.create_run', runId: 'B2', retryOf: 'run1', attempt: 1 } as never);
+    expect(sim.run('B2').status).toBe('LEASED');
+    expect(resurrect(sim, 'B').rejection?.code).toBe('retry_exists');
+  });
+
+  it('D1c: an ancestor with a retry pending refuses its old retry', () => {
+    const sim = new Sim(CHEAP);
+    const { e2 } = lostWithRetry(sim);
+    sim.report('retry1', 'r2', e2, 2, 'FAILED');
+    sim.run('run1').retryPending = true;
+    expect(resurrect(sim, 'retry1').rejection?.code).toBe('retry_exists');
+  });
+
+  it('D1: an ancestor with an open window refuses previous_life_unconfirmed', () => {
+    const sim = new Sim({ lostGraceMs: 0, runnerLeaseGraceMs: 900_000 });
+    const { e2 } = lostWithRetry(sim);
+    sim.report('retry1', 'r2', e2, 2, 'FAILED');
+    sim.run('run1').unconfirmedUntil = sim.now + 1000;
+    expect(resurrect(sim, 'retry1').rejection?.code).toBe('previous_life_unconfirmed');
+  });
+
+  it('D3: prune keeps a finished retry while the run it retries is held', () => {
+    const sim = new Sim({ lostGraceMs: 0, runnerLeaseGraceMs: 900_000 });
+    const { e2 } = lostWithRetry(sim);
+    sim.report('retry1', 'r2', e2, 2, 'SUCCEEDED');
+    sim.run('run1').unconfirmedUntil = sim.now + 1000;
+    sim.send({ type: 'host.prune_runs', finishedBefore: sim.now + 1 } as never);
+    expect(getRun(sim.state, 'run1')).toBeDefined();
+    expect(getRun(sim.state, 'retry1')).toBeDefined();
+    sim.advance(1000);
+    sim.send({ type: 'host.prune_runs', finishedBefore: sim.now + 1 } as never);
+    expect(getRun(sim.state, 'run1')).toBeUndefined();
+    expect(getRun(sim.state, 'retry1')).toBeUndefined();
   });
 });

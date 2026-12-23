@@ -606,11 +606,109 @@ function holdWindow(run: RunRecord, until: number): void {
   run.unconfirmedUntil = Math.max(run.unconfirmedUntil ?? 0, until);
 }
 
-/** The run's retry is still held and not finished. */
+/** Most links followed in a retry chain, in either direction. */
+const CHAIN_CAP = 64;
+
+/** A held run that is still going, or has a retry to create. */
+function isLive(r: RunRecord): boolean {
+  return !isTerminal(r.status) || r.retryPending;
+}
+
+/** Some held run in the retry chain below `run` is live or inside its window (capped walk). */
 function heldLiveRetry(tx: Tx, run: RunRecord): boolean {
-  if (run.retryRunId == null) return false;
-  const retry = tx.run(run.retryRunId);
-  return retry !== undefined && !isTerminal(retry.status);
+  let next = run.retryRunId;
+  const seen = new Set<string>([run.id]);
+  for (let step = 0; next != null && step < CHAIN_CAP && !seen.has(next); step++) {
+    seen.add(next);
+    const retry = tx.run(next);
+    if (!retry) return false;
+    if (isLive(retry) || windowOpen(tx, retry.unconfirmedUntil)) return true;
+    next = retry.retryRunId;
+  }
+  return false;
+}
+
+interface LineageScan {
+  seen: Set<string>;
+  unconfirmed: { id: string; until: number | null | undefined } | null;
+}
+
+/** Walk the retry chain down from `start`; a live link is refused, a window is noted. */
+function scanDown(tx: Tx, runId: string, start: string | null, scan: LineageScan): Outcome | null {
+  let next = start;
+  for (let step = 0; next !== null && !scan.seen.has(next); step++) {
+    // Fails closed: a missing link or a chain past the cap can't be shown finished.
+    const retry: RunRecord | undefined = step < CHAIN_CAP ? tx.run(next) : undefined;
+    if (!retry) {
+      return reject(
+        'retry_exists',
+        `the retry chain of run ${runId} is incomplete or too long to check`,
+        { runId }
+      );
+    }
+    scan.seen.add(next);
+    if (isLive(retry)) {
+      return reject(
+        'retry_exists',
+        `run ${runId} has a related run ${next} that is not finished or still has a retry pending`,
+        { runId }
+      );
+    }
+    if (scan.unconfirmed === null && windowOpen(tx, retry.unconfirmedUntil)) {
+      scan.unconfirmed = { id: next, until: retry.unconfirmedUntil };
+    }
+    next = retry.retryRunId;
+  }
+  return null;
+}
+
+/**
+ * Refuse a resurrect while another life of the same lineage could run: every
+ * retry below the run, and every run it retries (and their retries), must be
+ * finished with its window closed. An ancestor the machine no longer holds
+ * can't run, so the walk up stops there. A live link wins over an open window.
+ */
+function lineageBlock(
+  tx: Tx,
+  runId: string,
+  up: string | null | undefined,
+  down: (string | null)[]
+): Outcome | null {
+  const scan: LineageScan = { seen: new Set([runId]), unconfirmed: null };
+  for (const start of down) {
+    const blocked = scanDown(tx, runId, start, scan);
+    if (blocked) return blocked;
+  }
+  let ancestor = up ?? null;
+  for (let step = 0; ancestor !== null && !scan.seen.has(ancestor); step++) {
+    const a = step < CHAIN_CAP ? tx.run(ancestor) : undefined;
+    if (step >= CHAIN_CAP) {
+      return reject('retry_exists', `the ancestry of run ${runId} is too long to check`, { runId });
+    }
+    if (!a) break;
+    scan.seen.add(ancestor);
+    if (isLive(a)) {
+      return reject(
+        'retry_exists',
+        `run ${runId} retries run ${ancestor}, which is not finished or has a retry pending`,
+        { runId }
+      );
+    }
+    if (scan.unconfirmed === null && windowOpen(tx, a.unconfirmedUntil)) {
+      scan.unconfirmed = { id: ancestor, until: a.unconfirmedUntil };
+    }
+    const blocked = scanDown(tx, runId, a.retryRunId, scan);
+    if (blocked) return blocked;
+    ancestor = a.retryOf ?? null;
+  }
+  if (scan.unconfirmed !== null) {
+    return reject(
+      'previous_life_unconfirmed',
+      `run ${scan.unconfirmed.id}, in the lineage of run ${runId}, was ended without the runner's word; retry after ${scan.unconfirmed.until}`,
+      { runId }
+    );
+  }
+  return null;
 }
 
 /** Fails closed: a non-finite window (corrupted record) counts as open. */
@@ -719,7 +817,7 @@ function recover(tx: Tx, run: RunRecord, connectionId: string): boolean {
       statusMessage: `Run aborted: ${run.unrecoverable}`,
     });
     // The runner's stop is unconfirmed; its terminal report closes the window.
-    holdWindow(run, tx.now + tx.config.stopTimeoutMs);
+    holdWindow(run, windowEnd(tx, tx.now));
     return false;
   }
   tx.cancel({ kind: 'grace', runId: run.id });
@@ -953,6 +1051,13 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
         `run ${m.runId} is unknown: minEpoch and minLife are required`,
         { runId: m.runId }
       );
+    // Runs the machine still holds may be retries of this one (or of its ancestors).
+    const children = tx
+      .allRuns()
+      .filter((r) => r.retryOf === m.runId)
+      .map((r) => r.id);
+    const blocked = lineageBlock(tx, m.runId, m.retryOf, children);
+    if (blocked) return blocked;
     tx.addRun({
       id: m.runId,
       status: 'QUEUED',
@@ -1003,54 +1108,8 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       { runId: m.runId }
     );
   }
-  if (current.retryOf != null) {
-    // The run this one retries may have been resurrected since: both lives would run.
-    const ancestor = tx.run(current.retryOf);
-    if (ancestor && !isTerminal(ancestor.status)) {
-      return reject(
-        'retry_exists',
-        `run ${m.runId} retries run ${current.retryOf}, which is not finished`,
-        { runId: m.runId }
-      );
-    }
-  }
-  if (current.retryRunId !== null) {
-    // Walk the chain: the retry may itself have been lost and retried.
-    const seen = new Set<string>([m.runId]);
-    let next: string | null = current.retryRunId;
-    let unconfirmed: { id: string; until: number | null | undefined } | null = null;
-    for (let step = 0; next !== null && !seen.has(next); step++) {
-      // Fails closed: a missing link or a chain past the cap can't be shown finished.
-      const retry: RunRecord | undefined = step < 64 ? tx.run(next) : undefined;
-      if (!retry) {
-        return reject(
-          'retry_exists',
-          `the retry chain of run ${m.runId} is incomplete or too long to check`,
-          { runId: m.runId }
-        );
-      }
-      seen.add(next);
-      if (!isTerminal(retry.status) || retry.retryPending) {
-        return reject(
-          'retry_exists',
-          `run ${m.runId} has a retry run ${next} that is not finished or still has a retry pending`,
-          { runId: m.runId }
-        );
-      }
-      // A live link anywhere in the chain wins over an open window.
-      if (unconfirmed === null && windowOpen(tx, retry.unconfirmedUntil)) {
-        unconfirmed = { id: next, until: retry.unconfirmedUntil };
-      }
-      next = retry.retryRunId;
-    }
-    if (unconfirmed !== null) {
-      return reject(
-        'previous_life_unconfirmed',
-        `the retry run ${unconfirmed.id} of run ${m.runId} was ended without the runner's word; retry after ${unconfirmed.until}`,
-        { runId: m.runId }
-      );
-    }
-  }
+  const blocked = lineageBlock(tx, m.runId, current.retryOf, [current.retryRunId]);
+  if (blocked) return blocked;
   if (windowOpen(tx, current.unconfirmedUntil)) {
     return reject(
       'previous_life_unconfirmed',
@@ -1595,6 +1654,8 @@ function onRunStatus(tx: Tx, m: Extract<Message, { type: 'runner.run_status' }>)
   // The one rejection that commits a transition: the run was aborted just now
   // (state and effects must be kept, README decision 15).
   if (run.status === 'LOST' && !recover(tx, run, m.connectionId)) {
+    // The runner just said its container ended: nothing of that life still runs.
+    if (m.status !== 'RUNNING') run.unconfirmedUntil = null;
     return reject('run_terminal', `run ${m.runId} could not be recovered and was aborted`, {
       runId: m.runId,
     });
@@ -1813,7 +1874,8 @@ function handle(tx: Tx, m: Message): Outcome {
       return onRemoved(tx, m.runnerId);
     case 'host.mark_unrecoverable':
       return onMarkUnrecoverable(tx, m.runId, m.reason);
-    case 'host.prune_runs':
+    case 'host.prune_runs': {
+      const doomed = new Set<string>();
       for (const run of tx.allRuns()) {
         if (
           isTerminal(run.status) &&
@@ -1828,10 +1890,24 @@ function handle(tx: Tx, m: Message): Outcome {
           !heldLiveRetry(tx, run) &&
           (!run.retryPending || m.includePendingRetries === true)
         ) {
-          tx.deleteRun(run.id);
+          doomed.add(run.id);
         }
       }
+      // A retry stays while the run it retries is kept: a resurrect of that run
+      // would otherwise find its chain broken.
+      for (let changed = true; changed; ) {
+        changed = false;
+        for (const id of [...doomed]) {
+          const parent = tx.run(tx.run(id)!.retryOf ?? '');
+          if (parent && !doomed.has(parent.id)) {
+            doomed.delete(id);
+            changed = true;
+          }
+        }
+      }
+      for (const id of doomed) tx.deleteRun(id);
       return {};
+    }
     case 'runner.hello':
       return onHello(tx, m);
     case 'runner.ping':
