@@ -7,6 +7,7 @@ import { UPDATE_HEALTH_DEADLINE_MS } from './constants.js';
 import type { SealedJobSpec, ServerMessage } from './types.js';
 import { ipKind, isRefusedAddress, normalizeHost } from './addresses.js';
 import { MAX_ID_LENGTH } from './validate.js';
+import { parseWelcomeFeatures } from './reports.js';
 
 // ── Job spec hard refusals ─────────────────────────────────────────────────
 //
@@ -304,6 +305,7 @@ const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, FieldC
   queue_opened: { runId: id, queueName: id },
   drain: {},
   resume: {},
+  welcome: {},
 };
 
 /**
@@ -342,6 +344,11 @@ export function parseServerMessage(
     const env = parseJobSpecEnvelope(o.jobSpec);
     if (!env) return { ok: false, error: 'offer: invalid field "jobSpec"' };
     out.jobSpec = env;
+  }
+  if (type === 'welcome') {
+    // optional; a malformed list is dropped, never fatal
+    const features = parseWelcomeFeatures(o.features);
+    if (features) out.features = features;
   }
   // Only the known fields are copied: extra fields never reach the runner.
   return { ok: true, message: out as unknown as ServerMessage };

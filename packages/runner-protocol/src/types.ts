@@ -477,7 +477,8 @@ export type ServerMessage =
   | { type: 'ack'; runId: string; seq: number }
   | { type: 'queue_opened'; runId: string; queueName: string }
   | { type: 'drain' }
-  | { type: 'resume' };
+  | { type: 'resume' }
+  | { type: 'welcome'; features?: string[] };
 
 export type ServerMessageType = ServerMessage['type'];
 

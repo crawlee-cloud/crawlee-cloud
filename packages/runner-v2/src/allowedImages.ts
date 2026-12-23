@@ -47,11 +47,21 @@ export function isAllowed(ref: string, patterns: ImagePattern[]): boolean {
 
 const escape = (s: string) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
 
-/** True when the first path component of the repository is a registry host (`ghcr.io`, `reg:5000`, `localhost`). */
-export function hasRegistryHost(ref: string): boolean {
+/** The registry host of a ref: its first path component when that is a host (`ghcr.io`, `reg:5000`, `localhost`), else null. */
+function hostOf(ref: string): string | null {
   const repo = repositoryOf(ref);
   const slash = repo.indexOf('/');
-  if (slash < 1) return false;
+  if (slash < 1) return null;
   const first = repo.slice(0, slash);
-  return first === 'localhost' || first.includes('.') || first.includes(':');
+  return first === 'localhost' || first.includes('.') || first.includes(':') ? first : null;
+}
+
+/** True when the first path component of the repository is a registry host (`ghcr.io`, `reg:5000`, `localhost`). */
+export function hasRegistryHost(ref: string): boolean {
+  return hostOf(ref) !== null;
+}
+
+/** The registry a ref is pulled from: its host, or `docker.io` (Docker Hub) when it names none. */
+export function registryHostOf(ref: string): string {
+  return hostOf(ref) ?? 'docker.io';
 }
