@@ -1936,3 +1936,35 @@ describe('migrate lock file and stdin', () => {
     }
   });
 });
+
+describe('acquireLock take-over race', () => {
+  it('N1: two runs racing for one stale lock: exactly one wins and its lock stays intact', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crc-lock-'));
+    scratch.push(dir);
+    const stateFile = path.join(dir, 'state.json');
+    const lockFile = `${stateFile}.lock`;
+    await fs.writeJson(lockFile, { pid: 2 ** 22 + 12345, startedAt: '2026-01-01T00:00:00.000Z' });
+    const { acquireLock } = await import('../src/utils/migrate/state.js');
+    let releaseB: () => void = () => undefined;
+    const bMayGo = new Promise<void>((r) => (releaseB = r));
+    // A takes over at once; B waits (after its stale verdict) until A holds the new lock.
+    const a = acquireLock(stateFile);
+    const b = acquireLock(stateFile, undefined, { afterStaleVerdict: () => bMayGo });
+    const lockA = await a;
+    releaseB();
+    await expect(b).rejects.toThrow(/another migrate run/i);
+    expect(await fs.readJson(lockFile)).toMatchObject({ pid: process.pid });
+    expect((await fs.readdir(dir)).filter((f) => f.includes('.stale.'))).toEqual([]);
+    lockA.release();
+    expect(await fs.pathExists(lockFile)).toBe(false);
+  });
+
+  it('N2: a live holder message says how to clear the lock', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crc-lock-'));
+    scratch.push(dir);
+    const stateFile = path.join(dir, 'state.json');
+    await fs.writeJson(`${stateFile}.lock`, { pid: process.pid, startedAt: 'x' });
+    const { acquireLock } = await import('../src/utils/migrate/state.js');
+    await expect(acquireLock(stateFile)).rejects.toThrow(/remove .*state\.json\.lock/);
+  });
+});

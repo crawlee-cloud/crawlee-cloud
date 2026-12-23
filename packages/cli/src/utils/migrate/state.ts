@@ -12,6 +12,7 @@
 
 import fs from 'node:fs/promises';
 import { readFileSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { MigrateApiError } from './client.js';
 
@@ -225,12 +226,17 @@ function pidAlive(pid: number): boolean {
  */
 export async function acquireLock(
   stateFile: string,
-  warn: (line: string) => void = () => undefined
+  warn: (line: string) => void = () => undefined,
+  hooks: { afterStaleVerdict?: () => Promise<void> } = {}
 ): Promise<StateLock> {
   const file = `${stateFile}.lock`;
   const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() });
   await fs.mkdir(path.dirname(file), { recursive: true });
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  const heldElsewhere = () =>
+    new MigrateApiError(
+      `Another migrate run may be using ${stateFile} (${file} exists); wait for it, or remove ${file} if no run is active`
+    );
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
       const handle = await fs.open(file, 'wx', 0o600);
       try {
@@ -259,41 +265,66 @@ export async function acquireLock(
         );
       }
     }
+    let raw: string;
+    try {
+      raw = await fs.readFile(file, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue; // released meanwhile
+      throw new MigrateApiError(
+        `Cannot read the lock file ${file}; check --state and its permissions`
+      );
+    }
     let pid: number | null = null;
     let startedAt = 'unknown time';
     try {
-      const held = JSON.parse(await fs.readFile(file, 'utf8')) as {
-        pid?: unknown;
-        startedAt?: unknown;
-      };
+      const held = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown };
       if (typeof held.pid === 'number' && Number.isInteger(held.pid) && held.pid > 0) {
         pid = held.pid;
       }
       if (typeof held.startedAt === 'string') startedAt = held.startedAt;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue; // released meanwhile
+    } catch {
       // Unreadable content: a holder may be mid-write, so only an old file counts as stale.
       const age = await fs.stat(file).then(
         (s) => Date.now() - s.mtimeMs,
         () => 0
       );
-      if (age < 10_000) {
-        throw new MigrateApiError(
-          `Another migrate run may be using ${stateFile} (${file} exists); wait for it, or remove the lock if no run is active`
-        );
-      }
+      if (age < 10_000) throw heldElsewhere();
     }
     if (pid !== null && pidAlive(pid)) {
       throw new MigrateApiError(
-        `Another migrate run (pid ${pid}, started ${startedAt}) is using ${stateFile}; wait for it to finish`
+        `Another migrate run (pid ${pid}, started ${startedAt}) is using ${stateFile}; wait for it to finish, ` +
+          `or remove ${file} if no run is active`
       );
     }
+    await hooks.afterStaleVerdict?.();
+    // Take over by renaming to a unique name, so a lock another run created in the
+    // meantime is never deleted by mistake; confirm what we moved is what we judged stale.
+    const aside = `${file}.stale.${process.pid}.${randomBytes(6).toString('hex')}`;
+    try {
+      await fs.rename(file, aside);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue; // someone else took it over
+      throw new MigrateApiError(
+        `Cannot take over the lock ${file}; check --state and its permissions`
+      );
+    }
+    const moved = await fs.readFile(aside, 'utf8').catch(() => null);
+    if (moved !== raw) {
+      // We moved someone's live lock: put it back if the path is free, else drop ours and fail.
+      try {
+        await fs.link(aside, file);
+      } catch {
+        /* path taken again; the other run's lock stays, ours is dropped */
+      }
+      await fs.rm(aside, { force: true });
+      throw heldElsewhere();
+    }
+    await fs.rm(aside, { force: true });
     warn(
       `Warning: taking over a stale lock ${file}` +
         (pid === null ? '' : ` (pid ${pid} is not running)`) +
         '.'
     );
-    await fs.rm(file, { force: true });
   }
   throw new MigrateApiError(`Cannot take the lock ${file}; another run is racing for it`);
 }
