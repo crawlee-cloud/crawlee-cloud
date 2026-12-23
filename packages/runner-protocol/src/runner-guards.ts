@@ -132,7 +132,7 @@ function checkMode(
 
 export interface JobSpecPolicy {
   /**
-   * Runner-chosen prefix for this run's volumes, e.g. `ccrun-<runId>-`. A
+   * Runner-chosen prefix for this run's volumes, e.g. `ccrun-<runId>-<epoch>-`. A
    * volume mount is accepted only if its name is the prefix followed by
    * letters and digits only, so a spec can't name the runner's own state,
    * spool or key volumes, or another run's volumes. Names only: the runner

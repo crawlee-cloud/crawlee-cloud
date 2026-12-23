@@ -138,22 +138,62 @@ describe('api.resurrect_run', () => {
     expect(sim.run('run1')).toMatchObject({ life: 1, retryRunId: null });
   });
 
-  it('rejects an unknown run without minEpoch', () => {
-    const sim = new Sim();
-    const result = resurrect(sim);
-    expect(result.rejection?.code).toBe('invalid_message');
-    expect(getRun(sim.state, 'run1')).toBeUndefined();
-  });
+  it.each([{}, { minEpoch: 7 }, { minLife: 2 }])(
+    'rejects an unknown run unless it has both minEpoch and minLife (%j)',
+    (floors) => {
+      const sim = new Sim();
+      const result = resurrect(sim, floors);
+      expect(result.rejection?.code).toBe('invalid_message');
+      expect(getRun(sim.state, 'run1')).toBeUndefined();
+      expect(result.effects).toEqual([]);
+    }
+  );
 
-  it('recreates a pruned run at exactly minEpoch, life 1', () => {
+  it('recreates a pruned run at exactly minEpoch and minLife, with only a RESURRECTED event', () => {
     const sim = new Sim();
-    const result = resurrect(sim, { minEpoch: 7, memoryMb: 64 });
+    const result = resurrect(sim, { minEpoch: 7, minLife: 3, memoryMb: 64 });
     expect(result.rejection).toBeUndefined();
-    expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 7, life: 1, memoryMb: 64 });
-    expect(sim.of('emit_webhook').map((e) => e.eventId)).toEqual(['run1:resurrected:1']);
+    expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 7, life: 3, memoryMb: 64 });
+    expect(sim.of('emit_webhook').map((e) => e.eventId)).toEqual(['run1:resurrected:3']);
+    expect(sim.of('run_status_changed')).toEqual([]);
     // It is a queued run like any other: a runner takes it.
     sim.enroll('r1');
     expect(sim.run('run1')).toMatchObject({ status: 'LEASED', epoch: 8 });
+  });
+
+  it('rejects frames of an older epoch against a pruned and resurrected run', () => {
+    const sim = new Sim();
+    sim.enroll('r1');
+    sim.send({ type: 'api.drain', runnerId: 'r1' });
+    resurrect(sim, { minEpoch: 9, minLife: 2 });
+    expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 9 });
+    const status = sim.report('run1', 'r1', 4, 1, 'RUNNING');
+    const accept = sim.accept('run1', 'r1', 4);
+    const hello = sim.hello('r1', { leases: [{ runId: 'run1', epoch: 4 }] });
+    expect(status.rejection?.code).toBe('stale_epoch');
+    expect(accept.rejection?.code).toBe('stale_epoch');
+    expect(hello.rejection).toBeUndefined();
+    expect(sim.sent('r1', 'lease_revoked').length + sim.sent('r1', 'abort').length).toBeGreaterThan(
+      0
+    );
+    expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 9, life: 2 });
+  });
+
+  it('takes the larger life: minLife raises it, a smaller one is ignored', () => {
+    const sim = new Sim();
+    sim.enroll('r1');
+    finish(sim, 'FAILED');
+    sim.send({ type: 'api.drain', runnerId: 'r1' });
+    resurrect(sim, { minLife: 5 });
+    expect(sim.run('run1').life).toBe(5);
+    expect(sim.of('emit_webhook').pop()?.eventId).toBe('run1:resurrected:5');
+
+    const sim2 = new Sim();
+    sim2.enroll('r1');
+    finish(sim2, 'FAILED');
+    sim2.send({ type: 'api.drain', runnerId: 'r1' });
+    resurrect(sim2, { minLife: 1 });
+    expect(sim2.run('run1').life).toBe(1);
   });
 
   it('never lowers the epoch: a smaller minEpoch is ignored, a larger one is a floor', () => {
@@ -169,7 +209,8 @@ describe('api.resurrect_run', () => {
     finish(sim2, 'FAILED');
     sim2.send({ type: 'api.drain', runnerId: 'r1' });
     resurrect(sim2, { minEpoch: 40 });
-    expect(sim2.run('run1').epoch).toBe(41);
+    // minEpoch is a floor for the new epoch itself.
+    expect(sim2.run('run1').epoch).toBe(40);
   });
 
   it('numbers terminal and resurrected event ids per life', () => {
@@ -265,9 +306,15 @@ describe('api.resurrect_run', () => {
         maxRetriesOnLost: 1,
         memoryMb: 1,
         minEpoch: 0,
+        minLife: 1,
       })
     ).toBeNull();
+    expect(validateMessage({ ...ok, minEpoch: 2 ** 52, minLife: 2 ** 52 })).toBeNull();
     for (const bad of [
+      { minEpoch: 2 ** 52 + 1 },
+      { minLife: 2 ** 52 + 1 },
+      { minLife: 0 },
+      { minLife: 1.5 },
       { minEpoch: -1 },
       { minEpoch: 1.5 },
       { minEpoch: '1' },

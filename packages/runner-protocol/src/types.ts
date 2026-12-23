@@ -208,9 +208,13 @@ export interface CreateRunMessage {
 }
 
 /**
- * Bring a finished run back as a new life, at a higher epoch. `minEpoch` is the
- * host's highest known epoch for the run: required when the machine no longer
- * holds the run (it was pruned), a floor otherwise.
+ * Bring a finished run back as a new life, at a higher epoch. `minEpoch` is a
+ * floor the host sets to its highest known epoch for the run + 1, and `minLife`
+ * the host's last known life + 1 (at least 1). Both are required when the
+ * machine no longer holds the run (it was pruned): the run then restarts at
+ * exactly that epoch and life. For a known run the result is epoch
+ * `max(epoch, minEpoch - 1) + 1` and life `max(life + 1, minLife ?? 0)`. Both
+ * are at most 2^52, so epoch + 2 stays a safe integer.
  */
 export interface ResurrectRunMessage {
   type: 'api.resurrect_run';
@@ -220,6 +224,7 @@ export interface ResurrectRunMessage {
   maxRetriesOnLost?: number;
   memoryMb?: number;
   minEpoch?: number;
+  minLife?: number;
 }
 
 export interface AbortRunMessage {

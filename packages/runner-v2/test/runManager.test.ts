@@ -2055,12 +2055,21 @@ describe('a new life of a run (resurrect)', () => {
     expect(declined()).toBe('refused');
   });
 
-  it('declines a leftover volume of this epoch, but never one of an earlier life', async () => {
+  it('leaves a leftover volume of an earlier life untouched', async () => {
     docker.volumes.set('ccrun-run1-1-data', {});
     const rm = make();
     rm.onOffer(offer(life(2)));
     await until(() => types().includes('accept'));
     expect(declined()).toBeUndefined();
     expect(docker.volumes.has('ccrun-run1-1-data')).toBe(true); // not ours to touch
+  });
+
+  it('declines a volume of this very epoch that already exists', async () => {
+    docker.volumes.set('ccrun-run1-2-data', {});
+    const rm = make();
+    rm.onOffer(offer(life(2)));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('volume_exists');
+    expect(types()).not.toContain('accept');
   });
 });

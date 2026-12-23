@@ -878,17 +878,19 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
   const current = tx.run(m.runId);
   if (!current) {
     // Pruned: the host knows the run's epoch, the machine does not.
-    if (m.minEpoch === undefined)
-      return reject('invalid_message', `run ${m.runId} is unknown: minEpoch is required`, {
-        runId: m.runId,
-      });
+    if (m.minEpoch === undefined || m.minLife === undefined)
+      return reject(
+        'invalid_message',
+        `run ${m.runId} is unknown: minEpoch and minLife are required`,
+        { runId: m.runId }
+      );
     tx.addRun({
       id: m.runId,
       status: 'QUEUED',
       order: tx.takeOrder(),
       createdAt: tx.now,
       epoch: m.minEpoch,
-      life: 1,
+      life: m.minLife,
       runnerId: null,
       lastSeq: 0,
       memoryMb: m.memoryMb ?? 0,
@@ -911,7 +913,7 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
     });
     tx.emit({
       type: 'emit_webhook',
-      eventId: webhookEventId.resurrected(m.runId, 1),
+      eventId: webhookEventId.resurrected(m.runId, m.minLife),
       eventType: 'ACTOR.RUN.RESURRECTED',
       runId: m.runId,
     });
@@ -926,9 +928,9 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
     );
   }
   const run = tx.mutRun(m.runId);
-  run.life = (run.life ?? 0) + 1;
-  // Never back: a runner may still hold an older epoch.
-  run.epoch = Math.max(run.epoch, m.minEpoch ?? 0) + 1;
+  // Never back: ids and epochs only grow, whatever the host knows.
+  run.life = Math.max((run.life ?? 0) + 1, m.minLife ?? 0);
+  run.epoch = Math.max(run.epoch, (m.minEpoch ?? 0) - 1) + 1;
   run.order = tx.takeOrder();
   run.lastSeq = 0;
   run.runnerId = null;

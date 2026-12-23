@@ -128,6 +128,11 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
   // Written out here, not imported: the id format is part of the contract.
   const terminalId = (id: string, life: number) =>
     life === 0 ? `${id}:terminal` : `${id}:terminal:${life}`;
+  // Highest epoch and life ever seen per run id, kept across prunes (a real host
+  // never reuses an id, so a create of a pruned id starts them afresh).
+  const highEpoch = new Map<string, number>();
+  const lastLife = new Map<string, number>();
+  const resurrectedEvents = new Map<string, number>();
   const leaseStarted = new Map<string, number>();
   const leaseEnded = new Map<string, number>();
 
@@ -153,6 +158,16 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
   };
   const claims = () =>
     RUNS.filter(() => chance(0.3)).map((runId) => ({ runId, epoch: epochFor(runId) }));
+
+  // A host that kept its records passes epoch + 1 and life + 1 for a pruned run.
+  const resurrectFloors = (runId: string) => {
+    if (!getRun(state, runId) && highEpoch.has(runId))
+      return { minEpoch: highEpoch.get(runId) + 1, minLife: lastLife.get(runId) + 1 };
+    return {
+      ...(chance(0.5) ? { minEpoch: Math.floor(rnd() * 8) } : {}),
+      ...(chance(0.5) ? { minLife: 1 + Math.floor(rnd() * 4) } : {}),
+    };
+  };
 
   const randomMessage = (): unknown => {
     const r = rnd();
@@ -238,7 +253,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
         return {
           type: 'api.resurrect_run',
           runId,
-          ...(chance(0.5) ? { minEpoch: Math.floor(rnd() * 8) } : {}),
+          ...resurrectFloors(runId),
           ...(chance(0.2) ? { memoryMb: pick([0, 512, 2048]) } : {}),
           ...(chance(0.2) ? { labels: chance(0.5) ? ['browser'] : [] } : {}),
           ...(chance(0.2) ? { timeoutMs: pick([null, 10_000]) } : {}),
@@ -415,7 +430,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           () => `${where()}: resurrect of ${id} left ${after.status} at epoch ${after.epoch}`
         );
         check(
-          (after.life ?? 0) === (before.life ?? 0) + 1 && after.finishedAt === null,
+          (after.life ?? 0) >= (before.life ?? 0) + 1 && after.finishedAt === null,
           () => `${where()}: resurrect of ${id} life ${after.life}`
         );
         seen.add('resurrect');
@@ -433,7 +448,35 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
         );
       }
     }
-    for (const run of listRuns(next)) checkRun(run, where);
+    for (const run of listRuns(next)) {
+      checkRun(run, where);
+      const created =
+        !getRun(prev, run.id) && (message as { type?: unknown } | null)?.type === 'api.create_run';
+      if (created) {
+        highEpoch.delete(run.id);
+        lastLife.delete(run.id);
+        for (const k of [...terminalEvents.keys()])
+          if (k.startsWith(`${run.id}:terminal`)) terminalEvents.delete(k);
+        for (const k of [...resurrectedEvents.keys()])
+          if (k.startsWith(`${run.id}:resurrected`)) resurrectedEvents.delete(k);
+      }
+      check(
+        run.epoch >= (highEpoch.get(run.id) ?? 0),
+        () => `${where()}: epoch of ${run.id} fell to ${run.epoch} after ${highEpoch.get(run.id)}`
+      );
+      check(
+        (run.life ?? 0) >= (lastLife.get(run.id) ?? 0),
+        () => `${where()}: life of ${run.id} fell to ${run.life} after ${lastLife.get(run.id)}`
+      );
+      if (
+        !getRun(prev, run.id) &&
+        !created &&
+        (message as { type?: unknown } | null)?.type === 'api.resurrect_run'
+      )
+        seen.add('pruned resurrect');
+      highEpoch.set(run.id, Math.max(highEpoch.get(run.id) ?? 0, run.epoch));
+      lastLife.set(run.id, Math.max(lastLife.get(run.id) ?? 0, run.life ?? 0));
+    }
     // A new offer goes only to a runner whose exclusive labels are all on the
     // run. Checked on the effect, not on standing offers: a later hello on the
     // same socket may change the labels without withdrawing the offer.
@@ -483,6 +526,11 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           e.eventId === `${e.runId}:resurrected:${life}`,
           () => `${where()}: unstable resurrect id ${e.eventId}`
         );
+        resurrectedEvents.set(e.eventId, (resurrectedEvents.get(e.eventId) ?? 0) + 1);
+        check(
+          resurrectedEvents.get(e.eventId) === 1,
+          () => `${where()}: second resurrected event ${e.eventId}`
+        );
         // A new life starts a new lease.
         leaseStarted.delete(e.runId);
         leaseEnded.delete(e.runId);
@@ -524,16 +572,14 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       if (e.type === 'schedule_timer') timers.set(timerKey(e.timer), { timer: e.timer, at: e.at });
       if (e.type === 'cancel_timer') timers.delete(timerKey(e.timer));
     }
-    // A pruned run ended with exactly one terminal webhook; then forget its
-    // counters (the fuzz reuses run IDs; a real host never does).
+    // A pruned run ended with exactly one terminal webhook. The counters stay:
+    // a later resurrect must never repeat an event id.
     for (const id of pruned) {
       const key = terminalId(id, lifeBefore.get(id) ?? 0);
       check(
         terminalEvents.get(key) === 1,
         () => `${where()}: pruned ${id} with ${terminalEvents.get(key) ?? 0} terminal events`
       );
-      for (const k of [...terminalEvents.keys()])
-        if (k.startsWith(`${id}:terminal`)) terminalEvents.delete(k);
       leaseStarted.delete(id);
       leaseEnded.delete(id);
     }
@@ -610,12 +656,13 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
 }
 
 describe('fuzz: random message sequences', () => {
-  it('never reach an illegal state; terminal states are absorbing; every lifecycle edge is exercised', () => {
+  it('never reach an illegal state; terminal states are left only by a resurrect; every lifecycle edge is exercised', () => {
     const edges = new Set<string>();
     const seen = new Set<string>();
     for (let seed = 1; seed <= 1000; seed++) runSequence(seed, 250, edges, seen);
     expect([...seen].sort()).toEqual([
       'exclusive offer',
+      'pruned resurrect',
       'removal',
       'removal refused',
       'resurrect',
