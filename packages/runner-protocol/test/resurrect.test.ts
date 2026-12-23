@@ -382,7 +382,13 @@ describe('api.resurrect_run: review findings', () => {
 
   it('I2: a pruned run keeps its attempt and retryOf when the host passes them', () => {
     const sim = new Sim();
-    const result = resurrect(sim, { minEpoch: 7, minLife: 3, attempt: 2, retryOf: 'orig' });
+    const result = resurrect(sim, {
+      minEpoch: 7,
+      minLife: 3,
+      attempt: 2,
+      retryOf: 'orig',
+      lineageId: 'orig',
+    });
     expect(result.rejection).toBeUndefined();
     expect(sim.run('run1')).toMatchObject({ attempt: 2, retryOf: 'orig' });
     // Without them, the old defaults.
@@ -394,7 +400,14 @@ describe('api.resurrect_run: review findings', () => {
   it('I2: the retry budget of a pruned resurrected run counts from its attempt', () => {
     const sim = new Sim();
     sim.enroll('r1');
-    resurrect(sim, { minEpoch: 7, minLife: 3, attempt: 1, retryOf: 'orig', maxRetriesOnLost: 1 });
+    resurrect(sim, {
+      minEpoch: 7,
+      minLife: 3,
+      attempt: 1,
+      retryOf: 'orig',
+      lineageId: 'orig',
+      maxRetriesOnLost: 1,
+    });
     const run = sim.run('run1');
     const epoch = sim.accept('run1', 'r1', run.epoch).rejection ? -1 : run.epoch;
     sim.report('run1', 'r1', epoch, 1, 'RUNNING');
@@ -612,6 +625,9 @@ describe('api.resurrect_run: round 2 (re-review probe scenarios)', () => {
     expect(resurrect(sim).rejection?.code).toBe('retry_exists');
     expect(sim.state).toBe(before);
     sim.send({ type: 'api.abort', runId: 'retry2' });
+    // retry1 was lost too: its own window is still open.
+    expect(resurrect(sim).rejection?.code).toBe('previous_life_unconfirmed');
+    sim.advance(sim.run('retry1').unconfirmedUntil - sim.now);
     expect(resurrect(sim).rejection).toBeUndefined();
   });
 

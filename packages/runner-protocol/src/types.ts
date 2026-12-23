@@ -58,6 +58,11 @@ export interface RunLease {
   startedAt: number;
   /** Server time the lease lapses unless renewed. */
   expiresAt: number;
+  /**
+   * The expiry the runner was last granted, before a stop deadline shortened
+   * `expiresAt`. Absent in older stored state (then `expiresAt` stands).
+   */
+  grantedUntil?: number;
 }
 
 export interface RunLost {
@@ -92,6 +97,13 @@ export interface RunRecord {
   maxRetriesOnLost: number;
   attempt: number;
   retryOf: string | null;
+  /**
+   * The lineage the run belongs to: the first run's id, shared by its retries
+   * and every life. A resurrect is refused while another held run of the
+   * lineage is going or inside its window. Absent in state saved before it
+   * existed: the oldest held ancestor's id then stands in.
+   */
+  lineageId?: string;
   retryRunId: string | null;
   /**
    * Set when grace expiry emitted `create_retry_run`: the only state in which
@@ -220,6 +232,12 @@ export interface ProtocolState {
   /** Named local queue → owning runner. */
   namedQueues: Record<string, string>;
   nextOrder: number;
+  /**
+   * Set once every held run has a `lineageId`. A state saved before the field
+   * existed lacks it: the first step stamps each held record from its retry
+   * chain, before a prune can remove its ancestors.
+   */
+  lineageStamped?: true;
 }
 
 // ── Timers ─────────────────────────────────────────────────────────────────
@@ -247,6 +265,8 @@ export interface CreateRunMessage {
   /** Set when the host creates this run as a retry of a lost run. */
   retryOf?: string;
   attempt?: number;
+  /** A new run starts its own lineage (default: its id); a retry takes its original's. The host may name one for a run it recreates. A retry's `lineageId`, if given, must equal its held original's lineage (else `invalid_message`). */
+  lineageId?: string;
 }
 
 /**
@@ -260,9 +280,9 @@ export interface CreateRunMessage {
  *
  * Refused (nothing changes) while: the previous life was ended by the machine
  * without the runner's word and neither the runner has been fenced since nor
- * `leaseTtlMs + stopTimeoutMs` has passed (`previous_life_unconfirmed`; retry
+ * `leaseEnd + max(lostGraceMs, runnerLeaseGraceMs) + stopTimeoutMs` has passed (a kill extends it) (`previous_life_unconfirmed`; retry
  * later); the run is marked unrecoverable and `clearUnrecoverable` is not true
- * (`unrecoverable`); its linked retry run is still unfinished (`retry_exists`).
+ * (`unrecoverable`); any other run the machine holds with the same `lineageId` (or in its retry links, up or down) is unfinished or has a retry pending, or has a missing or over-long link (`retry_exists`); or is inside its own window (`previous_life_unconfirmed`). A live or retry-pending run wins: if any such run exists the answer is `retry_exists`, even when another run is inside a window.
  */
 export interface ResurrectRunMessage {
   type: 'api.resurrect_run';
@@ -276,6 +296,18 @@ export interface ResurrectRunMessage {
   /** Only used for a pruned run (the machine holds no record): its retry attempt and original. */
   attempt?: number;
   retryOf?: string;
+  /**
+   * Only used for a pruned run: the lineage it belongs to. If `retryOf` names a run the machine
+   * holds, that run's lineage is used and a different `lineageId` is `invalid_message`. If the
+   * run is a retry (`retryOf` set or `attempt` > 0) and its original is no longer held,
+   * `lineageId` is required (`invalid_message` without it). Only a run with no `retryOf` and
+   * attempt 0 defaults to its own id. Host obligations for a pruned run: pass the run's true
+   * `attempt`/`retryOf` pair, and the true `lineageId` if it was created with a named lineage or
+   * is a retry. The machine refuses only what the records it still holds can prove: it scans the
+   * given lineage, the run's own id and `retryOf` as family names, and refuses while any held
+   * member is live, has a retry pending or is inside its window.
+   */
+  lineageId?: string;
   /** Required to resurrect a run the host marked unrecoverable; the mark is then cleared. */
   clearUnrecoverable?: boolean;
 }
