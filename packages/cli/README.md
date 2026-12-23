@@ -37,7 +37,7 @@ crc <command> [options]
 - `logs` - Stream logs from a running Actor
 - `status` - Check the status of a run
 - `dev` - Run an Actor locally with hot reload
-- `migrate` - Plan a migration of your resources to another API (`--dry-run` only for now)
+- `migrate` - Plan (`--dry-run`) or copy (`--yes`) your resources to another API
 
 ## Example
 
@@ -99,20 +99,25 @@ CRAWLEE_CLOUD_PROFILE=prod crc push    # one-off push to prod, no `profile use` 
 crc info --json >/dev/null && crc push
 ```
 
-### Migrating to another API (`migrate --dry-run`)
+### Migrating to another API (`migrate`)
 
-`crc migrate --dry-run --to <url>` reads your resources from one Apify-compatible API (the source: the active profile, or `--profile <name>`) and the API at `--to`, and prints what a migration would do. It only sends GET requests and writes nothing.
+`crc migrate --dry-run --to <url>` reads your resources from one Apify-compatible API (the source: the active profile, or `--profile <name>`) and the API at `--to`, and prints what a migration would do. With `--dry-run` it only sends GET requests and writes nothing. Without `--dry-run` it prints the same plan and, with `--yes`, copies the data.
 
 ```bash
 crc migrate --dry-run --to https://api.example.com
 crc migrate --dry-run --profile prod --to https://api.example.com --json
+crc migrate --to https://api.example.com --yes
+crc migrate --to https://api.example.com --yes --state ./my-migration.json
 ```
 
 - **Target token**: the saved profile whose API URL equals `--to`, else `--to-token`, else `CRAWLEE_CLOUD_TO_TOKEN`. Tokens are never printed.
 - **Planned**: Actors and their versions, schedules (they would be created disabled), webhooks, named datasets and named key-value stores. Tasks are included only when both APIs serve `/v2/actor-tasks`; otherwise the row is skipped with a note. Builds are listed as needing a build on the target.
 - **Not moved**: request queues, run history, unnamed storages, API keys and users.
 - Names that already exist on the target are reported as conflicts; the size estimate comes from the storages' stats, and is a lower bound when some report none.
-- Exit codes: `0` plan printed, `1` an API is unreachable or rejects its token, `2` copying was requested without `--dry-run` (not available yet).
+- **Copy** (`--yes`): in dependency order: Actors, their versions, schedules (always created **disabled**; enable them on the target when ready), webhooks, named datasets (items copied in pages) and named key-value stores (binary records are kept byte for byte with their content type). Webhooks are re-created, so the signing secrets that receivers verify change. Builds are not copied: each Actor is reported as needing a build on the target. Tasks are copied only when both APIs serve `/v2/actor-tasks`.
+- **Safe to re-run**: anything whose name already exists on the target is skipped and reported, never overwritten. Progress is kept in `.crawlee-cloud-migrate.json` in the current directory (or `--state <path>`), keyed by the source and target URLs; it holds no tokens. If a run stops (network error, or the API keeps answering 429/503 after a bounded number of retries that honour `Retry-After`), run the same command again to continue; datasets resume from the last copied item.
+- Without `--yes` the plan is printed and nothing is written.
+- Exit codes: `0` done (or plan printed), `1` an API is unreachable, rejects its token, the copy stopped or some items failed, `2` copying was requested without `--yes`.
 
 ### Environment Variables
 

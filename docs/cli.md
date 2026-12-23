@@ -373,6 +373,26 @@ crc ls --runs --json
 
 ---
 
+### `migrate`
+
+Copy your resources from one Apify-compatible API (the active profile, or `--profile <name>`) to another.
+
+```bash
+crc migrate --dry-run --to https://api.example.com     # plan only, GET requests only
+crc migrate --to https://api.example.com --yes          # copy
+```
+
+| Option               | Description                                                                        |
+| -------------------- | ---------------------------------------------------------------------------------- |
+| `--to <url>`         | API base URL of the target                                                         |
+| `--to-token <token>` | Target token (else a saved profile for `--to`, else `CRAWLEE_CLOUD_TO_TOKEN`)      |
+| `--dry-run`          | Print the plan and write nothing                                                   |
+| `--yes`              | Write to the target (without it the plan is printed and the exit code is 2)        |
+| `--state <path>`     | Resume state file (default `.crawlee-cloud-migrate.json` in the current directory) |
+| `--json`             | Machine-readable output                                                            |
+
+Order: Actors, versions, schedules (created disabled), webhooks (re-created: receivers' signing secrets change), named datasets (paged), named key-value stores (binary kept with content type). Builds are not copied (each Actor needs a build on the target). Existing names on the target are skipped, never overwritten. The state file holds no tokens; re-run the same command to resume after an interruption or a rate-limit stop. Exit codes: `0` done, `1` error or failed items, `2` missing `--yes`.
+
 ## Getting Your API Token
 
 You need an API token to authenticate with Crawlee Cloud. There are two ways to get one:

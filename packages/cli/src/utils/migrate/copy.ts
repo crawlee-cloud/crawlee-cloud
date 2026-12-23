@@ -40,7 +40,7 @@ export interface CopyOptions {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 const enc = encodeURIComponent;
-const data = (body: unknown): Obj => ((body as { data?: Obj } | null)?.data ?? {}) as Obj;
+const data = (body: unknown): Obj => ((body as { data?: Obj } | null)?.data ?? {});
 
 /** Runs `fn` over `items` with at most `limit` in flight; the first thrown error wins. */
 export async function mapLimit<T>(

@@ -115,10 +115,10 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         return json(201, { data: b });
       }
       let m = /^\/v2\/acts\/([^/]+)$/.exec(p);
-      if (m) return json(200, { data: f.acts.find((a) => a.id === m![1] || a.name === m![1]) });
+      if (m) return json(200, { data: f.acts.find((a) => a.id === m[1] || a.name === m[1]) });
       m = /^\/v2\/acts\/([^/]+)\/versions$/.exec(p);
       if (m) {
-        const key = decodeURIComponent(m[1]!);
+        const key = decodeURIComponent(m[1]);
         const actor = f.acts.find((a) => a.id === key || a.name === key);
         const id = String(actor?.id ?? key);
         if (method === 'POST') {
@@ -130,7 +130,7 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         return list(f.versions[id] ?? []);
       }
       if (/^\/v2\/acts\/[^/]+\/builds$/.test(p)) {
-        return list(seed.builds?.[p.split('/')[3]!] ?? []);
+        return list(seed.builds?.[p.split('/')[3]] ?? []);
       }
       if (p === '/v2/actor-tasks') return list(seed.tasks === null ? null : (seed.tasks ?? []));
       if (p === '/v2/schedules' && method === 'GET') return list(f.schedules);
@@ -143,7 +143,7 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
       m = /^\/v2\/(schedules|webhooks)\/([^/]+)$/.exec(p);
       if (m) {
         const src = m[1] === 'schedules' ? f.schedules : f.webhooks;
-        return json(200, { data: src.find((x) => x.id === m![2]) });
+        return json(200, { data: src.find((x) => x.id === m[2]) });
       }
       if (p === '/v2/webhooks' && method === 'GET') return list(f.webhooks);
       if (p === '/v2/webhooks' && method === 'POST') {
@@ -168,13 +168,13 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         }
         m = new RegExp(`^/v2/${base}/([^/]+)(/items|/keys|/records/(.+))?$`).exec(p);
         if (!m) continue;
-        const s = find(stores, decodeURIComponent(m[1]!));
+        const s = find(stores, decodeURIComponent(m[1]));
         if (!s) return json(404, { error: 'no store' });
         if (!m[2]) return json(200, { data: { id: s.id, itemCount: s.items.length } });
         if (m[2] === '/items' && method === 'GET') {
           const offset = Number(u.searchParams.get('offset') ?? 0);
           const limit = Math.min(Number(u.searchParams.get('limit') ?? 1000), seed.maxPage ?? 1e9);
-          return json(200, s.items.slice(offset, offset + limit) as unknown as Obj);
+          return json(200, s.items.slice(offset, offset + limit));
         }
         if (m[2] === '/items' && method === 'POST') {
           const b = body() as Obj[];
@@ -310,13 +310,13 @@ describe('migrate --yes', () => {
       '/v2/webhooks',
     ]);
     // Image belongs to the source registry: not copied.
-    expect(tgt.posted[0]!.body).toEqual({
+    expect(tgt.posted[0].body).toEqual({
       name: 'scraper',
       title: 'T',
       defaultRunOptions: { timeoutSecs: 60 },
     });
     // Schedules land disabled.
-    expect(tgt.posted[2]!.body).toMatchObject({
+    expect(tgt.posted[2].body).toMatchObject({
       name: 'nightly',
       actorId: 'scraper',
       isEnabled: false,
@@ -324,7 +324,7 @@ describe('migrate --yes', () => {
       input: { q: 1 },
     });
     // Webhook condition (mapped to the target's Actor name) and payload template are kept.
-    expect(tgt.posted[3]!.body).toMatchObject({
+    expect(tgt.posted[3].body).toMatchObject({
       condition: { actorId: 'scraper' },
       payloadTemplate: '{"run": {{resource}}}',
       requestUrl: 'https://hooks.example.com/p?secret=ZZZ',
@@ -355,10 +355,10 @@ describe('migrate --yes', () => {
     expect(
       await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
     ).toBe(0);
-    const store = tgt.stores.find((s) => s.name === 'files')!;
-    expect(store.records.get('img.png')!.data.equals(bytes)).toBe(true);
-    expect(store.records.get('img.png')!.type).toBe('image/png');
-    expect(store.records.get('a b/c')!.type).toBe('application/json');
+    const store = tgt.stores.find((s) => s.name === 'files');
+    expect(store.records.get('img.png').data.equals(bytes)).toBe(true);
+    expect(store.records.get('img.png').type).toBe('image/png');
+    expect(store.records.get('a b/c').type).toBe('application/json');
     expect(store.records.size).toBe(2);
   });
 
@@ -374,7 +374,7 @@ describe('migrate --yes', () => {
     expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c1.io)).toBe(
       1
     );
-    expect(tgt.datasets[0]!.items).toHaveLength(10);
+    expect(tgt.datasets[0].items).toHaveLength(10);
     expect((await fs.readJson(state)).datasetOffsets.big).toBe(10);
 
     tgt.intercept = undefined;
@@ -382,7 +382,7 @@ describe('migrate --yes', () => {
     expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c2.io)).toBe(
       0
     );
-    expect(tgt.datasets[0]!.items).toEqual(all);
+    expect(tgt.datasets[0].items).toEqual(all);
 
     // A third run changes nothing.
     const before = tgt.requests.filter((r) => r.method !== 'GET').length;
@@ -409,7 +409,7 @@ describe('migrate --yes', () => {
     expect(
       await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
     ).toBe(0);
-    expect(tgt.datasets[0]!.items).toEqual(all);
+    expect(tgt.datasets[0].items).toEqual(all);
   });
 
   it('skips names that exist on the target and never overwrites them', async () => {
@@ -435,8 +435,8 @@ describe('migrate --yes', () => {
       0
     );
     expect(tgt.posted.map((p) => p.path)).toEqual(['/v2/acts', '/v2/acts/fresh/versions']);
-    expect(tgt.datasets[0]!.items).toEqual([{ keep: true }]);
-    expect(tgt.stores[0]!.records.get('r')!.data.toString()).toBe('tgt');
+    expect(tgt.datasets[0].items).toEqual([{ keep: true }]);
+    expect(tgt.stores[0].records.get('r').data.toString()).toBe('tgt');
     expect(tgt.requests.filter((r) => r.method === 'PUT')).toHaveLength(0);
     expect(everything(c)).toContain('already on the target');
   });
