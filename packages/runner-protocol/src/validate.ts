@@ -38,7 +38,9 @@ const capacity: Check = (v) => obj(v) && int(v.slots) && int(v.memoryMb);
 const capabilities: Check = (v) =>
   obj(v) &&
   (v.proxyGateway === undefined || typeof v.proxyGateway === 'boolean') &&
-  (v.apifyProxy === undefined || typeof v.apifyProxy === 'boolean');
+  (v.apifyProxy === undefined || typeof v.apifyProxy === 'boolean') &&
+  (v.metamorph === undefined || typeof v.metamorph === 'boolean') &&
+  (v.reboot === undefined || typeof v.reboot === 'boolean');
 const claims: Check = (v) =>
   Array.isArray(v) &&
   v.length <= MAX_LIST_LENGTH &&

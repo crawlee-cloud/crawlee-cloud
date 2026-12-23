@@ -159,6 +159,11 @@ export interface RunnerRecord {
   offlineCheckAt: number | null;
   /** Connection replacements between different instances (stolen-key detection). */
   swaps: KeySwap[];
+  /**
+   * What the current connection advertised in its hello, `true` values only (replaced at every hello). Optional
+   * so records persisted without it stay valid; absent means none.
+   */
+  capabilities?: { metamorph?: true; reboot?: true };
 }
 
 export interface ProtocolState {
@@ -341,6 +346,10 @@ export interface RunnerCapabilities {
   proxyGateway?: boolean;
   /** The gateway also serves `apify` mode (the account's own Apify Proxy). The control plane maps it to its own runner label. */
   apifyProxy?: boolean;
+  /** The runner can run another Actor in a `RUNNING` run when told to (`metamorph`). */
+  metamorph?: boolean;
+  /** The runner can restart a `RUNNING` run's container when told to (`reboot`). */
+  reboot?: boolean;
 }
 
 /** For hosts that route pings through the machine. Hosts that answer pings with an auto-response pass observed pings instead. */
@@ -568,6 +577,7 @@ export type RejectionCode =
   | 'stale_epoch'
   | 'not_lease_holder'
   | 'stale_transform'
+  | 'not_supported'
   | 'run_terminal'
   | 'illegal_transition'
   | 'offer_not_pending'

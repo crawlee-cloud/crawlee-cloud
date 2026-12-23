@@ -978,6 +978,12 @@ function onTransform(tx: Tx, runId: string, kind: 'metamorph' | 'reboot'): Outco
       to: kind,
     });
   }
+  if (!tx.runner(current.runnerId!)?.capabilities?.[kind]) {
+    return reject('not_supported', `the runner of run ${runId} did not advertise ${kind}`, {
+      runId,
+      runnerId: current.runnerId ?? undefined,
+    });
+  }
   if (current.pendingTransform) {
     return reject(
       'illegal_transition',
@@ -1009,8 +1015,15 @@ function onTransformed(
   const field = kind === 'metamorph' ? 'transformCount' : 'restartCount';
   const pending = claim.run.pendingTransform;
   if (pending && pending.kind === kind && pending.n === m.n) {
-    if (claim.run.status !== 'RUNNING') return { duplicate: true };
+    const lostRunning = claim.run.status === 'LOST' && claim.run.lost?.from === 'RUNNING';
+    // After an abort or timeout began the stop wins; a LOST run that was RUNNING is still the runner's.
+    if (claim.run.status !== 'RUNNING' && !lostRunning) return { duplicate: true };
     const run = tx.mutRun(m.runId);
+    if (run.status === 'LOST' && !recover(tx, run, m.connectionId)) {
+      return reject('run_terminal', `run ${m.runId} could not be recovered and was aborted`, {
+        runId: m.runId,
+      });
+    }
     run[field] = m.n;
     delete run.pendingTransform;
     if (kind === 'reboot') {
@@ -1270,6 +1283,21 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   r.capacity = { ...m.capacity };
   r.labels = [...m.labels];
   r.exclusiveLabels = [...(m.exclusiveLabels ?? [])];
+  r.capabilities = {
+    ...(m.capabilities?.metamorph === true ? { metamorph: true as const } : {}),
+    ...(m.capabilities?.reboot === true ? { reboot: true as const } : {}),
+  };
+  // A request the new connection can't honour is dropped; the run carries on as it was.
+  for (const id of [...tx.activeIds()]) {
+    const run = tx.run(id)!;
+    if (
+      run.runnerId === r.id &&
+      run.pendingTransform &&
+      !r.capabilities[run.pendingTransform.kind]
+    ) {
+      delete tx.mutRun(id).pendingTransform;
+    }
+  }
   r.lastSeenAt = tx.now;
   r.offline = false;
   if (wasAway) tx.emit({ type: 'runner_status_changed', runnerId: r.id, status: 'online' });

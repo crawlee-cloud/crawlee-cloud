@@ -64,6 +64,7 @@ export class Sim {
       labels?: string[];
       conn?: string;
       instance?: string;
+      capabilities?: Record<string, unknown>;
     } = {}
   ): StepResult {
     this.send({ type: 'host.runner_enrolled', runnerId });
@@ -79,6 +80,8 @@ export class Sim {
       conn?: string;
       instance?: string;
       leases?: { runId: string; epoch: number }[];
+      /** Defaults to a runner that can metamorph and reboot; pass `{}` for one that cannot. */
+      capabilities?: Record<string, unknown>;
     } = {}
   ): StepResult {
     return this.send({
@@ -88,6 +91,7 @@ export class Sim {
       instanceId: opts.instance ?? `${runnerId}-i1`,
       capacity: { slots: opts.slots ?? 2, memoryMb: opts.memoryMb ?? 8192 },
       labels: opts.labels ?? [],
+      capabilities: (opts.capabilities ?? { metamorph: true, reboot: true }),
       leases: opts.leases ?? [],
     });
   }

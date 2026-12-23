@@ -62,3 +62,4 @@ export {
   type UpdateDecision,
 } from './runner-guards.js';
 export { isRefusedAddress, ipKind, normalizeHost, plainAddress, expandV6 } from './addresses.js';
+export { offerAad, metamorphAad } from './aad.js';

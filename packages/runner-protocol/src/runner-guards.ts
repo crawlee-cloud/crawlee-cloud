@@ -345,6 +345,10 @@ export function parseServerMessage(
     if (!env) return { ok: false, error: `${type}: invalid field "jobSpec"` };
     out.jobSpec = env;
   }
+  // A metamorph without its new spec is meaningless: the runner has nothing to run.
+  if (type === 'metamorph' && out.jobSpec === undefined) {
+    return { ok: false, error: 'metamorph: missing field "jobSpec"' };
+  }
   // Only the known fields are copied: extra fields never reach the runner.
   return { ok: true, message: out as unknown as ServerMessage };
 }

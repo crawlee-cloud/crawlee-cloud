@@ -342,6 +342,12 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           labels,
           // A subset of `labels`; left out half of the time.
           ...(chance(0.5) ? { exclusiveLabels: labels.filter(() => chance(0.8)) } : {}),
+          // Most runners can do both; the rest sometimes one, sometimes neither.
+          capabilities: chance(0.7)
+            ? { metamorph: true, reboot: true }
+            : chance(0.5)
+              ? { [pick(['metamorph', 'reboot'])]: true }
+              : {},
           leases: claims(),
         };
       }
@@ -508,6 +514,50 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           (run.transformCount ?? 0) >= (highTransform.get(run.id) ?? 0),
         () => `${where()}: a transform counter of ${run.id} went down`
       );
+      const prevRun = getRun(prev, run.id);
+      if (prevRun) {
+        const dT = (run.transformCount ?? 0) - (prevRun.transformCount ?? 0);
+        const dR = (run.restartCount ?? 0) - (prevRun.restartCount ?? 0);
+        const mt = (message as { type?: string; runId?: string; n?: number } | null) ?? {};
+        const answered =
+          mt.runId === run.id &&
+          prevRun.pendingTransform !== undefined &&
+          prevRun.pendingTransform.n === mt.n &&
+          ((mt.type === 'runner.metamorphed' && prevRun.pendingTransform.kind === 'metamorph') ||
+            (mt.type === 'runner.rebooted' && prevRun.pendingTransform.kind === 'reboot'));
+        // A counter moves by at most 1, and only by completing the matching pending request.
+        check(
+          dT >= 0 && dT <= 1 && dR >= 0 && dR <= 1 && dT + dR <= 1,
+          () => `${where()}: ${run.id} counters moved by ${dT}/${dR}`
+        );
+        if (dT + dR > 0) {
+          check(
+            answered &&
+              (dT === 1) === (prevRun.pendingTransform?.kind === 'metamorph') &&
+              run.pendingTransform === undefined &&
+              run.epoch === prevRun.epoch,
+            () => `${where()}: ${run.id} counter moved without a matching answer`
+          );
+        }
+        // Exactly one run_restarted per restartCount increment.
+        const restarted = (result.effects as Effect[]).filter(
+          (e) => e.type === 'run_restarted' && e.runId === run.id
+        );
+        check(
+          restarted.length === dR,
+          () => `${where()}: ${restarted.length} run_restarted for a restartCount step of ${dR}`
+        );
+      }
+      if (run.pendingTransform) {
+        const count =
+          run.pendingTransform.kind === 'metamorph'
+            ? (run.transformCount ?? 0)
+            : (run.restartCount ?? 0);
+        check(
+          run.pendingTransform.n === count + 1,
+          () => `${where()}: pending ${run.pendingTransform?.kind} n is not count + 1`
+        );
+      }
       check(
         run.pendingTransform === undefined ||
           run.status === 'RUNNING' ||

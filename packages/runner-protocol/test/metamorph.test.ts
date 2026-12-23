@@ -412,7 +412,6 @@ describe('parseServerMessage', () => {
     const reboot = { type: 'reboot', runId: 'run1', epoch: 3, n: 2 };
     expect(parseServerMessage(reboot)).toEqual({ ok: true, message: reboot });
     const meta = { type: 'metamorph', runId: 'run1', epoch: 3, n: 1 };
-    expect(parseServerMessage(meta)).toEqual({ ok: true, message: meta });
     expect(parseServerMessage({ ...meta, jobSpec: env })).toEqual({
       ok: true,
       message: { ...meta, jobSpec: env },
@@ -427,7 +426,13 @@ describe('parseServerMessage', () => {
 
   it('rejects missing or bad fields and a malformed job spec', () => {
     for (const type of ['metamorph', 'reboot']) {
-      const ok = { type, runId: 'run1', epoch: 3, n: 1 };
+      const ok = {
+        type,
+        runId: 'run1',
+        epoch: 3,
+        n: 1,
+        ...(type === 'metamorph' ? { jobSpec: env } : {}),
+      };
       for (const field of ['runId', 'epoch', 'n']) {
         expect(parseServerMessage({ ...ok, [field]: undefined }).ok, `${type} ${field}`).toBe(
           false
@@ -438,7 +443,168 @@ describe('parseServerMessage', () => {
       expect(parseServerMessage({ ...ok, runId: '' }).ok).toBe(false);
     }
     const meta = { type: 'metamorph', runId: 'run1', epoch: 3, n: 1 };
+    expect(parseServerMessage(meta).ok).toBe(false); // a metamorph without its spec is refused
     expect(parseServerMessage({ ...meta, jobSpec: { ...env, v: 2 } }).ok).toBe(false);
     expect(parseServerMessage({ ...meta, jobSpec: 'x' }).ok).toBe(false);
+  });
+});
+
+describe('fix round 1', () => {
+  const caps = (c: Record<string, unknown>) => ({ capabilities: c });
+
+  describe.each(KINDS)('%s answered during LOST', (kind) => {
+    it('recovers first, then completes: counter bumped, one run_restarted, a new request accepted', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      sim.advance(LEASE_TTL_MS + 1);
+      expect(sim.run('run1').status).toBe('LOST');
+      const mark = sim.mark();
+      const r = answer(sim, kind, { epoch, n: 1 });
+      expect(r.rejection).toBeUndefined();
+      expect(sim.run('run1').status).toBe('RUNNING');
+      const run = sim.run('run1');
+      expect(run.pendingTransform).toBeUndefined();
+      expect(kind === 'metamorph' ? run.transformCount : run.restartCount).toBe(1);
+      expect(sim.of('run_restarted', mark)).toHaveLength(kind === 'reboot' ? 1 : 0);
+      sim.metrics('r1', [{ runId: 'run1', epoch }]);
+      expect(sim.of('run_restarted', mark)).toHaveLength(kind === 'reboot' ? 1 : 0);
+      expect(sim.sent('r1', kind, mark)).toHaveLength(0);
+      expect(request(sim, kind).rejection).toBeUndefined();
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 2 });
+    });
+
+    it('an unrecoverable LOST run is aborted, not completed', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      sim.advance(LEASE_TTL_MS + 1);
+      sim.send({ type: 'host.mark_unrecoverable', runId: 'run1', reason: 'cap' });
+      const r = answer(sim, kind, { epoch, n: 1 });
+      expect(r.rejection?.code).toBe('run_terminal');
+      expect(sim.run('run1').status).toBe('ABORTED');
+      expect(sim.run('run1').restartCount ?? 0).toBe(0);
+    });
+  });
+
+  describe.each(KINDS)('%s: re-send and late answers', (kind) => {
+    it('a reconnect while RUNNING (lease not lost) sends the same request again', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      const mark = sim.mark();
+      sim.hello('r1', { conn: 'r1-c2', leases: [{ runId: 'run1', epoch }] });
+      expect(sim.run('run1').status).toBe('RUNNING');
+      expect(sim.sent('r1', kind, mark)).toEqual([{ type: kind, runId: 'run1', epoch, n: 1 }]);
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 1 });
+    });
+
+    it('an answer after the timeout fired is a duplicate; the counter is not bumped', () => {
+      const { sim, epoch } = running({ timeoutMs: 60_000 });
+      request(sim, kind);
+      sim.advance(60_000);
+      expect(sim.run('run1').status).toBe('TIMING_OUT');
+      const mark = sim.mark();
+      const r = answer(sim, kind, { epoch, n: 1 });
+      expect(r.rejection).toBeUndefined();
+      expect((r as { duplicate?: boolean }).duplicate).toBe(true);
+      const run = sim.run('run1');
+      expect(run.transformCount ?? 0).toBe(0);
+      expect(run.restartCount ?? 0).toBe(0);
+      expect(sim.of('run_restarted', mark)).toHaveLength(0);
+    });
+  });
+
+  describe.each(KINDS)('%s capability gate', (kind) => {
+    it('is not_supported when the runner did not advertise it, and nothing changes', () => {
+      const sim = new Sim();
+      sim.enroll('r1', caps({}));
+      sim.startRun('run1', 'r1');
+      const before = JSON.stringify(sim.state);
+      const mark = sim.mark();
+      const r = request(sim, kind);
+      expect(r.rejection?.code).toBe('not_supported');
+      expect(sim.run('run1').pendingTransform).toBeUndefined();
+      expect(sim.sent('r1', kind, mark)).toHaveLength(0);
+      expect(JSON.stringify(sim.state)).toBe(before);
+    });
+
+    it('only a literal true counts, and only for the matching capability', () => {
+      // (A non-boolean value never reaches the machine: validateMessage refuses the hello, see below.)
+      for (const c of [{ [kind]: false }, {}]) {
+        const sim = new Sim();
+        sim.enroll('r1', caps(c));
+        sim.startRun('run1', 'r1');
+        expect(request(sim, kind).rejection?.code).toBe('not_supported');
+      }
+      const other = kind === 'metamorph' ? 'reboot' : 'metamorph';
+      const sim = new Sim();
+      sim.enroll('r1', caps({ [other]: true }));
+      sim.startRun('run1', 'r1');
+      expect(request(sim, kind).rejection?.code).toBe('not_supported');
+      expect(request(sim, other).rejection).toBeUndefined();
+    });
+
+    it('is accepted when advertised', () => {
+      const sim = new Sim();
+      sim.enroll('r1', caps({ [kind]: true }));
+      sim.startRun('run1', 'r1');
+      expect(request(sim, kind).rejection).toBeUndefined();
+    });
+
+    it('a status other than RUNNING is still illegal_transition first', () => {
+      const sim = new Sim();
+      sim.enroll('r1', caps({}));
+      sim.send({ type: 'api.create_run', runId: 'run1' });
+      expect(request(sim, kind).rejection?.code).toBe('illegal_transition');
+    });
+
+    it('a reconnect without the capability clears the pending request; the run continues', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      const mark = sim.mark();
+      const r = sim.hello('r1', {
+        conn: 'r1-c2',
+        leases: [{ runId: 'run1', epoch }],
+        capabilities: {},
+      });
+      expect(r.rejection).toBeUndefined();
+      expect(sim.run('run1').status).toBe('RUNNING');
+      expect(sim.run('run1').pendingTransform).toBeUndefined();
+      expect(sim.sent('r1', kind, mark)).toHaveLength(0);
+      expect(sim.of('run_restarted', mark)).toHaveLength(0);
+      // A late answer for the dropped request is a stale one, and a new request is refused.
+      expect(answer(sim, kind, { epoch, n: 1, conn: 'r1-c2' }).rejection?.code).toBe(
+        'stale_transform'
+      );
+      expect(request(sim, kind).rejection?.code).toBe('not_supported');
+    });
+
+    it('a reconnect that keeps the capability keeps the request', () => {
+      const { sim, epoch } = running();
+      request(sim, kind);
+      sim.hello('r1', { conn: 'r1-c2', leases: [{ runId: 'run1', epoch }] });
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 1 });
+    });
+  });
+
+  it('validateMessage checks the capability values as booleans', () => {
+    const hello = {
+      type: 'runner.hello',
+      runnerId: 'r1',
+      connectionId: 'c1',
+      instanceId: 'i1',
+      capacity: { slots: 1, memoryMb: 1 },
+      labels: [],
+      leases: [],
+    };
+    expect(
+      validateMessage({ ...hello, capabilities: { metamorph: true, reboot: false } })
+    ).toBeNull();
+    expect(validateMessage({ ...hello, capabilities: { metamorph: 'yes' } })).not.toBeNull();
+    expect(validateMessage({ ...hello, capabilities: { reboot: 1 } })).not.toBeNull();
+  });
+
+  it('the AAD builders are exported and agree with the documented format', async () => {
+    const { metamorphAad, offerAad } = await import('../src/index.js');
+    expect(offerAad('run1', 3)).toBe('run1\n3');
+    expect(metamorphAad('run1', 3, 2)).toBe('run1\n3\nmetamorph:2');
   });
 });

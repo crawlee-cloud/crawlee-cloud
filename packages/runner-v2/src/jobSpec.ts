@@ -8,7 +8,7 @@
  *  - open: X25519 with the envelope's ephemeral key, HKDF-SHA256 (salt = ephemeral public key + this runner's public
  *    key, info = `crawlee-cloud-jobspec-v1`) to an AES-256-GCM key, AAD = `<runId>\n<epoch>` from the OFFER, so an
  *    envelope cannot be moved to another offer. The spec of a metamorph message is sealed with AAD
- *    `<runId>\n<epoch>\nmetamorph:<n>` (and carries `metamorph: n`), so it cannot pass as an offer either.
+ *    `<runId>\n<epoch>\nmetamorph:<n>` (see `metamorphAad` / `offerAad` in runner-protocol; and carries `metamorph: n`), so it cannot pass as an offer either.
  *  - verify: the signature is checked over the string as it was received, never over a re-serialisation, against
  *    the key pinned at enrollment.
  */
