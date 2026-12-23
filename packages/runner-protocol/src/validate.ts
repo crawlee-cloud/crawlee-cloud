@@ -20,6 +20,8 @@ const timerMs: Check = (v) => int(v) && (v as number) <= MAX_TIMER_MS;
 // State-change sequence numbers start at 1 (lastSeq starts at 0).
 const seq: Check = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
 const strArr: Check = (v) => Array.isArray(v) && v.length <= MAX_LIST_LENGTH && v.every(str);
+// An epoch or life floor from the host: bounded so epoch + 2 stays a safe integer.
+const floor: Check = (v) => int(v) && (v as number) <= 2 ** 52;
 const opt =
   (c: Check): Check =>
   (v) =>
@@ -54,7 +56,8 @@ const reportedStatus: Check = (v) =>
 
 const conn = { runnerId: str, connectionId: str };
 
-const SHAPES: Record<Message['type'], Record<string, Check>> = {
+/** Exported from this module only (not the package index) so tests can generate their tables from every type. */
+export const SHAPES: Record<Message['type'], Record<string, Check>> = {
   'api.create_run': {
     runId: str,
     memoryMb: opt(int),
@@ -63,6 +66,18 @@ const SHAPES: Record<Message['type'], Record<string, Check>> = {
     maxRetriesOnLost: opt(int),
     retryOf: opt(str),
     attempt: opt(int),
+  },
+  'api.resurrect_run': {
+    runId: str,
+    timeoutMs: opt(nullable(timerMs)),
+    labels: opt(strArr),
+    maxRetriesOnLost: opt(int),
+    memoryMb: opt(int),
+    minEpoch: opt(floor),
+    minLife: opt((v) => floor(v) && (v as number) >= 1),
+    attempt: opt(int),
+    retryOf: opt(str),
+    clearUnrecoverable: opt((v) => typeof v === 'boolean'),
   },
   'api.abort': { runId: str },
   'api.set_status': { runId: str, status: str },

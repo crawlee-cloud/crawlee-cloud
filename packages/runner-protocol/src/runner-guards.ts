@@ -7,6 +7,7 @@ import { UPDATE_HEALTH_DEADLINE_MS } from './constants.js';
 import type { SealedJobSpec, ServerMessage } from './types.js';
 import { ipKind, isRefusedAddress, normalizeHost } from './addresses.js';
 import { MAX_ID_LENGTH } from './validate.js';
+import { parseWelcomeFeatures } from './reports.js';
 
 // ── Job spec hard refusals ─────────────────────────────────────────────────
 //
@@ -132,7 +133,7 @@ function checkMode(
 
 export interface JobSpecPolicy {
   /**
-   * Runner-chosen prefix for this run's volumes, e.g. `ccrun-<runId>-`. A
+   * Runner-chosen prefix for this run's volumes, e.g. `ccrun-<runId>-<epoch>-`. A
    * volume mount is accepted only if its name is the prefix followed by
    * letters and digits only, so a spec can't name the runner's own state,
    * spool or key volumes, or another run's volumes. Names only: the runner
@@ -310,6 +311,7 @@ const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, FieldC
   queue_refused: { runId: id, queueName: id, code: shortCode, message: longText },
   drain: {},
   resume: {},
+  welcome: {},
 };
 
 /**
@@ -361,6 +363,11 @@ export function parseServerMessage(
     } else if (o.hosted !== false) {
       return { ok: false, error: 'queue_opened: hosted must be true, false or absent' };
     }
+  }
+  if (type === 'welcome') {
+    // optional; a malformed list is dropped, never fatal
+    const features = parseWelcomeFeatures(o.features);
+    if (features) out.features = features;
   }
   // Only the known fields are copied: extra fields never reach the runner.
   return { ok: true, message: out as unknown as ServerMessage };

@@ -63,3 +63,18 @@ export {
   type UpdateDecision,
 } from './runner-guards.js';
 export { isRefusedAddress, ipKind, normalizeHost, plainAddress, expandV6 } from './addresses.js';
+export {
+  RUNNER_FEATURES,
+  MAX_FEATURES,
+  MAX_FEATURE_LENGTH,
+  MAX_REPORT_REF_LENGTH,
+  MAX_REPORT_REGISTRY_LENGTH,
+  MAX_REPORT_DETAIL_LENGTH,
+  PULL_REPORT_DETAILS,
+  isPullReportDetail,
+  parseWelcomeFeatures,
+  validatePullReport,
+  type RunnerFeature,
+  type PullOutcome,
+  type PullReport,
+} from './reports.js';

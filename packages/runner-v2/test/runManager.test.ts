@@ -7,7 +7,7 @@ import type { JobSpec } from '../src/jobSpec.js';
 import { LABEL_RUN, LABEL_RUNNER, LABEL_EPOCH, RunManager } from '../src/runManager.js';
 import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
 import { LABEL_PROXY, ProxySetupError, RunProxies } from '../src/proxy/runProxy.js';
-import type { JobSpecProxy } from '@crawlee-cloud/runner-protocol';
+import { validatePullReport, type JobSpecProxy } from '@crawlee-cloud/runner-protocol';
 import { FakeDocker } from './fakeDocker.js';
 import { newSigner, seal } from './seal.js';
 
@@ -190,18 +190,18 @@ describe('RunManager: declines', () => {
     expect(declined()).toBe('image_not_present');
     expect(types()).not.toContain('accept');
     sent = [];
-    docker.volumes.set('ccrun-run2-data', {});
+    docker.volumes.set('ccrun-run2-1-data', {});
     const s = spec({
       runId: 'run2',
       container: {
         image: `ghcr.io/acme/actor@${DIGEST}`,
-        mounts: [{ type: 'volume', source: 'ccrun-run2-data', target: '/d' }],
+        mounts: [{ type: 'volume', source: 'ccrun-run2-1-data', target: '/d' }],
       },
     });
     rm.onOffer(offer(s));
     await until(() => declined() !== undefined);
     expect(declined()).toBe('volume_exists');
-    expect(docker.volumes.has('ccrun-run2-data')).toBe(true); // never touched
+    expect(docker.volumes.has('ccrun-run2-1-data')).toBe(true); // never touched
   });
 
   it('declines when the slots are taken, and when draining', async () => {
@@ -265,7 +265,7 @@ describe('RunManager: a run', () => {
         container: {
           image: `ghcr.io/acme/actor@${DIGEST}`,
           mounts: [
-            { type: 'volume', source: 'ccrun-run1-abc', target: '/d' },
+            { type: 'volume', source: 'ccrun-run1-1-abc', target: '/d' },
             { type: 'tmpfs', target: '/tmp' },
           ],
         },
@@ -449,7 +449,7 @@ describe('RunManager: a run', () => {
         spec({
           container: {
             image: spec().container.image,
-            mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+            mounts: [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }],
           },
           env: { APIFY_TOKEN: 't', APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv' },
           input: { contentType: 'text/plain', value: 'x' },
@@ -766,7 +766,7 @@ describe('fix round 1: recovery (I9, volumes, logs, waits)', () => {
       spec({
         container: {
           image: `ghcr.io/acme/actor@${DIGEST}`,
-          mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+          mounts: [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }],
         },
       })
     );
@@ -978,7 +978,7 @@ const withVolume = (extra: Partial<JobSpec> = {}) =>
   spec({
     container: {
       image: spec().container.image,
-      mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+      mounts: [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }],
     },
     ...extra,
   });
@@ -1164,7 +1164,7 @@ describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared
     expect(
       [...docker.containers.values()].filter((c) => c.req.labels[LABEL_RUN] === 'run1')
     ).toHaveLength(0);
-    expect(docker.volumes.has('ccrun-run1-data')).toBe(false);
+    expect(docker.volumes.has('ccrun-run1-1-data')).toBe(false);
   });
 
   it('a revoke after a failed start still cleans up (starting is cleared on the fail path)', async () => {
@@ -1262,7 +1262,13 @@ describe('fix round 4: docker errors before the accept, leftover volumes', () =>
       container: {
         image: `ghcr.io/acme/actor@${DIGEST}`,
         networkMode: 'bridge',
-        mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+        mounts: [
+          {
+            type: 'volume',
+            source: `ccrun-${over.runId ?? 'run1'}-${over.epoch ?? 1}-data`,
+            target: '/d',
+          },
+        ],
       },
       ...over,
     });
@@ -1315,10 +1321,15 @@ describe('fix round 4: docker errors before the accept, leftover volumes', () =>
   });
 
   it('removes volumes a runner left behind when it stopped before creating the container', async () => {
-    docker.volumes.set('ccrun-run1-data', {
+    // one named as this version names them, one as an older runner did (no epoch in the name)
+    docker.volumes.set('ccrun-run1-1-data', {
       [LABEL_RUNNER]: 'r1',
       [LABEL_RUN]: 'run1',
       [LABEL_EPOCH]: '1',
+    });
+    docker.volumes.set('ccrun-run1-data', {
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'run1',
     });
     // another runner's volume, and one with no labels: not ours to touch
     docker.volumes.set('ccrun-run7-data', { [LABEL_RUNNER]: 'other' });
@@ -1342,7 +1353,7 @@ describe('fix round 4: docker errors before the accept, leftover volumes', () =>
     rm1.dispose();
     const rm2 = make();
     expect(await rm2.recover()).toBe(1);
-    expect(docker.volumes.has('ccrun-run1-data')).toBe(true);
+    expect(docker.volumes.has('ccrun-run1-1-data')).toBe(true);
     expect(docker.volumes.has('ccrun-run1-old')).toBe(false);
     rm2.dispose();
   });
@@ -1997,5 +2008,365 @@ describe('RunProxies: a local Apify upstream', () => {
     await open(proxies({ hostname: '127.0.0.1', port: 18000 }), 'd', apify('127.0.0.1', 18000));
     expect(made.map((m) => m.o.apify?.allowLocalUpstream)).toEqual([false, false, false, true]);
     for (const m of made) await m.g.close();
+  });
+});
+
+describe('RunManager: pull reports', () => {
+  let reports: Array<Record<string, unknown>>;
+  /** A manager whose optional frames are recorded (as if the host had listed `pull_report`). */
+  const makeReporting = (c = cfg()) => {
+    const rm = make(c);
+    reports = [];
+    rm.setOptionalSender((feature, m) => {
+      expect(feature).toBe('pull_report');
+      reports.push(m);
+    });
+    return rm;
+  };
+  const run = async (rm: RunManager, s = spec()) => {
+    rm.onOffer(offer(s));
+    await until(() => sent.some((m) => m.type === 'decline' || m.type === 'accept'));
+    if (sent.some((m) => m.type === 'accept')) {
+      await until(() => statuses().includes('RUNNING'));
+      rm.onAck(s.runId, 1);
+      await until(() => statuses().some((x) => x === 'FAILED') || docker.containers.size > 0);
+    }
+  };
+
+  it('sends nothing when the host did not list the feature', async () => {
+    const rm = make(); // no optional sender
+    await run(rm);
+    expect(sent.some((m) => m.type === 'pull_report')).toBe(false);
+    expect(docker.calls.some((c) => c.startsWith('pullImage'))).toBe(true);
+  });
+
+  it('reports a successful pull with its ref, digest and registry', async () => {
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      type: 'pull_report',
+      runId: 'run1',
+      epoch: 1,
+      ref: `ghcr.io/acme/actor@${DIGEST}`,
+      digest: DIGEST,
+      registry: 'ghcr.io',
+      outcome: 'pulled',
+    });
+    expect(typeof reports[0].at).toBe('number');
+  });
+
+  it('reports a Docker Hub image under docker.io', async () => {
+    const rm = makeReporting(cfg({ RUNNER_ALLOWED_IMAGES: 'acme/*' }));
+    await run(
+      rm,
+      spec({
+        image: { ref: 'acme/actor', digest: DIGEST, source: 'registry' },
+        container: { image: `acme/actor@${DIGEST}` },
+      })
+    ).catch(() => {});
+    // a host-less registry image is refused: the refusal names docker.io
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({
+      outcome: 'refused',
+      registry: 'docker.io',
+      digest: null,
+      detail: "image not in the runner's allowlist",
+    });
+  });
+
+  it.each([401, 403, 404])('reports a registry %i as denied', async (status) => {
+    docker.pullFails = `pull x: status ${status}`;
+    docker.pullFailStatus = status;
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ outcome: 'denied', digest: null, registry: 'ghcr.io' });
+    expect(statuses()).toContain('FAILED');
+  });
+
+  it('reports a denied error line that comes after the 200 (no status)', async () => {
+    docker.pullFails = 'pull x: unauthorized: authentication required';
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ outcome: 'denied' });
+  });
+
+  it('reports a timeout or a 5xx as failed', async () => {
+    docker.pullFails = 'POST /images/create: timed out';
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ outcome: 'failed', digest: null });
+    reports.length = 0;
+    docker.pullFails = 'pull x: internal error';
+    docker.pullFailStatus = 500;
+    await run(rm, spec({ runId: 'run2' }));
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ runId: 'run2', outcome: 'failed' });
+  });
+
+  it('reports a pull that leaves the wrong digest as failed', async () => {
+    docker.pullResult = (ref) => ({
+      id: 'x',
+      repoDigests: [ref.split('@')[0] + '@sha256:' + 'c'.repeat(64)],
+      repoTags: [],
+    });
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({ outcome: 'failed', digest: null });
+  });
+
+  it('reports a refused image before the decline, with the image', async () => {
+    const order: string[] = [];
+    const rm = make();
+    rm.setOptionalSender((_f, m) => order.push(String(m.type)));
+    const orig = sent.push.bind(sent);
+    sent.push = (...m) => {
+      order.push(String(m[0].type));
+      return orig(...m);
+    };
+    const s = spec({
+      image: { ref: 'evil.io/x', digest: DIGEST, source: 'registry' },
+      container: { image: `evil.io/x@${DIGEST}` },
+    });
+    rm.onOffer(offer(s));
+    await until(() => sent.some((m) => m.type === 'decline'));
+    expect(order).toEqual(['pull_report', 'decline']);
+    reports = [];
+    const rm2 = makeReporting();
+    rm2.onOffer(offer(s));
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({
+      outcome: 'refused',
+      ref: 'evil.io/x',
+      registry: 'evil.io',
+      digest: null,
+    });
+    expect(docker.calls.some((c) => c.startsWith('pullImage'))).toBe(false);
+  });
+
+  it('reports a local image as cached, and a local image under another repository as refused', async () => {
+    const imageId = 'sha256:' + 'b'.repeat(64);
+    docker.images.set(imageId, {
+      id: imageId,
+      repoDigests: [],
+      repoTags: ['crawlee-cloud/actor-a:latest'],
+    });
+    const local = (ref: string) =>
+      spec({
+        image: { ref, digest: imageId, source: 'local' },
+        container: { image: `${ref}@${imageId}` },
+      });
+    const rm = makeReporting();
+    await run(rm, local('crawlee-cloud/actor-a'));
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({
+      outcome: 'cached',
+      digest: imageId,
+      registry: 'docker.io',
+    });
+    expect(docker.calls.some((c) => c.startsWith('pullImage'))).toBe(false);
+    docker.images.set(imageId, { id: imageId, repoDigests: [], repoTags: ['runner:latest'] });
+    reports.length = 0;
+    await run(rm, { ...local('crawlee-cloud/actor-a'), runId: 'run2' });
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ runId: 'run2', outcome: 'refused', digest: null });
+  });
+
+  it.each([
+    'unauthorized Authorization: Basic dXNlcjpwYXNzd29yZA== X-Registry-Auth: fakeregistryvalue',
+    'unauthorized Bearer faketokenvalue.part.sig',
+    'unauthorized identitytoken: fakeidtoken-1 identitytoken=fakeidtoken-2',
+    'unauthorized {\\"password\\":\\"fakepw\\\\\\"x\\"}' + ' z'.repeat(1000),
+  ])('detail is a fixed text, never the daemon text: %s', async (text) => {
+    docker.pullFails = text;
+    docker.pullFailStatus = 401;
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports[0].detail).toBe('the docker daemon returned 401');
+    expect(JSON.stringify(reports[0])).not.toMatch(
+      /dXNlcjpw|fakeregistry|faketoken|fakeidtoken|fakepw/
+    );
+  });
+
+  it('drops the report while the link is congested, and never queues it', async () => {
+    const rm = makeReporting();
+    let congested = true;
+    rm.setLink({ connected: () => true, congested: () => congested });
+    await run(rm);
+    expect(reports).toHaveLength(0);
+    congested = false;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(reports).toHaveLength(0);
+  });
+
+  it("a report dropped before the host listed the feature does not use up the run's one report", async () => {
+    const rm = make();
+    let open = false;
+    const got: Array<Record<string, unknown>> = [];
+    rm.setOptionalSender((_f, m) => {
+      if (!open) return false;
+      got.push(m);
+      return true;
+    });
+    docker.pullFails = 'x';
+    docker.pullFailStatus = 500;
+    await run(rm);
+    await until(() => statuses().includes('FAILED'));
+    expect(got).toHaveLength(0);
+    open = true;
+    (rm as unknown as { reportPull: (...a: unknown[]) => void }).reportPull(
+      'run1',
+      1,
+      'ghcr.io/acme/x',
+      null,
+      'failed',
+      'pull failed'
+    );
+    expect(got).toHaveLength(1);
+    (rm as unknown as { reportPull: (...a: unknown[]) => void }).reportPull(
+      'run1',
+      1,
+      'ghcr.io/acme/x',
+      null,
+      'failed'
+    );
+    expect(got).toHaveLength(1);
+  });
+
+  it('sends at most one report per run', async () => {
+    docker.pullResult = (ref) => ({
+      id: 'x',
+      repoDigests: [ref.split('@')[0] + '@sha256:' + 'c'.repeat(64)],
+      repoTags: [],
+    });
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(reports).toHaveLength(1);
+  });
+
+  const failedMessage = () =>
+    sent.find((m) => m.type === 'run_status' && m.status === 'FAILED')?.statusMessage as string;
+
+  it('N1: a failed pull sends the host a fixed classified message, never daemon text', async () => {
+    docker.pullFails = 'pull x: oops internal secret-registry-text user=bob';
+    docker.pullFailStatus = 500;
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => statuses().includes('FAILED'));
+    expect(failedMessage()).toBe('could not pull the image: the docker daemon returned 500');
+    expect(JSON.stringify(sent)).not.toContain('secret-registry-text');
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('N1: a denied pull message is the fixed refusal text', async () => {
+    docker.pullFails = 'pull x: unauthorized: authentication required for bob:hunter22';
+    docker.pullFailStatus = null;
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => statuses().includes('FAILED'));
+    expect(failedMessage()).toBe('could not pull the image: registry refused the pull');
+  });
+
+  const reportPull = (rm: RunManager, ...a: unknown[]) =>
+    (rm as unknown as { reportPull: (...a: unknown[]) => void }).reportPull(...a);
+
+  it('I3: a ref over the cap is skipped, not cut, and a registry over its cap is skipped', () => {
+    const rm = makeReporting();
+    const long = `ghcr.io/${'a'.repeat(600)}@${DIGEST}`;
+    reportPull(rm, 'run1', 1, long, DIGEST, 'pulled');
+    reportPull(rm, 'run1', 1, `${'h'.repeat(300)}.io/x@${DIGEST}`, DIGEST, 'pulled');
+    expect(reports).toHaveLength(0);
+    // the run's one report is still free
+    reportPull(rm, 'run1', 1, `ghcr.io/acme/x@${DIGEST}`, DIGEST, 'pulled');
+    expect(reports).toHaveLength(1);
+    expect(reports[0].ref).toBe(`ghcr.io/acme/x@${DIGEST}`);
+  });
+
+  it('I3: a frame the host would refuse is not sent', () => {
+    const rm = makeReporting();
+    reportPull(rm, 'run1', 1, 'ghcr.io/acme/x', null, 'failed', 'free text from a daemon');
+    reportPull(rm, 'run1', 1, 'ghcr.io/acme/x\nBearer abc', null, 'failed', 'pull failed');
+    reportPull(rm, 'run1', 1, 'ghcr.io/acme/x', null, 'weird', 'pull failed');
+    expect(reports).toHaveLength(0);
+  });
+
+  it('every report passes the shared validation', async () => {
+    docker.pullFails = 'timed out';
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(validatePullReport(reports[0]).ok).toBe(true);
+  });
+});
+
+describe('a new life of a run (resurrect)', () => {
+  const life = (epoch: number) =>
+    spec({
+      epoch,
+      container: {
+        image: `ghcr.io/acme/actor@${DIGEST}`,
+        mounts: [{ type: 'volume', source: `ccrun-run1-${epoch}-data`, target: '/d' }],
+      },
+    });
+
+  it('declines the next epoch busy until the first life is acked and cleaned up, then accepts it', async () => {
+    const rm = make();
+    await startRun(rm, life(1));
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    // finished, but the API has not acknowledged the final status yet
+    sent = [];
+    rm.onOffer(offer(life(3)));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('busy');
+    expect(types()).not.toContain('accept');
+
+    rm.onAck('run1', 2);
+    await until(() => rm.leases().length === 0 && docker.volumes.size === 0);
+    sent = [];
+    rm.onOffer(offer(life(3)));
+    await until(() => types().includes('accept'));
+    expect(sent.find((m) => m.type === 'accept')).toMatchObject({ runId: 'run1', epoch: 3 });
+    expect(declined()).toBeUndefined();
+    // the second life's volume carries its own epoch (made once the API acks the RUNNING status)
+    rm.onAck('run1', 1);
+    await until(() => docker.volumes.size > 0);
+    expect([...docker.volumes.keys()]).toEqual(['ccrun-run1-3-data']);
+  });
+
+  it('refuses a volume named for another epoch of the same run', async () => {
+    const rm = make();
+    const s = life(2);
+    s.container.mounts = [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }];
+    rm.onOffer(offer(s));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('refused');
+  });
+
+  it('leaves a leftover volume of an earlier life untouched', async () => {
+    docker.volumes.set('ccrun-run1-1-data', {});
+    const rm = make();
+    rm.onOffer(offer(life(2)));
+    await until(() => types().includes('accept'));
+    expect(declined()).toBeUndefined();
+    expect(docker.volumes.has('ccrun-run1-1-data')).toBe(true); // not ours to touch
+  });
+
+  it('declines a volume of this very epoch that already exists', async () => {
+    docker.volumes.set('ccrun-run1-2-data', {});
+    const rm = make();
+    rm.onOffer(offer(life(2)));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('volume_exists');
+    expect(types()).not.toContain('accept');
   });
 });
