@@ -21,8 +21,11 @@ import {
   pinnedRepository,
   type JobSpecContainer,
   type JobSpecProxy,
+  type PullOutcome,
+  type RunnerFeature,
 } from '@crawlee-cloud/runner-protocol';
 import { hasRegistryHost, isAllowed } from './allowedImages.js';
+import { classifyPullError, registryOf } from './pullReport.js';
 import type { RunnerConfig } from './config.js';
 import type { ContainerInfo, ContainerRequest, DockerEngine } from './docker.js';
 import type { Identity } from './identity.js';
@@ -37,6 +40,8 @@ import {
 } from './proxy/runProxy.js';
 
 export type Send = (m: Record<string, unknown>) => void;
+/** Sends a frame only the host's `welcome.features` allows; the connection drops it otherwise. */
+export type SendOptional = (feature: RunnerFeature, m: Record<string, unknown>) => void;
 
 export interface RunTiming {
   /** One "second" of a spec's timeout and of the stop grace, in ms. Tests shrink it. */
@@ -143,6 +148,7 @@ export class RunManager {
   private pausedUntil = 0;
   private idleWaiters: Array<() => void> = [];
   private readonly timing: RunTiming;
+  private sendOptional: SendOptional = () => {};
   private link: Link = { connected: () => true, congested: () => false };
   private tokens: number;
   private tokensAt = Date.now();
@@ -184,6 +190,11 @@ export class RunManager {
 
   private log(m: string) {
     (this.deps.log ?? ((x) => console.log(`${new Date().toISOString()} ${x}`)))(m);
+  }
+
+  /** Where optional frames go (see {@link SendOptional}); without one they are never sent. */
+  setOptionalSender(send: SendOptional): void {
+    this.sendOptional = send;
   }
 
   /** Replace the way frames leave (a new socket after a reconnect). */
@@ -319,15 +330,19 @@ export class RunManager {
     if (
       !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
       !isAllowed(repo, this.cfg.allowedImages)
-    )
+    ) {
+      this.reportPull(runId, epoch, spec.image.ref, null, 'refused');
       return decline('image_not_allowed');
+    }
     // an image that is pulled must name its registry: a host-less name would come from Docker Hub, whatever the
     // owner's pattern for local images says
     if (
       spec.image.source === 'registry' &&
       (!hasRegistryHost(spec.image.ref) || !hasRegistryHost(repo))
-    )
+    ) {
+      this.reportPull(runId, epoch, spec.image.ref, null, 'refused');
       return decline('image_not_allowed', 'a pulled image must name its registry host');
+    }
 
     const cap = this.free();
     if (cap.slots < 1) return decline('no_slot');
@@ -649,9 +664,14 @@ export class RunManager {
     }
     // revoked meanwhile: the API has let go of the offer, so there is no one to decline to
     if (run.revoked) return this.forget(run);
-    if (refusal) return this.refuse(run, refusal);
+    if (refusal) {
+      if (refusal === 'image_not_allowed')
+        this.reportPull(runId, epoch, spec.image.ref, null, 'refused');
+      return this.refuse(run, refusal);
+    }
 
     this.send({ type: 'accept', runId, epoch });
+    if (local) this.reportPull(runId, epoch, spec.image.ref, imageId, 'cached');
     this.report(run, 'RUNNING');
     // the timeout runs from the accept: time spent waiting for the ack or pulling counts against it
     if (spec.timeoutSecs) {
@@ -685,12 +705,28 @@ export class RunManager {
     try {
       let image = imageId;
       if (!local) {
-        await this.docker.pullImage(vetted.image);
+        try {
+          await this.docker.pullImage(vetted.image);
+        } catch (e) {
+          const c = classifyPullError(e);
+          this.reportPull(runId, epoch, vetted.image, null, c.outcome, c.detail);
+          throw e;
+        }
         if (await gone()) return;
         const digest = spec.image.digest;
         const got = await this.docker.inspectImage(vetted.image);
-        if (!got || !got.repoDigests.some((d) => d.endsWith(`@${digest}`)))
+        if (!got || !got.repoDigests.some((d) => d.endsWith(`@${digest}`))) {
+          this.reportPull(
+            runId,
+            epoch,
+            vetted.image,
+            null,
+            'failed',
+            'the pulled image does not match the digest in the spec'
+          );
           return await fail('the pulled image does not match the digest in the spec');
+        }
+        this.reportPull(runId, epoch, vetted.image, digest, 'pulled');
         if (await gone()) return;
         image = vetted.image;
       }
@@ -971,6 +1007,32 @@ export class RunManager {
 
   private decline(runId: string, epoch: number, reason: string): void {
     this.send({ type: 'decline', runId, epoch, reason });
+  }
+
+  /** Tells the host how the image was obtained, if it listed `pull_report`. Never throws, never blocks the run. */
+  private reportPull(
+    runId: string,
+    epoch: number,
+    ref: string,
+    digest: string | null,
+    outcome: PullOutcome,
+    detail?: string
+  ): void {
+    try {
+      this.sendOptional('pull_report', {
+        type: 'pull_report',
+        runId,
+        epoch,
+        ref: ref.slice(0, 512),
+        digest: digest !== null && /^sha256:[0-9a-f]{64}$/.test(digest) ? digest : null,
+        registry: registryOf(ref),
+        outcome,
+        ...(detail ? { detail: detail.slice(0, 512) } : {}),
+        at: (this.deps.now ?? Date.now)(),
+      });
+    } catch (e) {
+      this.log(`run ${runId}: could not send a pull report: ${String(e)}`);
+    }
   }
 
   /** Declines a run that already reserved a slot, before the accept. */

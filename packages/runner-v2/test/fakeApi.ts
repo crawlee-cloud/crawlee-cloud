@@ -25,6 +25,8 @@ export interface FakeApi {
   dropAnswers: number;
   /** Raw base64 key the enroll answer pins for job specs (null: an older API that sends none). */
   jobSpecSigningKey: string | null;
+  /** The `features` field of the next welcomes (anything; undefined: the field is left out). */
+  welcomeFeatures?: unknown;
   close(): Promise<void>;
 }
 
@@ -140,7 +142,12 @@ export async function startFakeApi(): Promise<FakeApi> {
             Buffer.from(String(m.signature), 'base64')
           );
         if (!ok) return sock.close(4401, 'authentication failed');
-        sock.send(JSON.stringify({ type: 'welcome' }));
+        sock.send(
+          JSON.stringify({
+            type: 'welcome',
+            ...(api.welcomeFeatures !== undefined ? { features: api.welcomeFeatures } : {}),
+          })
+        );
       });
     });
   });

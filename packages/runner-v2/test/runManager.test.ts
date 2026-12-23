@@ -7,7 +7,7 @@ import type { JobSpec } from '../src/jobSpec.js';
 import { LABEL_RUN, LABEL_RUNNER, LABEL_EPOCH, RunManager } from '../src/runManager.js';
 import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
 import { LABEL_PROXY, ProxySetupError, RunProxies } from '../src/proxy/runProxy.js';
-import type { JobSpecProxy } from '@crawlee-cloud/runner-protocol';
+import { validatePullReport, type JobSpecProxy } from '@crawlee-cloud/runner-protocol';
 import { FakeDocker } from './fakeDocker.js';
 import { newSigner, seal } from './seal.js';
 
@@ -1997,5 +1997,192 @@ describe('RunProxies: a local Apify upstream', () => {
     await open(proxies({ hostname: '127.0.0.1', port: 18000 }), 'd', apify('127.0.0.1', 18000));
     expect(made.map((m) => m.o.apify?.allowLocalUpstream)).toEqual([false, false, false, true]);
     for (const m of made) await m.g.close();
+  });
+});
+
+describe('RunManager: pull reports', () => {
+  let reports: Array<Record<string, unknown>>;
+  /** A manager whose optional frames are recorded (as if the host had listed `pull_report`). */
+  const makeReporting = (c = cfg()) => {
+    const rm = make(c);
+    reports = [];
+    rm.setOptionalSender((feature, m) => {
+      expect(feature).toBe('pull_report');
+      reports.push(m);
+    });
+    return rm;
+  };
+  const run = async (rm: RunManager, s = spec()) => {
+    rm.onOffer(offer(s));
+    await until(() => sent.some((m) => m.type === 'decline' || m.type === 'accept'));
+    if (sent.some((m) => m.type === 'accept')) {
+      await until(() => statuses().includes('RUNNING'));
+      rm.onAck(s.runId, 1);
+      await until(() => statuses().some((x) => x === 'FAILED') || docker.containers.size > 0);
+    }
+  };
+
+  it('sends nothing when the host did not list the feature', async () => {
+    const rm = make(); // no optional sender
+    await run(rm);
+    expect(sent.some((m) => m.type === 'pull_report')).toBe(false);
+    expect(docker.calls.some((c) => c.startsWith('pullImage'))).toBe(true);
+  });
+
+  it('reports a successful pull with its ref, digest and registry', async () => {
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      type: 'pull_report',
+      runId: 'run1',
+      epoch: 1,
+      ref: `ghcr.io/acme/actor@${DIGEST}`,
+      digest: DIGEST,
+      registry: 'ghcr.io',
+      outcome: 'pulled',
+    });
+    expect(typeof reports[0].at).toBe('number');
+  });
+
+  it('reports a Docker Hub image under docker.io', async () => {
+    const rm = makeReporting(cfg({ RUNNER_ALLOWED_IMAGES: 'acme/*' }));
+    await run(
+      rm,
+      spec({
+        image: { ref: 'acme/actor', digest: DIGEST, source: 'registry' },
+        container: { image: `acme/actor@${DIGEST}` },
+      })
+    ).catch(() => {});
+    // a host-less registry image is refused: the refusal names docker.io
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ outcome: 'refused', registry: 'docker.io', digest: null });
+  });
+
+  it.each([401, 403, 404])('reports a registry %i as denied', async (status) => {
+    docker.pullFails = `pull x: status ${status}`;
+    docker.pullFailStatus = status;
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ outcome: 'denied', digest: null, registry: 'ghcr.io' });
+    expect(statuses()).toContain('FAILED');
+  });
+
+  it('reports a denied error line that comes after the 200 (no status)', async () => {
+    docker.pullFails = 'pull x: unauthorized: authentication required';
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ outcome: 'denied' });
+  });
+
+  it('reports a timeout or a 5xx as failed', async () => {
+    docker.pullFails = 'POST /images/create: timed out';
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ outcome: 'failed', digest: null });
+    reports.length = 0;
+    docker.pullFails = 'pull x: internal error';
+    docker.pullFailStatus = 500;
+    await run(rm, spec({ runId: 'run2' }));
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ runId: 'run2', outcome: 'failed' });
+  });
+
+  it('reports a pull that leaves the wrong digest as failed', async () => {
+    docker.pullResult = (ref) => ({
+      id: 'x',
+      repoDigests: [ref.split('@')[0] + '@sha256:' + 'c'.repeat(64)],
+      repoTags: [],
+    });
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({ outcome: 'failed', digest: null });
+  });
+
+  it('reports a refused image before the decline, with the image', async () => {
+    const order: string[] = [];
+    const rm = make();
+    rm.setOptionalSender((_f, m) => order.push(String(m.type)));
+    const orig = sent.push.bind(sent);
+    sent.push = (...m) => {
+      order.push(String(m[0].type));
+      return orig(...m);
+    };
+    const s = spec({
+      image: { ref: 'evil.io/x', digest: DIGEST, source: 'registry' },
+      container: { image: `evil.io/x@${DIGEST}` },
+    });
+    rm.onOffer(offer(s));
+    await until(() => sent.some((m) => m.type === 'decline'));
+    expect(order).toEqual(['pull_report', 'decline']);
+    reports = [];
+    const rm2 = makeReporting();
+    rm2.onOffer(offer(s));
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({
+      outcome: 'refused',
+      ref: 'evil.io/x',
+      registry: 'evil.io',
+      digest: null,
+    });
+    expect(docker.calls.some((c) => c.startsWith('pullImage'))).toBe(false);
+  });
+
+  it('reports a local image as cached, and a local image under another repository as refused', async () => {
+    const imageId = 'sha256:' + 'b'.repeat(64);
+    docker.images.set(imageId, {
+      id: imageId,
+      repoDigests: [],
+      repoTags: ['crawlee-cloud/actor-a:latest'],
+    });
+    const local = (ref: string) =>
+      spec({
+        image: { ref, digest: imageId, source: 'local' },
+        container: { image: `${ref}@${imageId}` },
+      });
+    const rm = makeReporting();
+    await run(rm, local('crawlee-cloud/actor-a'));
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({
+      outcome: 'cached',
+      digest: imageId,
+      registry: 'docker.io',
+    });
+    expect(docker.calls.some((c) => c.startsWith('pullImage'))).toBe(false);
+    docker.images.set(imageId, { id: imageId, repoDigests: [], repoTags: ['runner:latest'] });
+    reports.length = 0;
+    await run(rm, { ...local('crawlee-cloud/actor-a'), runId: 'run2' });
+    await until(() => reports.length > 0);
+    expect(reports[0]).toMatchObject({ runId: 'run2', outcome: 'refused', digest: null });
+  });
+
+  it('cuts detail to 512 characters and never includes credentials', async () => {
+    const secret = 'hunter2-password';
+    docker.pullFails =
+      `pull x: unauthorized Authorization: Basic fakebasicvalue X-Registry-Auth: fakeregistryvalue ` +
+      `Bearer faketokenvalue password=${secret} ` +
+      'z'.repeat(2000);
+    docker.pullFailStatus = 401;
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    const d = String(reports[0].detail);
+    expect(d.length).toBeLessThanOrEqual(512);
+    expect(d).not.toMatch(/fakebasicvalue|fakeregistryvalue|faketokenvalue|hunter2/);
+    expect(JSON.stringify(reports[0])).not.toContain(secret);
+  });
+
+  it('every report passes the shared validation', async () => {
+    docker.pullFails = 'timed out';
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    expect(validatePullReport(reports[0]).ok).toBe(true);
   });
 });
