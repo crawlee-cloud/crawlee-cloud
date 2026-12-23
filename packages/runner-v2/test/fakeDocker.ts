@@ -108,6 +108,9 @@ export class FakeDocker implements DockerEngine {
     if (!c) return Promise.reject(new Error(`404 no such container ${id}`));
     c.started = true;
     c.running = true;
+    // a restart: the earlier exit no longer counts
+    c.exitCode = null;
+    c.oomKilled = false;
     // the daemon gives a container its address on each network when it starts
     for (const net of this.networks.values())
       if (net.members.get(id) === '') net.members.set(id, this.addr(net));

@@ -10,6 +10,14 @@
  * A failure after it (pull, create, start) is reported as `FAILED`. The container starts only once the API has
  * acknowledged seq 1: the run's API token works only after the lease is taken, and the API may refuse the accept.
  *
+ * A running run can also be changed in place, without a new lease or epoch: a `reboot` stops its container and starts
+ * the same one again; a `metamorph` opens a new sealed spec (AAD with the request's number, checked like an offer
+ * against this machine's own rules) BEFORE touching anything, pulls its image, stops the old container, stores the new
+ * input under `INPUT-METAMORPH-<n>` and runs a new container in the run's slot, on the run's volumes, with the run's
+ * labels, timeout and memory. Each is answered (`runner.metamorphed` / `runner.rebooted`) with the request's `n`; a
+ * request whose `n` is at or below the last one applied is only answered again. A request that cannot be carried out
+ * ends the run `FAILED`, as any failure after the accept does.
+ *
  * The Docker create request is built from the vetted container part of the spec and settings of this runner only
  * (memory, pids limit, labels). The spec cannot widen it.
  */
@@ -21,6 +29,7 @@ import {
   pinnedRepository,
   type JobSpecContainer,
   type JobSpecProxy,
+  type SealedJobSpec,
 } from '@crawlee-cloud/runner-protocol';
 import { hasRegistryHost, isAllowed } from './allowedImages.js';
 import type { RunnerConfig } from './config.js';
@@ -130,6 +139,14 @@ interface Run {
   ackWaiters: Array<{ seq: number; resolve: (ok: boolean) => void }>;
   /** The run's proxy gateway and network, when the spec asked for one. */
   proxy: ProxyHandle | null;
+  /** The last metamorph / reboot number carried out for this run and epoch (0: none). */
+  applied: { metamorph: number; reboot: number };
+  /** A metamorph or reboot in progress. At most one; `supervise` waits for it when its container exits. */
+  transition: Promise<void> | null;
+  /** Raised each time a transition left a container to follow; `supervise` compares it to know it must follow on. */
+  supGen: number;
+  /** A request that arrived before `begin` had started the container: carried out as soon as it has. */
+  deferred: (() => void) | null;
 }
 
 export class RunManager {
@@ -361,6 +378,10 @@ export class RunManager {
       dropped: false,
       ackWaiters: [],
       proxy: null,
+      applied: { metamorph: 0, reboot: 0 },
+      transition: null,
+      supGen: 0,
+      deferred: null,
     };
     this.runs.set(runId, run);
     this.ensureWatchdog();
@@ -512,6 +533,10 @@ export class RunManager {
         dropped: false,
         ackWaiters: [],
         proxy: null,
+        applied: { metamorph: 0, reboot: 0 },
+        transition: null,
+        supGen: 0,
+        deferred: null,
       };
       this.runs.set(runId, run);
       this.ensureWatchdog();
@@ -756,6 +781,9 @@ export class RunManager {
       if (run.revoked && (await gone())) return;
       if (run.stopReason) await this.docker.killContainer(run.containerId).catch(() => {});
       run.starting = false;
+      const deferred = run.deferred;
+      run.deferred = null;
+      if (deferred && !run.stopReason && !run.revoked) deferred();
       if (run.revoked && (await gone())) return;
     } catch (e) {
       if (await gone()) return;
@@ -785,6 +813,7 @@ export class RunManager {
   private async supervise(run: Run, info: ContainerInfo | null, recovered = false): Promise<void> {
     const id = run.containerId;
     if (!id) return;
+    const gen = run.supGen;
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
     const since = recovered ? Math.floor((this.deps.now ?? Date.now)() / 1000) : undefined;
     const logs =
@@ -824,6 +853,15 @@ export class RunManager {
     await logs;
     this.addLog(run, decoders.stdout.end() + decoders.stderr.end());
     await this.flushLogs(run, true);
+    // the container ended because a metamorph or reboot stopped it: follow the one that took its place, or stand
+    // aside if the transition ended the run itself
+    if (run.transition) await run.transition;
+    if (run.supGen !== gen && run.active && !run.revoked && !run.terminal && run.containerId) {
+      const now = run.containerId;
+      const info2 = await this.docker.inspectContainer(now).catch(() => null);
+      return this.supervise(run, info2, now === id);
+    }
+    if (run.terminal) return;
     const after = await this.docker.inspectContainer(id).catch(() => null);
     if (run.revoked) {
       await this.cleanup(run);
@@ -858,7 +896,7 @@ export class RunManager {
     }
   }
 
-  private async putInput(spec: JobSpec): Promise<void> {
+  private async putInput(spec: JobSpec, key = 'INPUT'): Promise<void> {
     if (!spec.input) return;
     const store = spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID;
     const token = spec.env.APIFY_TOKEN;
@@ -872,7 +910,7 @@ export class RunManager {
         : Buffer.from(spec.input.value, 'utf8');
     if (body.length > MAX_INPUT_BYTES) throw new Error('the input is too large');
     const res = await (this.deps.fetch ?? fetch)(
-      `${base}/v2/key-value-stores/${encodeURIComponent(store)}/records/INPUT`,
+      `${base}/v2/key-value-stores/${encodeURIComponent(store)}/records/${encodeURIComponent(key)}`,
       {
         method: 'PUT',
         headers: {
@@ -886,6 +924,312 @@ export class RunManager {
       }
     );
     if (!res.ok) throw new Error(`storing the input failed (HTTP ${res.status})`);
+  }
+
+  // ── metamorph and reboot ──
+
+  /** `m` is a raw `metamorph` frame: another Actor in the same slot, on the same volumes and lease. */
+  onMetamorph(m: Record<string, unknown>): void {
+    const run = this.transformTarget(m, 'metamorph');
+    if (!run) return;
+    const n = m.n as number;
+    const parsed = parseServerMessage(m);
+    const sealed = parsed.ok && parsed.message.type === 'metamorph' ? (parsed.message.jobSpec ?? null) : null;
+    this.transform(run, 'metamorph', n, () => this.doMetamorph(run, n, sealed));
+  }
+
+  /** `m` is a raw `reboot` frame: stop the run's container and start it again. */
+  onReboot(m: Record<string, unknown>): void {
+    const run = this.transformTarget(m, 'reboot');
+    if (!run) return;
+    this.transform(run, 'reboot', m.n as number, () => this.doReboot(run));
+  }
+
+  /** The run a metamorph or reboot frame is about, if it is one this runner still carries. */
+  private transformTarget(m: Record<string, unknown>, kind: string): Run | null {
+    const { runId, epoch, n } = m;
+    if (typeof runId !== 'string' || typeof epoch !== 'number') return null;
+    const run = this.runs.get(runId);
+    if (!run || run.epoch !== epoch || !Number.isSafeInteger(n) || (n as number) < 1) {
+      this.log(
+        `ignored a ${kind} request for run ${runId}: not a run of this runner at that epoch`
+      );
+      return null;
+    }
+    if (!run.active || run.revoked || run.terminal) {
+      this.log(`ignored a ${kind} request for run ${runId}: the run is over`);
+      return null;
+    }
+    return run;
+  }
+
+  private answer(run: Run, kind: 'metamorph' | 'reboot', n: number): void {
+    this.send({
+      type: kind === 'metamorph' ? 'runner.metamorphed' : 'runner.rebooted',
+      runId: run.runId,
+      epoch: run.epoch,
+      n,
+    });
+  }
+
+  /**
+   * Runs one request. A number at or below the last applied is only answered again (the control plane sends a request
+   * again after a reconnect, and an answer may have been lost). `work` says how it ended: `done` (answer it), `stopped`
+   * (an abort or timeout began while it ran: a container is left for `supervise` to end, nothing to answer) or `ended`
+   * (the work finished the run itself).
+   */
+  private transform(
+    run: Run,
+    kind: 'metamorph' | 'reboot',
+    n: number,
+    work: () => Promise<'done' | 'stopped' | 'ended'>
+  ): void {
+    if (n <= run.applied[kind]) return this.answer(run, kind, n);
+    if (run.transition || run.deferred || run.stopReason) {
+      this.log(`run ${run.runId}: ignored a ${kind} request (${n}): the run is busy or stopping`);
+      return;
+    }
+    const go = () => {
+      const p = (async () => {
+        try {
+          const how = await work();
+          if (how === 'ended') return;
+          run.supGen += 1;
+          if (how === 'done') {
+            run.applied[kind] = n;
+            this.answer(run, kind, n);
+          }
+        } catch (e) {
+          this.log(
+            `run ${run.runId}: ${kind} failed: ${e instanceof Error ? e.message : String(e)}`
+          );
+          await this.finishFailed(run, `the ${kind} could not be carried out`);
+        }
+      })();
+      run.transition = p;
+      void p.then(() => {
+        if (run.transition === p) run.transition = null;
+      });
+    };
+    // the container does not exist yet (`begin` is still preparing it): carry the request out once it runs
+    if (run.starting || !run.containerId) run.deferred = go;
+    else go();
+  }
+
+  /**
+   * Checked after every wait of a transition: a revoked lease, or an abort or timeout, that came in meanwhile. Whatever
+   * exists is removed; a revoked run is forgotten without a word, a stopped one reports how it ended.
+   */
+  private async transformGone(run: Run): Promise<boolean> {
+    if (run.revoked) {
+      await this.cleanup(run);
+      this.forget(run);
+      return true;
+    }
+    if (run.stopReason) {
+      await this.cleanup(run);
+      if (run.stopReason === 'timeout') this.finish(run, 'TIMED_OUT', 'the run timed out');
+      else this.finish(run, 'ABORTED');
+      return true;
+    }
+    return false;
+  }
+
+  private async stopOrKill(containerId: string): Promise<void> {
+    try {
+      await this.docker.stopContainer(containerId, STOP_GRACE_SECS);
+    } catch {
+      await this.docker.killContainer(containerId).catch(() => {});
+    }
+  }
+
+  private async doReboot(run: Run): Promise<'done' | 'stopped' | 'ended'> {
+    const cid = run.containerId as string;
+    await this.stopOrKill(cid);
+    if (await this.transformGone(run)) return 'ended';
+    try {
+      // the same container: its volumes, env, labels and name are kept
+      await this.docker.startContainer(cid);
+      if (run.proxy && !run.revoked) await this.proxies.pin(run.proxy, cid);
+    } catch (e) {
+      if (await this.transformGone(run)) return 'ended';
+      await this.finishFailed(
+        run,
+        `could not restart the container: ${e instanceof Error ? e.message : String(e)}`.slice(
+          0,
+          500
+        )
+      );
+      return 'ended';
+    }
+    if (run.revoked) return (await this.transformGone(run), 'ended');
+    if (run.stopReason) {
+      await this.docker.killContainer(cid).catch(() => {});
+      return 'stopped';
+    }
+    return 'done';
+  }
+
+  private async doMetamorph(
+    run: Run,
+    n: number,
+    sealed: SealedJobSpec | null
+  ): Promise<'done' | 'stopped' | 'ended'> {
+    const { runId, epoch } = run;
+    const refuse = async (reason: string): Promise<'ended'> => {
+      this.log(`run ${runId}: metamorph ${n} refused: ${reason}`);
+      // the old container goes now, with the rest of the run: a bad request never stopped it before it was judged
+      await this.finishFailed(run, `the metamorph was refused: ${reason}`.slice(0, 200));
+      return 'ended';
+    };
+    // 1. open and check, before anything is touched. The same checks as an offer.
+    if (!sealed) return refuse('bad_request');
+    const key = this.cfg.jobSpecSigningKey ?? this.id.jobSpecSigningKey;
+    if (!key) return refuse('no_signing_key');
+    let spec: JobSpec;
+    try {
+      spec = openJobSpec(sealed, {
+        encryptionKey: this.id.encryptionKey,
+        signingPublicKey: key,
+        runId,
+        epoch,
+        metamorph: n,
+      });
+    } catch (e) {
+      return refuse(e instanceof JobSpecError ? e.reason : 'cannot_open');
+    }
+    const bad = validateJobSpec(
+      spec,
+      { workspaceId: this.id.workspaceId, runnerId: this.id.runnerId, runId, epoch },
+      (this.deps.now ?? Date.now)()
+    );
+    if (bad) return refuse(bad);
+    const repo = pinnedRepository(spec.container.image);
+    if (!repo) return refuse('image_not_pinned');
+    const check = checkJobSpec(spec.container, [repo], {
+      volumePrefix: volumePrefix(runId, epoch),
+    });
+    if (!check.ok || !check.vetted) return refuse(`refused ${check.refusals.join(',')}`);
+    const vetted = check.vetted;
+    if (spec.proxy !== undefined) {
+      const pc = checkJobSpecProxy(spec.proxy, {
+        apifyUpstream: this.cfg.apifyProxyUpstream ?? null,
+      });
+      if (!pc.ok || !pc.vetted) return refuse(`spec_proxy ${pc.refusals.join(',')}`);
+    }
+    if (
+      !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
+      !isAllowed(repo, this.cfg.allowedImages)
+    )
+      return refuse('image_not_allowed');
+    if (
+      spec.image.source === 'registry' &&
+      (!hasRegistryHost(spec.image.ref) || !hasRegistryHost(repo))
+    )
+      return refuse('image_not_allowed');
+    const mounts = vetted.mounts ?? [];
+    const names = mounts.flatMap((m) => (m.type === 'volume' && m.source ? [m.source] : []));
+    // 2. the image, still with the old container running
+    let image = spec.image.digest;
+    try {
+      if (spec.image.source === 'local') {
+        const have = await this.docker.inspectImage(image);
+        if (!have || have.id !== image) return refuse('image_not_present');
+        if (
+          !have.repoTags.some((t) => {
+            const r = tagRepository(t);
+            return r === repo && isAllowed(r, this.cfg.allowedImages);
+          })
+        )
+          return refuse('image_not_allowed');
+      } else {
+        await this.docker.pullImage(vetted.image);
+        if (await this.transformGone(run)) return 'ended';
+        const got = await this.docker.inspectImage(vetted.image);
+        if (!got || !got.repoDigests.some((d) => d.endsWith(`@${spec.image.digest}`)))
+          return refuse('the pulled image does not match the digest in the spec');
+        image = vetted.image;
+      }
+    } catch (e) {
+      if (await this.transformGone(run)) return 'ended';
+      await this.finishFailed(
+        run,
+        `could not prepare the metamorph: ${e instanceof Error ? e.message : String(e)}`.slice(
+          0,
+          500
+        )
+      );
+      return 'ended';
+    }
+    if (await this.transformGone(run)) return 'ended';
+    // 3. from here the old container goes
+    const old = run.containerId as string;
+    try {
+      await this.stopOrKill(old);
+      if (await this.transformGone(run)) return 'ended';
+      for (const v of names) {
+        if (run.volumes.includes(v)) continue; // the run's own volume: its data carries over
+        if (await this.docker.volumeExists(v)) {
+          await this.finishFailed(run, 'the metamorph names a volume that already exists');
+          return 'ended';
+        }
+        run.volumes.push(v);
+        await this.docker.createVolume(v, this.labels(run));
+      }
+      const inputKey = `INPUT-METAMORPH-${n}`;
+      if (spec.input) await this.putInput(spec, inputKey);
+      if (await this.transformGone(run)) return 'ended';
+      await this.docker.removeContainer(old).catch((e: unknown) => {
+        this.log(`run ${runId}: could not remove the container: ${String(e)}`);
+      });
+      run.containerId = null;
+      const px = run.proxy;
+      const req: ContainerRequest = {
+        name: `ccrun-${runId}-${epoch}`,
+        image,
+        env: {
+          ...spec.env,
+          ...(spec.input ? { APIFY_INPUT_KEY: inputKey } : {}),
+          // the runner's own APIFY_PROXY_* win over the spec's
+          ...(px ? px.env : {}),
+        },
+        labels: {
+          ...this.labels(run),
+          ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
+          ...(px ? { [LABEL_PROXY]: px.mode } : {}),
+        },
+        // the run's memory is kept (it is what the slot was reserved for), and so is its timeout
+        memoryMb: run.memoryMb,
+        cpus: Math.max(0.05, (this.cfg.cpus * run.memoryMb) / this.cfg.memoryMb),
+        pidsLimit: this.cfg.pidsLimit,
+        networkMode: vetted.networkMode,
+        pidMode: vetted.pidMode,
+        ipcMode: vetted.ipcMode,
+        mounts,
+        securityOpt: vetted.securityOpt ?? ['no-new-privileges'],
+      };
+      run.containerId = await this.docker.createContainer(req);
+      if (await this.transformGone(run)) return 'ended';
+      if (px) {
+        await this.proxies.attach(px, run.containerId);
+        if (await this.transformGone(run)) return 'ended';
+      }
+      await this.docker.startContainer(run.containerId);
+      if (px && !run.revoked) await this.proxies.pin(px, run.containerId);
+    } catch (e) {
+      if (await this.transformGone(run)) return 'ended';
+      await this.finishFailed(
+        run,
+        `could not start the metamorph: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
+      );
+      return 'ended';
+    }
+    if (run.revoked) return (await this.transformGone(run), 'ended');
+    if (run.stopReason && run.containerId) {
+      await this.docker.killContainer(run.containerId).catch(() => {});
+      return 'stopped';
+    }
+    return 'done';
   }
 
   private labels(run: Run): Record<string, string> {

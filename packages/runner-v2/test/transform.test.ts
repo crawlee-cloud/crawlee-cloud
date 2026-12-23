@@ -1,0 +1,459 @@
+/** Metamorph and reboot: what the runner does when the control plane asks it to change a running run. */
+import { generateKeyPairSync } from 'node:crypto';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { loadConfig, type RunnerConfig } from '../src/config.js';
+import type { Identity } from '../src/identity.js';
+import { JobSpecError, openJobSpec, type JobSpec } from '../src/jobSpec.js';
+import { LABEL_DEADLINE, RunManager } from '../src/runManager.js';
+import type { ContainerRequest } from '../src/docker.js';
+import { FakeDocker } from './fakeDocker.js';
+import { newSigner, seal } from './seal.js';
+
+const DIGEST = `sha256:${'a'.repeat(64)}`;
+const DIGEST2 = `sha256:${'b'.repeat(64)}`;
+const signer = newSigner();
+const enc = generateKeyPairSync('x25519').privateKey;
+const id: Identity = {
+  apiUrl: 'http://api',
+  workspaceId: 'ws1',
+  runnerId: 'r1',
+  signingKey: generateKeyPairSync('ed25519').privateKey,
+  encryptionKey: enc,
+  jobSpecSigningKey: signer.publicKey,
+  enrolledAt: new Date().toISOString(),
+};
+const cfg = (): RunnerConfig =>
+  loadConfig({
+    RUNNER_API_URL: 'http://127.0.0.1:9',
+    RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*',
+    RUNNER_MEMORY_MB: '1024',
+    RUNNER_SLOTS: '2',
+  });
+const VOL = 'ccrun-run1-1-data';
+const spec = (over: Partial<JobSpec> = {}): JobSpec => ({
+  v: 1,
+  runId: 'run1',
+  epoch: 1,
+  workspaceId: 'ws1',
+  runnerId: 'r1',
+  issuedAt: new Date().toISOString(),
+  expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  image: { ref: 'ghcr.io/acme/actor', digest: DIGEST, source: 'registry' },
+  container: {
+    image: `ghcr.io/acme/actor@${DIGEST}`,
+    networkMode: 'bridge',
+    mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+  },
+  memoryMb: 512,
+  timeoutSecs: null,
+  env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1' },
+  input: null,
+  storageMode: 'x',
+  ...over,
+});
+/** The spec of a metamorph to a second Actor. */
+const next = (over: Partial<JobSpec> = {}, n = 1): JobSpec =>
+  spec({
+    image: { ref: 'ghcr.io/acme/other', digest: DIGEST2, source: 'registry' },
+    container: {
+      image: `ghcr.io/acme/other@${DIGEST2}`,
+      networkMode: 'bridge',
+      mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+    },
+    input: { contentType: 'application/json', value: '{"a":1}' },
+    metamorph: n,
+    ...over,
+  });
+const offer = (s: JobSpec) => ({
+  type: 'offer',
+  runId: s.runId,
+  epoch: s.epoch,
+  leaseTtlMs: 180_000,
+  jobSpec: seal(s, signer, enc, { runId: s.runId, epoch: s.epoch }),
+});
+const metamorph = (s: JobSpec, n = 1, sealAs: { metamorph?: number } = { metamorph: n }) => ({
+  type: 'metamorph',
+  runId: 'run1',
+  epoch: 1,
+  n,
+  jobSpec: seal(s, signer, enc, { runId: 'run1', epoch: 1, ...sealAs }),
+});
+const reboot = (n = 1) => ({ type: 'reboot', runId: 'run1', epoch: 1, n });
+
+const until = async (f: () => boolean, ms = 2000) => {
+  const end = Date.now() + ms;
+  while (!f()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 2));
+  }
+};
+
+/** A Docker whose start or create can be held, to place an abort exactly between two steps. */
+class GatedDocker extends FakeDocker {
+  holdStart: Promise<void> | null = null;
+  holdCreate: Promise<void> | null = null;
+  async startContainer(cid: string): Promise<void> {
+    if (this.holdStart !== null) await this.holdStart;
+    return super.startContainer(cid);
+  }
+  async createContainer(req: ContainerRequest): Promise<string> {
+    if (this.holdCreate !== null) await this.holdCreate;
+    return super.createContainer(req);
+  }
+}
+
+let docker: GatedDocker;
+let sent: Array<Record<string, unknown>>;
+let fetched: Array<{ url: string; init: RequestInit }>;
+const make = () =>
+  new RunManager(cfg(), id, docker, (m) => sent.push(m), {
+    log: () => {},
+    timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+    fetch: (url: string, init: RequestInit) => {
+      fetched.push({ url, init });
+      return Promise.resolve(new Response(null, { status: 200 }));
+    },
+  });
+const statuses = () => sent.filter((m) => m.type === 'run_status').map((m) => m.status);
+const answers = (type: string) => sent.filter((m) => m.type === type);
+const calls = (prefix: string) => docker.calls.filter((c) => c.startsWith(prefix));
+async function startRun(rm: RunManager, s = spec()) {
+  rm.onOffer(offer(s));
+  await until(() => statuses().includes('RUNNING'));
+  rm.onAck(s.runId, 1);
+  await until(() => calls('startContainer').length > 0);
+}
+const gate = () => {
+  let open!: () => void;
+  const p = new Promise<void>((r) => (open = r));
+  return { p, open };
+};
+
+beforeEach(() => {
+  docker = new GatedDocker();
+  sent = [];
+  fetched = [];
+  docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref], repoTags: [] });
+});
+
+describe('openJobSpec with a metamorph number', () => {
+  const runner = generateKeyPairSync('x25519').privateKey;
+  const o = { runId: 'run1', epoch: 1 };
+  const open = (env: ReturnType<typeof seal>, metamorph?: number) =>
+    openJobSpec(env, {
+      encryptionKey: runner,
+      signingPublicKey: signer.publicKey,
+      ...o,
+      ...(metamorph === undefined ? {} : { metamorph }),
+    });
+  const why = (f: () => unknown) => {
+    try {
+      f();
+    } catch (e) {
+      return e instanceof JobSpecError ? e.reason : 'other';
+    }
+    return 'none';
+  };
+  it('opens a metamorph envelope whose spec carries the same n', () => {
+    const s = next({}, 2);
+    expect(open(seal(s, signer, runner, { ...o, metamorph: 2 }), 2)).toEqual(s);
+  });
+  it('refuses an envelope sealed for the offer when a metamorph is expected', () => {
+    expect(why(() => open(seal(next({}, 2), signer, runner, o), 2))).toBe('cannot_open');
+  });
+  it('refuses a metamorph envelope as an offer, and another n', () => {
+    const env = seal(next({}, 2), signer, runner, { ...o, metamorph: 2 });
+    expect(why(() => open(env))).toBe('cannot_open');
+    expect(why(() => open(env, 3))).toBe('cannot_open');
+  });
+  it('refuses a spec whose metamorph differs from n, and an offer spec that carries one', () => {
+    expect(why(() => open(seal(next({}, 3), signer, runner, { ...o, metamorph: 2 }), 2))).toBe(
+      'spec_metamorph_mismatch'
+    );
+    expect(
+      why(() =>
+        open(seal(spec({ metamorph: undefined }), signer, runner, { ...o, metamorph: 2 }), 2)
+      )
+    ).toBe('spec_metamorph_mismatch');
+    expect(why(() => open(seal(next({}, 2), signer, runner, o)))).toBe('spec_has_metamorph');
+  });
+});
+
+describe('reboot', () => {
+  it('restarts the container once with the same volumes, env and labels, and answers with n', async () => {
+    const rm = make();
+    await startRun(rm);
+    const c = docker.first;
+    const before = docker.containers.get(c).req;
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+    expect(answers('runner.rebooted')[0]).toEqual({
+      type: 'runner.rebooted',
+      runId: 'run1',
+      epoch: 1,
+      n: 1,
+    });
+    expect(calls(`stopContainer ${c} 10`)).toHaveLength(1);
+    expect(calls(`startContainer ${c}`)).toHaveLength(2);
+    expect(docker.containers.size).toBe(1);
+    expect(docker.containers.get(c).req).toEqual(before);
+    expect(docker.volumes.has(VOL)).toBe(true);
+    expect(calls('createContainer')).toHaveLength(1);
+    expect(statuses()).toEqual(['RUNNING']);
+    // the run goes on: it ends when the restarted container does
+    docker.finish(c, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+  });
+
+  it('a repeat of the same n answers again without restarting', async () => {
+    const rm = make();
+    await startRun(rm);
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+    rm.onReboot(reboot(1));
+    expect(answers('runner.rebooted')).toHaveLength(2);
+    expect(answers('runner.rebooted')[1]).toMatchObject({ n: 1 });
+    expect(calls('startContainer')).toHaveLength(2);
+    expect(calls('stopContainer')).toHaveLength(1);
+    // the next number does restart
+    rm.onReboot(reboot(2));
+    await until(() => answers('runner.rebooted').length === 3);
+    expect(answers('runner.rebooted')[2]).toMatchObject({ n: 2 });
+    expect(calls('startContainer')).toHaveLength(3);
+  });
+
+  it('reports FAILED when the container cannot be started again', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.startFails = 'no way';
+    rm.onReboot(reboot(1));
+    await until(() => statuses().includes('FAILED'));
+    expect(answers('runner.rebooted')).toHaveLength(0);
+    const failed = sent.filter((m) => m.status === 'FAILED')[0];
+    expect(String(failed.statusMessage)).toMatch(/restart/);
+  });
+
+  it('ignores a request for another epoch or an unknown run', async () => {
+    const rm = make();
+    await startRun(rm);
+    rm.onReboot({ ...reboot(1), epoch: 2 });
+    rm.onReboot({ ...reboot(1), runId: 'nope' });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(answers('runner.rebooted')).toHaveLength(0);
+    expect(calls('stopContainer')).toHaveLength(0);
+  });
+
+  it('an abort during the restart (between stop and start) ends ABORTED with nothing running', async () => {
+    const rm = make();
+    await startRun(rm);
+    const c = docker.first;
+    const g = gate();
+    docker.holdStart = g.p;
+    rm.onReboot(reboot(1));
+    await until(() => calls('stopContainer').length === 1);
+    rm.onAbort('run1', 1);
+    await until(() => calls('stopContainer').length >= 2);
+    g.open();
+    await until(() => statuses().includes('ABORTED'));
+    expect(answers('runner.rebooted')).toHaveLength(0);
+    expect(docker.containers.get(c)?.running ?? false).toBe(false);
+  });
+});
+
+describe('metamorph', () => {
+  it('opens and checks the spec before it stops anything: an image outside the allowlist is FAILED', async () => {
+    const rm = make();
+    await startRun(rm);
+    const c = docker.first;
+    const bad = next({
+      image: { ref: 'evil.io/x', digest: DIGEST2, source: 'registry' },
+      container: { image: `evil.io/x@${DIGEST2}`, networkMode: 'bridge' },
+    });
+    const before = docker.calls.length;
+    rm.onMetamorph(metamorph(bad));
+    await until(() => statuses().includes('FAILED'));
+    const after = docker.calls.slice(before);
+    expect(after.some((x) => x.startsWith('pullImage'))).toBe(false);
+    expect(after.some((x) => x.startsWith('createContainer'))).toBe(false);
+    expect(after.some((x) => x.startsWith('stopContainer'))).toBe(false);
+    // the container is removed as part of FAILED, not before the status is decided
+    expect(after.filter((x) => x === `removeContainer ${c}`)).toHaveLength(1);
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+    expect(String(sent.filter((m) => m.status === 'FAILED')[0].statusMessage)).toMatch(
+      /image_not_allowed/
+    );
+  });
+
+  it('an envelope sealed for the offer, or for another n, or a spec with another n, is FAILED', async () => {
+    for (const m of [
+      metamorph(next({}, 1), 1, {}), // sealed with the offer's AAD
+      metamorph(next({}, 1), 1, { metamorph: 2 }), // another n in the AAD
+      metamorph(next({}, 2), 1), // spec.metamorph differs from n
+      metamorph(spec(), 1), // no metamorph in the spec at all
+    ]) {
+      sent = [];
+      docker = new GatedDocker();
+      docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref], repoTags: [] });
+      const rm = make();
+      await startRun(rm);
+      rm.onMetamorph(m);
+      await until(() => statuses().includes('FAILED'));
+      expect(calls('stopContainer')).toHaveLength(0);
+      expect(calls('pullImage')).toHaveLength(1); // the first run's own pull only
+      expect(answers('runner.metamorphed')).toHaveLength(0);
+    }
+  });
+
+  it('a metamorph envelope sent as an offer is declined', () => {
+    const rm = make();
+    rm.onOffer({
+      type: 'offer',
+      runId: 'run1',
+      epoch: 1,
+      leaseTtlMs: 1000,
+      jobSpec: seal(next(), signer, enc, { runId: 'run1', epoch: 1, metamorph: 1 }),
+    });
+    expect(sent.find((m) => m.type === 'decline')?.reason).toBe('cannot_open');
+    expect(docker.calls).toEqual([]);
+  });
+
+  it('a spec for another run, a volume outside the run and an expired spec are FAILED', async () => {
+    for (const over of [
+      { runId: 'other' },
+      {
+        container: {
+          image: `ghcr.io/acme/other@${DIGEST2}`,
+          mounts: [{ type: 'volume' as const, source: 'runner-data', target: '/x' }],
+        },
+      },
+      { expiresAt: new Date(Date.now() - 1000).toISOString() },
+    ]) {
+      sent = [];
+      docker = new GatedDocker();
+      docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref], repoTags: [] });
+      const rm = make();
+      await startRun(rm);
+      rm.onMetamorph(metamorph(next(over)));
+      await until(() => statuses().includes('FAILED'));
+      expect(calls('stopContainer')).toHaveLength(0);
+    }
+  });
+
+  it('runs the new Actor in the same slot: same volumes and labels, new input record, then metamorphed', async () => {
+    const rm = make();
+    await startRun(rm, spec({ timeoutSecs: 600 }));
+    const old = docker.first;
+    const oldReq = docker.containers.get(old).req;
+    fetched = [];
+    rm.onMetamorph(metamorph(next()));
+    await until(() => answers('runner.metamorphed').length === 1);
+    expect(answers('runner.metamorphed')[0]).toEqual({
+      type: 'runner.metamorphed',
+      runId: 'run1',
+      epoch: 1,
+      n: 1,
+    });
+    // pull, then stop the old one, then create the new
+    const idx = (p: string) => docker.calls.findIndex((c) => c.startsWith(p));
+    const pulls = docker.calls
+      .map((c, i) => [c, i] as const)
+      .filter(([c]) => c.startsWith('pullImage ghcr.io/acme/other'));
+    expect(pulls).toHaveLength(1);
+    expect(pulls[0][1]).toBeLessThan(idx(`stopContainer ${old}`));
+    expect(idx(`stopContainer ${old}`)).toBeLessThan(
+      docker.calls.map((c) => c.startsWith('createContainer')).lastIndexOf(true)
+    );
+    expect(docker.containers.has(old)).toBe(false);
+    expect(docker.containers.size).toBe(1);
+    const fresh = [...docker.containers.values()][0]!;
+    expect(fresh.running).toBe(true);
+    expect(fresh.req.image).toBe(`ghcr.io/acme/other@${DIGEST2}`);
+    expect(fresh.req.mounts).toEqual(oldReq.mounts);
+    expect(fresh.req.labels).toEqual(oldReq.labels);
+    expect(fresh.req.memoryMb).toBe(oldReq.memoryMb);
+    expect(fresh.req.env.APIFY_INPUT_KEY).toBe('INPUT-METAMORPH-1');
+    expect(docker.volumes.has(VOL)).toBe(true);
+    expect(calls('createVolume')).toHaveLength(1); // the run's volume was kept, not made again
+    // the input went to the key-value store under the new key
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0].url).toMatch(/\/v2\/key-value-stores\/kv1\/records\/INPUT-METAMORPH-1$/);
+    expect(fetched[0].init.method).toBe('PUT');
+    // the run goes on and ends with the new container
+    expect(statuses()).toEqual(['RUNNING']);
+    docker.finish(fresh.id, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+  });
+
+  it('a repeat of an applied n answers again and does nothing else', async () => {
+    const rm = make();
+    await startRun(rm);
+    const m = metamorph(next());
+    rm.onMetamorph(m);
+    await until(() => answers('runner.metamorphed').length === 1);
+    const n = docker.calls.length;
+    rm.onMetamorph(m);
+    expect(answers('runner.metamorphed')).toHaveLength(2);
+    expect(docker.calls.length).toBe(n);
+    expect(fetched).toHaveLength(1);
+  });
+
+  it('a pull that fails is FAILED, and the old container was not stopped before it', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.pullFails = 'denied';
+    rm.onMetamorph(metamorph(next()));
+    await until(() => statuses().includes('FAILED'));
+    expect(calls('stopContainer')).toHaveLength(0);
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+  });
+
+  it('an abort between stopping the old container and creating the new one ends ABORTED', async () => {
+    const rm = make();
+    await startRun(rm);
+    const old = docker.first;
+    const g = gate();
+    docker.holdCreate = g.p;
+    rm.onMetamorph(metamorph(next()));
+    await until(() => calls('stopContainer').length === 1);
+    rm.onAbort('run1', 1);
+    await new Promise((r) => setTimeout(r, 20));
+    g.open();
+    await until(() => statuses().includes('ABORTED'));
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+    expect([...docker.containers.values()].some((c) => c.running)).toBe(false);
+    expect(docker.containers.get(old)?.running ?? false).toBe(false);
+  });
+
+  it('an abort between creating and starting the new container ends ABORTED', async () => {
+    const rm = make();
+    await startRun(rm);
+    const g = gate();
+    docker.holdStart = g.p;
+    rm.onMetamorph(metamorph(next()));
+    await until(() => calls('createContainer').length === 2);
+    rm.onAbort('run1', 1);
+    await new Promise((r) => setTimeout(r, 20));
+    g.open();
+    await until(() => statuses().includes('ABORTED'));
+    expect([...docker.containers.values()].some((c) => c.running)).toBe(false);
+  });
+});
+
+describe('deadlines are not reset', () => {
+  it('the timeout keeps its original deadline across a reboot and a metamorph', async () => {
+    const rm = make();
+    await startRun(rm, spec({ timeoutSecs: 25 })); // 25 x 20 ms
+    const deadline = docker.containers.get(docker.first).req.labels[LABEL_DEADLINE];
+    expect(deadline).toBeTruthy();
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+    rm.onMetamorph(metamorph(next({ timeoutSecs: 100_000 })));
+    await until(() => answers('runner.metamorphed').length === 1);
+    const fresh = [...docker.containers.values()][0]!;
+    expect(fresh.req.labels[LABEL_DEADLINE]).toBe(deadline);
+    expect(rm.leases()).toEqual([{ runId: 'run1', epoch: 1 }]);
+    await until(() => statuses().includes('TIMED_OUT'), 3000);
+    expect(Date.now()).toBeGreaterThanOrEqual(Number(deadline) - 5);
+    expect(fresh.running).toBe(false);
+  });
+});
