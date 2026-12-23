@@ -24,8 +24,8 @@ import {
   type PullOutcome,
   type RunnerFeature,
 } from '@crawlee-cloud/runner-protocol';
-import { hasRegistryHost, isAllowed } from './allowedImages.js';
-import { classifyPullError, registryOf } from './pullReport.js';
+import { hasRegistryHost, isAllowed, registryHostOf } from './allowedImages.js';
+import { classifyPullError } from './pullReport.js';
 import type { RunnerConfig } from './config.js';
 import type { ContainerInfo, ContainerRequest, DockerEngine } from './docker.js';
 import type { Identity } from './identity.js';
@@ -102,6 +102,7 @@ export interface Link {
 }
 
 type Status = 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'ABORTED' | 'TIMED_OUT';
+const REFUSED_DETAIL = "image not in the runner's allowlist";
 const TERMINAL = new Set<Status>(['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED_OUT']);
 
 interface Run {
@@ -149,6 +150,8 @@ export class RunManager {
   private idleWaiters: Array<() => void> = [];
   private readonly timing: RunTiming;
   private sendOptional: SendOptional = () => {};
+  /** `runId:epoch` of the runs that already sent a pull report (bounded: the oldest are forgotten). */
+  private readonly reported = new Set<string>();
   private link: Link = { connected: () => true, congested: () => false };
   private tokens: number;
   private tokensAt = Date.now();
@@ -331,7 +334,7 @@ export class RunManager {
       !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
       !isAllowed(repo, this.cfg.allowedImages)
     ) {
-      this.reportPull(runId, epoch, spec.image.ref, null, 'refused');
+      this.reportPull(runId, epoch, spec.image.ref, null, 'refused', REFUSED_DETAIL);
       return decline('image_not_allowed');
     }
     // an image that is pulled must name its registry: a host-less name would come from Docker Hub, whatever the
@@ -340,7 +343,7 @@ export class RunManager {
       spec.image.source === 'registry' &&
       (!hasRegistryHost(spec.image.ref) || !hasRegistryHost(repo))
     ) {
-      this.reportPull(runId, epoch, spec.image.ref, null, 'refused');
+      this.reportPull(runId, epoch, spec.image.ref, null, 'refused', REFUSED_DETAIL);
       return decline('image_not_allowed', 'a pulled image must name its registry host');
     }
 
@@ -666,7 +669,7 @@ export class RunManager {
     if (run.revoked) return this.forget(run);
     if (refusal) {
       if (refusal === 'image_not_allowed')
-        this.reportPull(runId, epoch, spec.image.ref, null, 'refused');
+        this.reportPull(runId, epoch, spec.image.ref, null, 'refused', REFUSED_DETAIL);
       return this.refuse(run, refusal);
     }
 
@@ -1018,6 +1021,13 @@ export class RunManager {
     outcome: PullOutcome,
     detail?: string
   ): void {
+    // best effort: a congested link drops the report (never queued), and a run reports once
+    if (this.link.congested()) return;
+    const key = `${runId}:${epoch}`;
+    if (this.reported.has(key)) return;
+    this.reported.add(key);
+    if (this.reported.size > 1000)
+      this.reported.delete(this.reported.values().next().value as string);
     try {
       this.sendOptional('pull_report', {
         type: 'pull_report',
@@ -1025,9 +1035,9 @@ export class RunManager {
         epoch,
         ref: ref.slice(0, 512),
         digest: digest !== null && /^sha256:[0-9a-f]{64}$/.test(digest) ? digest : null,
-        registry: registryOf(ref),
+        registry: registryHostOf(ref),
         outcome,
-        ...(detail ? { detail: detail.slice(0, 512) } : {}),
+        ...(detail ? { detail } : {}),
         at: (this.deps.now ?? Date.now)(),
       });
     } catch (e) {

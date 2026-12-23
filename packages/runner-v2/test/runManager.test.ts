@@ -2057,7 +2057,12 @@ describe('RunManager: pull reports', () => {
     ).catch(() => {});
     // a host-less registry image is refused: the refusal names docker.io
     await until(() => reports.length > 0);
-    expect(reports[0]).toMatchObject({ outcome: 'refused', registry: 'docker.io', digest: null });
+    expect(reports[0]).toMatchObject({
+      outcome: 'refused',
+      registry: 'docker.io',
+      digest: null,
+      detail: "image not in the runner's allowlist",
+    });
   });
 
   it.each([401, 403, 404])('reports a registry %i as denied', async (status) => {
@@ -2162,20 +2167,45 @@ describe('RunManager: pull reports', () => {
     expect(reports[0]).toMatchObject({ runId: 'run2', outcome: 'refused', digest: null });
   });
 
-  it('cuts detail to 512 characters and never includes credentials', async () => {
-    const secret = 'hunter2-password';
-    docker.pullFails =
-      `pull x: unauthorized Authorization: Basic fakebasicvalue X-Registry-Auth: fakeregistryvalue ` +
-      `Bearer faketokenvalue password=${secret} ` +
-      'z'.repeat(2000);
+  it.each([
+    'unauthorized Authorization: Basic dXNlcjpwYXNzd29yZA== X-Registry-Auth: fakeregistryvalue',
+    'unauthorized Bearer faketokenvalue.part.sig',
+    'unauthorized identitytoken: fakeidtoken-1 identitytoken=fakeidtoken-2',
+    'unauthorized {\\"password\\":\\"fakepw\\\\\\"x\\"}' + ' z'.repeat(1000),
+  ])('detail is a fixed text, never the daemon text: %s', async (text) => {
+    docker.pullFails = text;
     docker.pullFailStatus = 401;
     const rm = makeReporting();
     await run(rm);
     await until(() => reports.length > 0);
-    const d = String(reports[0].detail);
-    expect(d.length).toBeLessThanOrEqual(512);
-    expect(d).not.toMatch(/fakebasicvalue|fakeregistryvalue|faketokenvalue|hunter2/);
-    expect(JSON.stringify(reports[0])).not.toContain(secret);
+    expect(reports[0].detail).toBe('registry returned 401');
+    expect(JSON.stringify(reports[0])).not.toMatch(
+      /dXNlcjpw|fakeregistry|faketoken|fakeidtoken|fakepw/
+    );
+  });
+
+  it('drops the report while the link is congested, and never queues it', async () => {
+    const rm = makeReporting();
+    let congested = true;
+    rm.setLink({ connected: () => true, congested: () => congested });
+    await run(rm);
+    expect(reports).toHaveLength(0);
+    congested = false;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(reports).toHaveLength(0);
+  });
+
+  it('sends at most one report per run', async () => {
+    docker.pullResult = (ref) => ({
+      id: 'x',
+      repoDigests: [ref.split('@')[0] + '@sha256:' + 'c'.repeat(64)],
+      repoTags: [],
+    });
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => reports.length > 0);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(reports).toHaveLength(1);
   });
 
   it('every report passes the shared validation', async () => {

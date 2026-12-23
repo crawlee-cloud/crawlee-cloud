@@ -94,12 +94,20 @@ describe('features in welcome', () => {
     ['object', { a: 1 }],
     ['number', 3],
     ['null', null],
-    ['too many', Array.from({ length: 65 }, (_, i) => `f${i}`)],
-    ['non-string entry', ['pull_report', 5]],
-    ['long entry', ['x'.repeat(65)]],
-    ['empty entry', ['']],
   ])('drops %s', (_n, v) => {
     expect(parseWelcomeFeatures(v)).toBeUndefined();
+  });
+  it('drops bad entries one by one and keeps the valid ones', () => {
+    expect(parseWelcomeFeatures(['pull_report', '', 'x'.repeat(65)])).toEqual(['pull_report']);
+    expect(parseWelcomeFeatures(['pull_report', 5, null, 'b'])).toEqual(['pull_report', 'b']);
+    expect(parseWelcomeFeatures([''])).toEqual([]);
+  });
+  it('keeps the first 64 valid entries of a longer list', () => {
+    const v = ['', ...Array.from({ length: 70 }, (_, i) => `f${i}`)];
+    const out = parseWelcomeFeatures(v);
+    expect(out).toHaveLength(64);
+    expect(out?.[0]).toBe('f0');
+    expect(out?.[63]).toBe('f63');
   });
   it('accepts exactly 64 entries of 64 chars', () => {
     const v = Array.from({ length: 64 }, (_, i) => String(i).padStart(64, 'x'));

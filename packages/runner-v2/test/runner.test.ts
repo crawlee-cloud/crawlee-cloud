@@ -539,7 +539,10 @@ describe('optional host features', () => {
   /** A run manager stand-in: records the optional sender the connection hands it. */
   const stubRuns = () => {
     const st = {
-      optional: null as null | ((f: string, m: Record<string, unknown>) => void),
+      optional: ((_f: string, _m: Record<string, unknown>) => {}) as (
+        f: string,
+        m: Record<string, unknown>
+      ) => void,
     };
     const runs = {
       setSender: () => {},

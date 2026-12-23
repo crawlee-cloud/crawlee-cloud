@@ -15,15 +15,16 @@ export const MAX_REPORT_REGISTRY_LENGTH = 255;
 export const MAX_REPORT_DETAIL_LENGTH = 512;
 
 /**
- * The feature list of a `welcome`, or `undefined` when the field is absent or malformed (it is then dropped, never
- * fatal). Entries this version does not know are kept: callers only ask about the features they know.
+ * The feature list of a `welcome`, or `undefined` when the field is absent or not an array (it is then dropped, never
+ * fatal). Entries are read one by one: bad ones (not a string, empty, too long) are dropped, the first 64 valid ones
+ * kept. Entries this version does not know are kept: callers only ask about the features they know.
  */
 export function parseWelcomeFeatures(input: unknown): string[] | undefined {
-  if (!Array.isArray(input) || input.length > MAX_FEATURES) return undefined;
+  if (!Array.isArray(input)) return undefined;
   const out: string[] = [];
   for (const f of input as unknown[]) {
-    if (typeof f !== 'string' || f.length === 0 || f.length > MAX_FEATURE_LENGTH) return undefined;
-    out.push(f);
+    if (out.length >= MAX_FEATURES) break;
+    if (typeof f === 'string' && f.length > 0 && f.length <= MAX_FEATURE_LENGTH) out.push(f);
   }
   return out;
 }
@@ -34,7 +35,7 @@ const OUTCOMES: readonly string[] = ['pulled', 'cached', 'denied', 'refused', 'f
 /**
  * What happened to a run's image on the runner.
  * `denied`: the registry refused (401, 403, 404). `refused`: the runner's own allowlist refused the image.
- * `failed`: anything else (timeout, network, 5xx). `digest` is null when unknown. `detail` never holds credentials.
+ * `failed`: anything else (timeout, network, 5xx). `digest` is null when unknown. `detail` is a short fixed classification text (never text from a registry or daemon).
  */
 export interface PullReport {
   type: 'pull_report';
@@ -74,7 +75,10 @@ export function validatePullReport(
       return { ok: false, error: 'pull_report: invalid field "registry"' };
     if (typeof o.outcome !== 'string' || !OUTCOMES.includes(o.outcome))
       return { ok: false, error: 'pull_report: invalid field "outcome"' };
-    if (o.detail !== undefined && !(typeof o.detail === 'string' && o.detail.length <= MAX_REPORT_DETAIL_LENGTH))
+    if (
+      o.detail !== undefined &&
+      !(typeof o.detail === 'string' && o.detail.length <= MAX_REPORT_DETAIL_LENGTH)
+    )
       return { ok: false, error: 'pull_report: invalid field "detail"' };
     if (typeof o.at !== 'number' || !Number.isFinite(o.at))
       return { ok: false, error: 'pull_report: invalid field "at"' };

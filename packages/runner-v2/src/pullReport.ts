@@ -1,23 +1,9 @@
 /**
  * Image pull reports: what the runner tells a host that listed `pull_report` in its `welcome`. Everything here is
- * pure; a report's `detail` is cut to 512 characters and scrubbed of anything that looks like a credential, so a
- * registry's echo of a login can never travel to the host.
+ * pure. A report's `detail` is a fixed text built only from known values (a status number, a timeout in seconds, an
+ * errno from a whitelist): nothing a registry or the daemon wrote is ever copied into it, so an echoed login can't
+ * travel to the host. `scrubSecrets` is best-effort and only cleans the error text that stays in the runner's own log.
  */
-import {
-  MAX_REPORT_DETAIL_LENGTH,
-  MAX_REPORT_REGISTRY_LENGTH,
-} from '@crawlee-cloud/runner-protocol';
-
-/** The registry host of an image ref: its first path component when that is a host, else Docker Hub. */
-export function registryOf(ref: string): string {
-  const noDigest = ref.split('@')[0] ?? ref;
-  const slash = noDigest.indexOf('/');
-  const first = slash < 1 ? '' : noDigest.slice(0, slash);
-  const host =
-    first === 'localhost' || first.includes('.') || first.includes(':') ? first : 'docker.io';
-  return host.slice(0, MAX_REPORT_REGISTRY_LENGTH);
-}
-
 const MIN_SECRET_LENGTH = 4;
 
 /** Removes credentials from `text`: the given secrets, auth headers, Bearer/Basic values, `password=`-style pairs, URL logins. */
@@ -38,24 +24,49 @@ export function scrubSecrets(text: string, secrets: readonly string[] = []): str
 }
 
 const DENIED_STATUS = new Set([401, 403, 404]);
-const DENIED_TEXT = /unauthorized|denied|forbidden|not found|manifest unknown|\b(401|403|404)\b/i;
+/** The daemon's own wording for a refusal; a bare number or "not found" elsewhere in a message proves nothing. */
+const DENIED_TEXT = /\bunauthorized\b|\bdenied\b|manifest unknown|not found: manifest/i;
+const ERRNOS = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ENOTFOUND',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'EPIPE',
+]);
+
+const errnoOf = (err: unknown, message: string): string | null => {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && ERRNOS.has(code)) return code;
+  for (const n of ERRNOS) if (new RegExp(`\\b${n}\\b`).test(message)) return n;
+  return null;
+};
 
 /**
- * `denied`: the registry refused (401, 403, 404, or an error line that says so). `failed`: anything else (timeout,
- * network, 5xx). `detail` is scrubbed and at most 512 characters.
+ * `denied`: the registry refused (HTTP 401, 403 or 404, or the daemon's explicit refusal wording). `failed`: anything
+ * else (timeout, network, 5xx). `detail` is one of a few fixed texts, never copied from the error.
  */
-export function classifyPullError(
-  err: unknown,
-  secrets: readonly string[] = []
-): { outcome: 'denied' | 'failed'; detail: string } {
-  const message =
-    err instanceof Error ? err.message : typeof err === 'string' ? err : 'pull failed';
+export function classifyPullError(err: unknown): { outcome: 'denied' | 'failed'; detail: string } {
+  const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
   const status = (err as { status?: unknown } | null)?.status;
-  const denied =
-    (typeof status === 'number' && DENIED_STATUS.has(status)) ||
-    ((typeof status !== 'number' || status < 500) && DENIED_TEXT.test(message));
-  return {
-    outcome: denied ? 'denied' : 'failed',
-    detail: scrubSecrets(message, secrets).slice(0, MAX_REPORT_DETAIL_LENGTH),
-  };
+  const n = typeof status === 'number' && Number.isInteger(status) ? status : null;
+  if (n !== null && DENIED_STATUS.has(n))
+    return { outcome: 'denied', detail: `registry returned ${n}` };
+  if (n !== null && n >= 500 && n <= 599)
+    return { outcome: 'failed', detail: `registry returned ${n}` };
+  const timeout = /timed out after (\d{1,9}) ms/.exec(message);
+  if (timeout) {
+    return {
+      outcome: 'failed',
+      detail: `pull timed out after ${Math.round(Number(timeout[1]) / 1000)}s`,
+    };
+  }
+  if (DENIED_TEXT.test(message)) return { outcome: 'denied', detail: 'registry refused the pull' };
+  const errno = errnoOf(err, message);
+  if (errno) return { outcome: 'failed', detail: `network error (${errno})` };
+  if (/timed out/i.test(message)) return { outcome: 'failed', detail: 'pull timed out' };
+  return { outcome: 'failed', detail: 'pull failed' };
 }
