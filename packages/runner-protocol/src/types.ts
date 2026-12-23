@@ -423,7 +423,15 @@ export type ServerMessage =
   | { type: 'lease_revoked'; runId: string; epoch: number; reason: string }
   | { type: 'abort'; runId: string; epoch: number; reason: 'user' | 'timeout' }
   | { type: 'ack'; runId: string; seq: number }
-  | { type: 'queue_opened'; runId: string; queueName: string }
+  | {
+      type: 'queue_opened';
+      runId: string;
+      queueName: string;
+      /** Set by a host that keeps the named queue itself; then `queueId` is the storage ID to use. */
+      hosted?: true;
+      queueId?: string;
+    }
+  | { type: 'queue_refused'; runId: string; queueName: string; code: string; message: string }
   | { type: 'drain' }
   | { type: 'resume' };
 

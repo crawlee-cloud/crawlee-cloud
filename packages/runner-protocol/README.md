@@ -67,13 +67,15 @@ if (r.rejection) host.reply(r.rejection.code, r.rejection.message);
 | Runner | `runner.drained`                     | Drain finished                                                                                                                                              |
 | Host   | `runner.disconnected`, `timer.fired` | Socket closed; a timer fired                                                                                                                                |
 
+**Answers to `runner.queue_open`.** The first open of a name is answered with `queue_opened`. A second runner opening a name another runner owns gets the `queue_owned_by_other_runner` rejection and, on the wire, one `queue_refused` (`runId`, `queueName`, `code`, `message`) to that connection. A host that keeps a named queue itself (instead of the runner holding it locally) answers a valid open with `queue_opened` carrying `hosted: true` and a `queueId`, and does not step the machine for it. Requirement for the future runner shim: a pending `queue_open` needs a timeout, because the answer can come from either side and a lost one must not hang the run.
+
 `exclusiveLabels` in `runner.hello` is set by the host, and each entry must be in `labels` (otherwise `invalid_message`). The runner is offered only runs that carry all of them; absent means none. Every hello replaces the previous list.
 
 `host.runner_removed` is rejected (`runner_busy`) while an active run that is not `LOST` names the runner, including one only offered to it. Otherwise it deletes the runner's record, cancels its timer and closes any recorded socket (`close_socket`, reason `runner_removed`). An unknown runner is a no-op. Ownership of named local queues survives removal until `api.release_queue`, so a host that deletes the machine should release them.
 
 ### Effects
 
-`send` (to a runner: `offer`, `lease_revoked`, `abort`, `ack`, `queue_opened`, `drain`, `resume`), `close_socket`, `schedule_timer`, `cancel_timer`, `run_status_changed` (with the Apify status), `emit_webhook` (stable event IDs `<runId>:created` and `<runId>:terminal`), `lease_started`, `lease_ended`, `create_retry_run`, `runner_status_changed`, `alert`, `revoke_key`.
+`send` (to a runner: `offer`, `lease_revoked`, `abort`, `ack`, `queue_opened`, `queue_refused`, `drain`, `resume`), `close_socket`, `schedule_timer`, `cancel_timer`, `run_status_changed` (with the Apify status), `emit_webhook` (stable event IDs `<runId>:created` and `<runId>:terminal`), `lease_started`, `lease_ended`, `create_retry_run`, `runner_status_changed`, `alert`, `revoke_key`.
 
 ### Lifecycle
 

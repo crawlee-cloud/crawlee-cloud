@@ -1306,6 +1306,19 @@ function onQueueOpen(tx: Tx, m: Extract<Message, { type: 'runner.queue_open' }>)
   }
   const owner = tx.queueOwner(m.queueName);
   if (owner !== undefined && owner !== m.runnerId) {
+    // Answer on the wire as well, so a runner never waits on a silent refusal.
+    tx.emit({
+      type: 'send',
+      runnerId: m.runnerId,
+      connectionId: m.connectionId,
+      message: {
+        type: 'queue_refused',
+        runId: m.runId,
+        queueName: m.queueName,
+        code: 'queue_owned_by_other_runner',
+        message: 'this named queue is owned by another runner',
+      },
+    });
     return reject(
       'queue_owned_by_other_runner',
       `named local queue "${m.queueName}" is owned by runner ${owner}; open it from a run on that runner`,
