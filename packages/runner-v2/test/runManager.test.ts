@@ -2164,7 +2164,7 @@ describe('RunManager: the API shim', () => {
     const rm = makeS();
     await startRun(rm);
     const { s } = shims[0];
-    const port = s.address?.port as number;
+    const port = s.address?.port ?? 0;
     const open = () =>
       new Promise<string>((res) => {
         const c = net.connect(port, '127.0.0.1');
