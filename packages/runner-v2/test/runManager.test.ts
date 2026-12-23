@@ -2178,7 +2178,7 @@ describe('RunManager: pull reports', () => {
     const rm = makeReporting();
     await run(rm);
     await until(() => reports.length > 0);
-    expect(reports[0].detail).toBe('registry returned 401');
+    expect(reports[0].detail).toBe('the docker daemon returned 401');
     expect(JSON.stringify(reports[0])).not.toMatch(
       /dXNlcjpw|fakeregistry|faketoken|fakeidtoken|fakepw/
     );
@@ -2240,6 +2240,52 @@ describe('RunManager: pull reports', () => {
     await until(() => reports.length > 0);
     await new Promise((r) => setTimeout(r, 40));
     expect(reports).toHaveLength(1);
+  });
+
+  const failedMessage = () =>
+    sent.find((m) => m.type === 'run_status' && m.status === 'FAILED')?.statusMessage as string;
+
+  it('N1: a failed pull sends the host a fixed classified message, never daemon text', async () => {
+    docker.pullFails = 'pull x: oops internal secret-registry-text user=bob';
+    docker.pullFailStatus = 500;
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => statuses().includes('FAILED'));
+    expect(failedMessage()).toBe('could not pull the image: the docker daemon returned 500');
+    expect(JSON.stringify(sent)).not.toContain('secret-registry-text');
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('N1: a denied pull message is the fixed refusal text', async () => {
+    docker.pullFails = 'pull x: unauthorized: authentication required for bob:hunter22';
+    docker.pullFailStatus = null;
+    const rm = makeReporting();
+    await run(rm);
+    await until(() => statuses().includes('FAILED'));
+    expect(failedMessage()).toBe('could not pull the image: registry refused the pull');
+  });
+
+  const reportPull = (rm: RunManager, ...a: unknown[]) =>
+    (rm as unknown as { reportPull: (...a: unknown[]) => void }).reportPull(...a);
+
+  it('I3: a ref over the cap is skipped, not cut, and a registry over its cap is skipped', () => {
+    const rm = makeReporting();
+    const long = `ghcr.io/${'a'.repeat(600)}@${DIGEST}`;
+    reportPull(rm, 'run1', 1, long, DIGEST, 'pulled');
+    reportPull(rm, 'run1', 1, `${'h'.repeat(300)}.io/x@${DIGEST}`, DIGEST, 'pulled');
+    expect(reports).toHaveLength(0);
+    // the run's one report is still free
+    reportPull(rm, 'run1', 1, `ghcr.io/acme/x@${DIGEST}`, DIGEST, 'pulled');
+    expect(reports).toHaveLength(1);
+    expect(reports[0].ref).toBe(`ghcr.io/acme/x@${DIGEST}`);
+  });
+
+  it('I3: a frame the host would refuse is not sent', () => {
+    const rm = makeReporting();
+    reportPull(rm, 'run1', 1, 'ghcr.io/acme/x', null, 'failed', 'free text from a daemon');
+    reportPull(rm, 'run1', 1, 'ghcr.io/acme/x\nBearer abc', null, 'failed', 'pull failed');
+    reportPull(rm, 'run1', 1, 'ghcr.io/acme/x', null, 'weird', 'pull failed');
+    expect(reports).toHaveLength(0);
   });
 
   it('every report passes the shared validation', async () => {

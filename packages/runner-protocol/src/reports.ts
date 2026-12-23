@@ -49,11 +49,35 @@ export interface PullReport {
   at: number;
 }
 
+/** The fixed texts a report's `detail` can be, besides the parametric forms in `isPullReportDetail`. */
+export const PULL_REPORT_DETAILS: readonly string[] = [
+  'registry refused the pull',
+  'pull timed out',
+  'pull failed',
+  "image not in the runner's allowlist",
+  'the pulled image does not match the digest in the spec',
+];
+const DETAIL_PATTERNS: readonly RegExp[] = [
+  /^the docker daemon returned [1-5]\d\d$/,
+  /^pull timed out after \d{1,9}s$/,
+  /^network error \((?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE)\)$/,
+];
+/** True for a `detail` the runner can produce: one of the fixed texts or a fixed form with a number or errno. */
+export function isPullReportDetail(v: unknown): v is string {
+  return (
+    typeof v === 'string' &&
+    v.length <= MAX_REPORT_DETAIL_LENGTH &&
+    (PULL_REPORT_DETAILS.includes(v) || DETAIL_PATTERNS.some((r) => r.test(v)))
+  );
+}
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const idOk = (v: unknown): v is string =>
   typeof v === 'string' && v.length > 0 && v.length <= MAX_ID_LENGTH && v !== '__proto__';
 const strMax = (v: unknown, max: number): v is string =>
-  typeof v === 'string' && v.length > 0 && v.length <= max;
+  typeof v === 'string' && v.length > 0 && v.length <= max && !CONTROL_RE.test(v);
 
 /** Shared validation for every host: unknown fields are stripped, a non-object is refused, nothing throws. */
 export function validatePullReport(
@@ -75,10 +99,7 @@ export function validatePullReport(
       return { ok: false, error: 'pull_report: invalid field "registry"' };
     if (typeof o.outcome !== 'string' || !OUTCOMES.includes(o.outcome))
       return { ok: false, error: 'pull_report: invalid field "outcome"' };
-    if (
-      o.detail !== undefined &&
-      !(typeof o.detail === 'string' && o.detail.length <= MAX_REPORT_DETAIL_LENGTH)
-    )
+    if (o.detail !== undefined && !isPullReportDetail(o.detail))
       return { ok: false, error: 'pull_report: invalid field "detail"' };
     if (typeof o.at !== 'number' || !Number.isFinite(o.at))
       return { ok: false, error: 'pull_report: invalid field "at"' };

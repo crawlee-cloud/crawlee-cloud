@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_ID_LENGTH,
   RUNNER_FEATURES,
+  isPullReportDetail,
   parseServerMessage,
   parseWelcomeFeatures,
   validatePullReport,
@@ -21,8 +22,8 @@ const good = () => ({
 
 describe('validatePullReport', () => {
   it('accepts a well-formed report and strips unknown fields', () => {
-    const r = validatePullReport({ ...good(), extra: 'x', detail: 'ok' });
-    expect(r).toEqual({ ok: true, value: { ...good(), detail: 'ok' } });
+    const r = validatePullReport({ ...good(), extra: 'x', detail: 'pull failed' });
+    expect(r).toEqual({ ok: true, value: { ...good(), detail: 'pull failed' } });
   });
   it('accepts a null digest and every outcome', () => {
     for (const outcome of ['pulled', 'cached', 'denied', 'refused', 'failed'])
@@ -48,6 +49,14 @@ describe('validatePullReport', () => {
     ['Infinity at', { at: Infinity }],
     ['string at', { at: '1' }],
     ['long detail', { detail: 'x'.repeat(513) }],
+    ['free-text detail (N2)', { detail: 'denied: Bearer abc123 for user bob' }],
+    ['multi-line detail (N2)', { detail: 'pull failed\nBearer abc123' }],
+    ['a known text with a tail (N2)', { detail: 'pull failed: password=hunter2' }],
+    ['a daemon status out of range', { detail: 'the docker daemon returned 999' }],
+    ['ref with a newline (N2)', { ref: 'ghcr.io/acme/x\nBearer abc' }],
+    ['ref with a control character (N2)', { ref: 'ghcr.io/acme/x\u0000y' }],
+    ['registry with a newline (N2)', { registry: 'ghcr.io\nx' }],
+    ['registry with a control character (N2)', { registry: 'ghcr.io\u001b[31m' }],
     ['non-string detail', { detail: 5 }],
     ['wrong type', { type: 'other' }],
   ])('rejects %s', (_n, over) => {
@@ -55,11 +64,24 @@ describe('validatePullReport', () => {
     expect(r.ok).toBe(false);
     if (!r.ok) expect(typeof r.error).toBe('string');
   });
-  it('accepts a 512-char detail and the longest ref and registry', () => {
+  it.each([
+    'registry refused the pull',
+    'pull timed out',
+    'pull failed',
+    "image not in the runner's allowlist",
+    'the pulled image does not match the digest in the spec',
+    'the docker daemon returned 401',
+    'the docker daemon returned 503',
+    'pull timed out after 1800s',
+    'network error (ECONNRESET)',
+  ])('accepts the fixed detail %s', (detail) => {
+    expect(validatePullReport({ ...good(), detail }).ok).toBe(true);
+    expect(isPullReportDetail(detail)).toBe(true);
+  });
+  it('accepts the longest ref and registry', () => {
     expect(
       validatePullReport({
         ...good(),
-        detail: 'x'.repeat(512),
         ref: 'x'.repeat(512),
         registry: 'r'.repeat(255),
       }).ok

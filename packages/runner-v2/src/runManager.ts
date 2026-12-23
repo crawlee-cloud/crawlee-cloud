@@ -17,8 +17,11 @@ import { StringDecoder } from 'node:string_decoder';
 import {
   checkJobSpec,
   checkJobSpecProxy,
+  MAX_REPORT_REF_LENGTH,
+  MAX_REPORT_REGISTRY_LENGTH,
   parseServerMessage,
   pinnedRepository,
+  validatePullReport,
   type JobSpecContainer,
   type JobSpecProxy,
   type PullOutcome,
@@ -714,7 +717,10 @@ export class RunManager {
         } catch (e) {
           const c = classifyPullError(e);
           this.reportPull(runId, epoch, vetted.image, null, c.outcome, c.detail);
-          throw e;
+          // the daemon's text stays in the runner's log; the host gets the fixed classification
+          this.log(`run ${runId}: image pull failed: ${e instanceof Error ? e.message : String(e)}`);
+          if (await gone()) return;
+          return await fail(`could not pull the image: ${c.detail}`);
         }
         if (await gone()) return;
         const digest = spec.image.digest;
@@ -1027,17 +1033,23 @@ export class RunManager {
     const key = `${runId}:${epoch}`;
     if (this.reported.has(key)) return;
     try {
-      const sent = this.sendOptional('pull_report', {
+      // a ref or registry over the protocol's caps is skipped, never cut (a cut ref is a different image)
+      const registry = registryHostOf(ref);
+      if (ref.length > MAX_REPORT_REF_LENGTH || registry.length > MAX_REPORT_REGISTRY_LENGTH) return;
+      const frame = {
         type: 'pull_report',
         runId,
         epoch,
-        ref: ref.slice(0, 512),
+        ref,
         digest: digest !== null && /^sha256:[0-9a-f]{64}$/.test(digest) ? digest : null,
-        registry: registryHostOf(ref),
+        registry,
         outcome,
         ...(detail ? { detail } : {}),
         at: (this.deps.now ?? Date.now)(),
-      });
+      };
+      // what the host would refuse is not sent
+      if (!validatePullReport(frame).ok) return;
+      const sent = this.sendOptional('pull_report', frame);
       // a dropped report (before welcome, while disconnected) leaves the run its one report
       if (sent === false) return;
       this.reported.add(key);

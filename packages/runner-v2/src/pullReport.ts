@@ -24,8 +24,12 @@ export function scrubSecrets(text: string, secrets: readonly string[] = []): str
 }
 
 const DENIED_STATUS = new Set([401, 403, 404]);
-/** The daemon's own wording for a refusal; a bare number or "not found" elsewhere in a message proves nothing. */
-const DENIED_TEXT = /\bunauthorized\b|\bdenied\b|manifest unknown|not found: manifest/i;
+/**
+ * A registry's own wording for a refusal. A bare "denied" is not enough (a local "permission denied" is not a
+ * registry refusal), nor is a bare number or "not found".
+ */
+const DENIED_TEXT =
+  /pull access denied|denied: requested access|unauthorized:|authentication required|manifest unknown/i;
 const ERRNOS = new Set([
   'ECONNRESET',
   'ECONNREFUSED',
@@ -46,17 +50,19 @@ const errnoOf = (err: unknown, message: string): string | null => {
 };
 
 /**
- * `denied`: the registry refused (HTTP 401, 403 or 404, or the daemon's explicit refusal wording). `failed`: anything
+ * `denied`: the registry refused (the registry's refusal wording, or a daemon status of 401, 403 or 404). `failed`: anything
  * else (timeout, network, 5xx). `detail` is one of a few fixed texts, never copied from the error.
  */
 export function classifyPullError(err: unknown): { outcome: 'denied' | 'failed'; detail: string } {
   const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
   const status = (err as { status?: unknown } | null)?.status;
   const n = typeof status === 'number' && Number.isInteger(status) ? status : null;
+  // the registry's wording wins over a status: a status is the daemon's, so it is worded as the daemon's
+  if (DENIED_TEXT.test(message)) return { outcome: 'denied', detail: 'registry refused the pull' };
   if (n !== null && DENIED_STATUS.has(n))
-    return { outcome: 'denied', detail: `registry returned ${n}` };
+    return { outcome: 'denied', detail: `the docker daemon returned ${n}` };
   if (n !== null && n >= 500 && n <= 599)
-    return { outcome: 'failed', detail: `registry returned ${n}` };
+    return { outcome: 'failed', detail: `the docker daemon returned ${n}` };
   const timeout = /timed out after (\d{1,9}) ms/.exec(message);
   if (timeout) {
     return {
@@ -64,7 +70,6 @@ export function classifyPullError(err: unknown): { outcome: 'denied' | 'failed';
       detail: `pull timed out after ${Math.round(Number(timeout[1]) / 1000)}s`,
     };
   }
-  if (DENIED_TEXT.test(message)) return { outcome: 'denied', detail: 'registry refused the pull' };
   const errno = errnoOf(err, message);
   if (errno) return { outcome: 'failed', detail: `network error (${errno})` };
   if (/timed out/i.test(message)) return { outcome: 'failed', detail: 'pull timed out' };

@@ -19,7 +19,7 @@ describe('classifyPullError', () => {
   it.each([401, 403, 404])('status %i is denied with a fixed detail', (s) => {
     expect(classifyPullError(new DockerError('anything', s))).toEqual({
       outcome: 'denied',
-      detail: `registry returned ${s}`,
+      detail: `the docker daemon returned ${s}`,
     });
   });
   it.each([
@@ -51,8 +51,8 @@ describe('classifyPullError', () => {
     ).toEqual({ outcome: 'failed', detail: 'pull timed out after 1800s' });
   });
   it.each([
-    [new DockerError('boom', 500), 'registry returned 500'],
-    [new DockerError('boom', 503), 'registry returned 503'],
+    [new DockerError('boom', 500), 'the docker daemon returned 500'],
+    [new DockerError('boom', 503), 'the docker daemon returned 503'],
     [Object.assign(new Error('x'), { code: 'ECONNRESET' }), 'network error (ECONNRESET)'],
     [new Error('connect ECONNREFUSED 10.0.0.1:443'), 'network error (ECONNREFUSED)'],
     [Object.assign(new Error('x'), { code: 'weird;secret' }), 'pull failed'],
@@ -71,8 +71,43 @@ describe('classifyPullError', () => {
     for (const status of [undefined, 401, 500]) {
       const e = status === undefined ? new Error(m) : new DockerError(m, status);
       const r = classifyPullError(e);
-      expect(r.detail).toMatch(/^(registry refused the pull|registry returned \d{3}|pull failed)$/);
+      expect(r.detail).toMatch(/^(registry refused the pull|the docker daemon returned \d{3}|pull failed)$/);
     }
+  });
+});
+
+describe('classifyPullError: registry wording only (I1, I2)', () => {
+  it.each([
+    'mkdir /var/lib/docker/tmp: permission denied',
+    'open /var/run/docker.sock: permission denied',
+    'write /var/lib/docker/x: access denied',
+    'denied',
+  ])('a local error %s is failed, not denied (I1)', (m) => {
+    expect(classifyPullError(new Error(m))).toEqual({ outcome: 'failed', detail: 'pull failed' });
+  });
+  it.each(['pull access denied for x, repository does not exist', 'Authentication required'])(
+    'the registry wording %s is denied',
+    (m) => {
+      expect(classifyPullError(new Error(m)).outcome).toBe('denied');
+    }
+  );
+  it.each([500, 502, 503])(
+    'a %i that carries the registry refusal wording is denied, not failed (I2)',
+    (s) => {
+      expect(
+        classifyPullError(new DockerError('pull x: unauthorized: authentication required', s))
+      ).toEqual({ outcome: 'denied', detail: 'registry refused the pull' });
+      expect(
+        classifyPullError(
+          new DockerError('denied: requested access to the resource is denied', s)
+        ).outcome
+      ).toBe('denied');
+    }
+  );
+  it('a daemon 500 is worded as the daemon, never as the registry (I2)', () => {
+    expect(classifyPullError(new DockerError('boom', 500)).detail).toBe(
+      'the docker daemon returned 500'
+    );
   });
 });
 

@@ -69,6 +69,8 @@ export {
   MAX_REPORT_REF_LENGTH,
   MAX_REPORT_REGISTRY_LENGTH,
   MAX_REPORT_DETAIL_LENGTH,
+  PULL_REPORT_DETAILS,
+  isPullReportDetail,
   parseWelcomeFeatures,
   validatePullReport,
   type RunnerFeature,
