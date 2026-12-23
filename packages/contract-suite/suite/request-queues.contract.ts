@@ -209,11 +209,21 @@ defineContractSuite('request-queues', [
       ctx.observe('page1', { count: page1.items.length, limit: page1.limit });
       expect(page1.items).toHaveLength(2);
 
-      const page2 = await c.listRequests({ limit: 2, exclusiveStartId: page1.items[1]!.id });
+      // exclusiveStartId is the Apify wire form; apify-client 3.x dropped it, so
+      // it goes over raw HTTP and stays covered on every client version.
+      const raw2 = await ctx.http('GET', `/request-queues/${q.id}/requests`, {
+        query: { limit: 2, exclusiveStartId: page1.items[1]!.id },
+      });
+      const page2 = (raw2.body as { data: { items: { id: string }[]; limit: number } }).data;
       ctx.observe('page2', { count: page2.items.length, limit: page2.limit });
       expect(page2.items).toHaveLength(2);
       expect(page2.items.map((i) => i.id)).not.toContain(page1.items[0]!.id);
       expect(page2.items.map((i) => i.id)).not.toContain(page1.items[1]!.id);
+
+      // The cursor form through the client, from page 1's nextCursor. Only the
+      // size is observed: the cursor's contents are the server's.
+      const pageCursor = await c.listRequests({ limit: 2, cursor: page1.nextCursor });
+      ctx.observe('pageCursor', { count: pageCursor.items.length, limit: pageCursor.limit });
     },
   },
   {
