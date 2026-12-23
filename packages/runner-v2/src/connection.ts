@@ -256,6 +256,9 @@ export class RunnerConnection {
           capabilities: {
             [PROXY_GATEWAY_CAPABILITY]: true,
             [PROXY_GATEWAY_APIFY_CAPABILITY]: true,
+            // the control plane may change a running run: another Actor in its slot, or a restart of its container
+            metamorph: true,
+            reboot: true,
           },
         });
         return;
@@ -296,6 +299,10 @@ export class RunnerConnection {
         if (typeof m.runId === 'string' && typeof m.epoch === 'number')
           this.send(ws, { type: 'decline', runId: m.runId, epoch: m.epoch });
         return;
+      case 'metamorph':
+        return this.deps.runs?.onMetamorph(m);
+      case 'reboot':
+        return this.deps.runs?.onReboot(m);
       case 'ack':
         if (typeof m.runId === 'string' && typeof m.seq === 'number')
           this.deps.runs?.onAck(m.runId, m.seq);

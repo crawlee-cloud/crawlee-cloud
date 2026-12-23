@@ -7,7 +7,8 @@
  *
  *  - open: X25519 with the envelope's ephemeral key, HKDF-SHA256 (salt = ephemeral public key + this runner's public
  *    key, info = `crawlee-cloud-jobspec-v1`) to an AES-256-GCM key, AAD = `<runId>\n<epoch>` from the OFFER, so an
- *    envelope cannot be moved to another offer.
+ *    envelope cannot be moved to another offer. The spec of a metamorph message is sealed with AAD
+ *    `<runId>\n<epoch>\nmetamorph:<n>` (see `metamorphAad` / `offerAad` in runner-protocol; and carries `metamorph: n`), so it cannot pass as an offer either.
  *  - verify: the signature is checked over the string as it was received, never over a re-serialisation, against
  *    the key pinned at enrollment.
  */
@@ -19,7 +20,13 @@ import {
   verify,
   type KeyObject,
 } from 'node:crypto';
-import type { JobSpecContainer, JobSpecProxy, SealedJobSpec } from '@crawlee-cloud/runner-protocol';
+import {
+  metamorphAad,
+  offerAad,
+  type JobSpecContainer,
+  type JobSpecProxy,
+  type SealedJobSpec,
+} from '@crawlee-cloud/runner-protocol';
 import { rawPublicKey } from './identity.js';
 
 export const SPEC_CONTEXT = 'crawlee-cloud-jobspec-v1\n';
@@ -47,6 +54,8 @@ export interface JobSpec {
   storageMode: string;
   /** Optional: a per-run proxy gateway. Checked with `checkJobSpecProxy` before anything is reserved. */
   proxy?: JobSpecProxy;
+  /** Only on the spec of a metamorph request: the request's number `n`. An offer's spec never carries it. */
+  metamorph?: number;
 }
 
 /** Why a spec was not accepted. `reason` is a short code safe to send back as the decline reason. */
@@ -67,6 +76,11 @@ export interface OpenOptions {
   /** From the offer, not from the envelope. */
   runId: string;
   epoch: number;
+  /**
+   * Set to `n` to open the spec of a metamorph request (AAD from `metamorphAad`, and the spec must carry
+   * `metamorph: n`). Left out, the envelope is an offer's: AAD from `offerAad`, and the spec must not carry `metamorph`.
+   */
+  metamorph?: number;
 }
 
 export function openJobSpec(env: SealedJobSpec, o: OpenOptions): JobSpec {
@@ -101,7 +115,13 @@ export function openJobSpec(env: SealedJobSpec, o: OpenOptions): JobSpec {
       hkdfSync('sha256', shared, Buffer.concat([epk, runnerPub]), KDF_INFO, 32)
     );
     const d = createDecipheriv('aes-256-gcm', key, iv);
-    d.setAAD(Buffer.from(`${o.runId}\n${o.epoch}`));
+    d.setAAD(
+      Buffer.from(
+        o.metamorph === undefined
+          ? offerAad(o.runId, o.epoch)
+          : metamorphAad(o.runId, o.epoch, o.metamorph)
+      )
+    );
     d.setAuthTag(ct.subarray(ct.length - 16));
     plain = Buffer.concat([d.update(ct.subarray(0, ct.length - 16)), d.final()]);
   } catch {
@@ -136,6 +156,10 @@ export function openJobSpec(env: SealedJobSpec, o: OpenOptions): JobSpec {
   }
   if (typeof spec !== 'object' || spec === null || Array.isArray(spec))
     throw new JobSpecError('malformed');
+  const carried = (spec as { metamorph?: unknown }).metamorph;
+  if (o.metamorph === undefined) {
+    if (carried !== undefined) throw new JobSpecError('spec_has_metamorph');
+  } else if (carried !== o.metamorph) throw new JobSpecError('spec_metamorph_mismatch');
   return spec as JobSpec;
 }
 

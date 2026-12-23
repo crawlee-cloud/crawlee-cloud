@@ -256,14 +256,15 @@ describe('migrate --dry-run', () => {
     expect(c.err.join('\n')).toContain('Cannot reach');
   });
 
-  it('exits 2 without --dry-run and makes no request', async () => {
-    const src = await fake({});
+  it('exits 2 without --dry-run or --yes and writes nothing', async () => {
+    const src = await fake({ tasks: [] });
+    const tgt = await fake({ tasks: [] });
     const mod = await setup({ default: { apiBaseUrl: src.url, token: SRC_TOKEN } }, 'default');
     const c = capture();
-    expect(await mod.runMigrate({ to: src.url }, c.io)).toBe(2);
-    expect(c.err.join('\n')).toContain('not available yet');
-    expect(c.err.join('\n')).toContain('--dry-run');
-    expect(src.requests).toHaveLength(0);
+    expect(await mod.runMigrate({ to: tgt.url, toToken: TO_FLAG_TOKEN }, c.io)).toBe(2);
+    expect(c.err.join('\n')).toContain('re-run with --yes to copy');
+    expect(c.out.join('\n')).toContain('Actors');
+    for (const r of [...src.requests, ...tgt.requests]) expect(r.method).toBe('GET');
   });
 
   it('never prints a token in stdout, stderr or --json, on success or failure', async () => {

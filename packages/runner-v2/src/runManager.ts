@@ -10,6 +10,14 @@
  * A failure after it (pull, create, start) is reported as `FAILED`. The container starts only once the API has
  * acknowledged seq 1: the run's API token works only after the lease is taken, and the API may refuse the accept.
  *
+ * A running run can also be changed in place, without a new lease or epoch: a `reboot` stops its container and starts
+ * the same one again; a `metamorph` opens a new sealed spec (AAD with the request's number, checked like an offer
+ * against this machine's own rules) BEFORE touching anything, pulls its image, stops the old container, stores the new
+ * input under `INPUT-METAMORPH-<n>` and runs a new container in the run's slot, on the run's volumes, with the run's
+ * labels, timeout and memory. Each is answered (`runner.metamorphed` / `runner.rebooted`) with the request's `n`; a
+ * request whose `n` is at or below the last one applied is only answered again. A request that cannot be carried out
+ * ends the run `FAILED`, as any failure after the accept does.
+ *
  * The Docker create request is built from the vetted container part of the spec and settings of this runner only
  * (memory, pids limit, labels). The spec cannot widen it.
  */
@@ -24,6 +32,7 @@ import {
   validatePullReport,
   type JobSpecContainer,
   type JobSpecProxy,
+  type SealedJobSpec,
   type PullOutcome,
   type RunnerFeature,
 } from '@crawlee-cloud/runner-protocol';
@@ -84,7 +93,11 @@ export const LABEL_RUN = 'crawlee-cloud.run';
 /** Epoch ms at which the run's timeout fires; lets a restarted runner keep enforcing it. */
 export const LABEL_DEADLINE = 'crawlee-cloud.deadline';
 export const LABEL_EPOCH = 'crawlee-cloud.epoch';
+/** On the container a metamorph started: its number, so a runner restart still knows the last one applied. */
+export const LABEL_METAMORPH = 'crawlee-cloud.metamorph-n';
 export const LABEL_MEMORY = 'crawlee-cloud.memory-mb';
+/** On the container a metamorph started with its own input: the key of that record, for a runner restart. */
+export const LABEL_INPUT_KEY = 'crawlee-cloud.input-key';
 
 /** The API's frame limit is 80 KB: stay clear of it, and of the 64 KB batch limit. */
 const MAX_FRAME_BYTES = 60_000;
@@ -141,6 +154,24 @@ interface Run {
   ackWaiters: Array<{ seq: number; resolve: (ok: boolean) => void }>;
   /** The run's proxy gateway and network, when the spec asked for one. */
   proxy: ProxyHandle | null;
+  /** The last metamorph / reboot number carried out for this run and epoch (0: none). */
+  applied: { metamorph: number; reboot: number };
+  /** A metamorph or reboot in progress. At most one; `supervise` waits for it when its container exits. */
+  transition: Promise<void> | null;
+  /** Raised each time a transition left a container to follow; `supervise` compares it to know it must follow on. */
+  supGen: number;
+  /** A request that arrived before `begin` had started the container: carried out as soon as it has. */
+  deferred: (() => void) | null;
+  /** True once `supervise` follows the container: only then can a request be carried out at once. */
+  watching: boolean;
+  /** Set (synchronously) when `supervise` has seen the container end for good: no request may start after it. */
+  finishing: boolean;
+  /** A reboot restarted the container at this time (unix seconds): its logs are followed from then on. */
+  followSince: number | null;
+  /** The key-value record the current container was given as its input (`INPUT` unless a metamorph named another). */
+  inputKey: string;
+  /** True while the current container is joined to the run's proxy network (a container with no network is not). */
+  onNetwork: boolean;
   /** The run's API shim, when the container reaches the API through one. */
   shim: ShimHandle | null;
 }
@@ -401,6 +432,15 @@ export class RunManager {
       dropped: false,
       ackWaiters: [],
       proxy: null,
+      applied: { metamorph: 0, reboot: 0 },
+      transition: null,
+      supGen: 0,
+      deferred: null,
+      watching: false,
+      finishing: false,
+      followSince: null,
+      inputKey: 'INPUT',
+      onNetwork: false,
       shim: null,
     };
     this.runs.set(runId, run);
@@ -529,6 +569,14 @@ export class RunManager {
         continue;
       }
       n += 1;
+      // the run's volumes, so a metamorph that names one of them after the restart reuses it (and not "exists")
+      const volumes = await this.docker
+        .listVolumes({
+          [LABEL_RUNNER]: this.id.runnerId,
+          [LABEL_RUN]: runId,
+          [LABEL_EPOCH]: String(epoch),
+        })
+        .catch(() => [] as string[]);
       // an earlier seq may already be acknowledged: continue above any the earlier process can have used
       const run: Run = {
         runId,
@@ -540,7 +588,7 @@ export class RunManager {
         terminal: false,
         active: true,
         containerId: c.id,
-        volumes: [],
+        volumes,
         stopReason: null,
         revoked: false,
         timeout: null,
@@ -555,6 +603,18 @@ export class RunManager {
         dropped: false,
         ackWaiters: [],
         proxy: null,
+        applied: {
+          metamorph: Math.max(0, Math.floor(Number(c.labels[LABEL_METAMORPH]) || 0)),
+          reboot: 0,
+        },
+        transition: null,
+        supGen: 0,
+        deferred: null,
+        watching: false,
+        finishing: false,
+        followSince: null,
+        inputKey: c.labels[LABEL_INPUT_KEY] || 'INPUT',
+        onNetwork: false,
         shim: null,
       };
       this.runs.set(runId, run);
@@ -622,6 +682,7 @@ export class RunManager {
             await run.proxy.gateway.close().catch(() => {});
             return;
           }
+          run.onNetwork = true;
           this.log(`run ${runId}: proxy gateway restored`);
         }
         await this.supervise(run, c, true);
@@ -855,6 +916,7 @@ export class RunManager {
       if (await gone()) return;
       if (px) {
         await this.proxies.attach(px, run.containerId);
+        run.onNetwork = true;
         if (await gone()) return;
       }
       if (sh) {
@@ -896,11 +958,23 @@ export class RunManager {
    * acknowledged that final status (`onAck`): a restart before then finds the container and reports it again.
    * `recovered`: logs are followed from now on only, and a container that already exited is not replayed.
    */
-  private async supervise(run: Run, info: ContainerInfo | null, recovered = false): Promise<void> {
+  private async supervise(
+    run: Run,
+    info: ContainerInfo | null,
+    recovered = false,
+    followFrom?: number
+  ): Promise<void> {
     const id = run.containerId;
     if (!id) return;
+    const gen = run.supGen;
+    run.watching = true;
+    // a request that came in before there was a container to watch: carried out now, once
+    const deferred = run.deferred;
+    run.deferred = null;
+    if (deferred && !run.stopReason && !run.revoked && run.active) deferred();
     const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
-    const since = recovered ? Math.floor((this.deps.now ?? Date.now)() / 1000) : undefined;
+    const since =
+      followFrom ?? (recovered ? Math.floor((this.deps.now ?? Date.now)() / 1000) : undefined);
     const logs =
       recovered && info && !info.running
         ? Promise.resolve()
@@ -935,9 +1009,23 @@ export class RunManager {
         break;
       }
     }
+    // nobody changed the container: this exit is the run's end, and from here no metamorph or reboot may start
+    if (!run.transition && run.supGen === gen) run.finishing = true;
     await logs;
     this.addLog(run, decoders.stdout.end() + decoders.stderr.end());
     await this.flushLogs(run, true);
+    // the container ended because a metamorph or reboot stopped it: follow the one that took its place, or stand
+    // aside if the transition ended the run itself
+    if (run.transition) await run.transition;
+    if (run.supGen !== gen && run.active && !run.revoked && !run.terminal && run.containerId) {
+      const from = run.followSince ?? undefined;
+      run.followSince = null;
+      run.finishing = false;
+      const info2 = await this.docker.inspectContainer(run.containerId).catch(() => null);
+      return this.supervise(run, info2, false, from);
+    }
+    run.finishing = true;
+    if (run.terminal) return;
     const after = await this.docker.inspectContainer(id).catch(() => null);
     if (run.revoked) {
       await this.cleanup(run);
@@ -972,7 +1060,7 @@ export class RunManager {
     }
   }
 
-  private async putInput(spec: JobSpec): Promise<void> {
+  private async putInput(spec: JobSpec, key = 'INPUT'): Promise<void> {
     if (!spec.input) return;
     const store = spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID;
     const token = spec.env.APIFY_TOKEN;
@@ -986,7 +1074,7 @@ export class RunManager {
         : Buffer.from(spec.input.value, 'utf8');
     if (body.length > MAX_INPUT_BYTES) throw new Error('the input is too large');
     const res = await (this.deps.fetch ?? fetch)(
-      `${base}/v2/key-value-stores/${encodeURIComponent(store)}/records/INPUT`,
+      `${base}/v2/key-value-stores/${encodeURIComponent(store)}/records/${encodeURIComponent(key)}`,
       {
         method: 'PUT',
         headers: {
@@ -1000,6 +1088,397 @@ export class RunManager {
       }
     );
     if (!res.ok) throw new Error(`storing the input failed (HTTP ${res.status})`);
+  }
+
+  // ── metamorph and reboot ──
+
+  /** `m` is a raw `metamorph` frame: another Actor in the same slot, on the same volumes and lease. */
+  onMetamorph(m: Record<string, unknown>): void {
+    const run = this.transformTarget(m, 'metamorph');
+    if (!run) return;
+    const n = m.n as number;
+    const parsed = parseServerMessage(m);
+    const sealed =
+      parsed.ok && parsed.message.type === 'metamorph' ? (parsed.message.jobSpec ?? null) : null;
+    this.transform(run, 'metamorph', n, () => this.doMetamorph(run, n, sealed));
+  }
+
+  /** `m` is a raw `reboot` frame: stop the run's container and start it again. */
+  onReboot(m: Record<string, unknown>): void {
+    const run = this.transformTarget(m, 'reboot');
+    if (!run) return;
+    this.transform(run, 'reboot', m.n as number, () => this.doReboot(run));
+  }
+
+  /** The run a metamorph or reboot frame is about, if it is one this runner still carries. */
+  private transformTarget(m: Record<string, unknown>, kind: string): Run | null {
+    const { runId, epoch, n } = m;
+    if (typeof runId !== 'string' || typeof epoch !== 'number') return null;
+    const run = this.runs.get(runId);
+    if (!run || run.epoch !== epoch || !Number.isSafeInteger(n) || (n as number) < 1) {
+      this.log(
+        `ignored a ${kind} request for run ${runId}: not a run of this runner at that epoch`
+      );
+      return null;
+    }
+    if (!run.active || run.revoked || run.terminal || run.finishing) {
+      this.log(`ignored a ${kind} request for run ${runId}: the run is over`);
+      return null;
+    }
+    return run;
+  }
+
+  private answer(run: Run, kind: 'metamorph' | 'reboot', n: number): void {
+    this.send({
+      type: kind === 'metamorph' ? 'runner.metamorphed' : 'runner.rebooted',
+      runId: run.runId,
+      epoch: run.epoch,
+      n,
+    });
+  }
+
+  /**
+   * Runs one request. A number at or below the last applied is only answered again (the control plane sends a request
+   * again after a reconnect, and an answer may have been lost). `work` says how it ended: `done` (answer it), `stopped`
+   * (an abort or timeout began while it ran: a container is left for `supervise` to end, nothing to answer) or `ended`
+   * (the work finished the run itself) or `skipped` (the container had already ended by itself: nothing was done and
+   * `supervise` reports how it really ended).
+   */
+  private transform(
+    run: Run,
+    kind: 'metamorph' | 'reboot',
+    n: number,
+    work: () => Promise<'done' | 'stopped' | 'ended' | 'skipped'>
+  ): void {
+    if (n <= run.applied[kind]) return this.answer(run, kind, n);
+    if (run.transition || run.deferred || run.stopReason || run.finishing) {
+      this.log(`run ${run.runId}: ignored a ${kind} request (${n}): the run is busy or stopping`);
+      return;
+    }
+    const go = () => {
+      const p = (async () => {
+        try {
+          const how = await work();
+          if (how === 'ended' || how === 'skipped') return;
+          run.supGen += 1;
+          if (how === 'done') {
+            run.applied[kind] = n;
+            this.answer(run, kind, n);
+          }
+        } catch (e) {
+          this.log(
+            `run ${run.runId}: ${kind} failed: ${e instanceof Error ? e.message : String(e)}`
+          );
+          await this.finishFailed(run, `the ${kind} could not be carried out`);
+        }
+      })();
+      run.transition = p;
+      void p.then(() => {
+        if (run.transition === p) run.transition = null;
+      });
+    };
+    // the container does not exist yet (`begin` is still preparing it): carry the request out once it runs
+    if (run.starting || !run.containerId || !run.watching) run.deferred = go;
+    else go();
+  }
+
+  /**
+   * Checked after every wait of a transition: a revoked lease, or an abort or timeout, that came in meanwhile. Whatever
+   * exists is removed; a revoked run is forgotten without a word, a stopped one reports how it ended.
+   */
+  private async transformGone(run: Run): Promise<boolean> {
+    // the run ended, or was let go of, while this ran: whatever it made since goes, and nothing more is reported
+    if (run.terminal || !run.active || this.runs.get(run.runId) !== run) {
+      await this.cleanup(run);
+      return true;
+    }
+    if (run.revoked) {
+      await this.cleanup(run);
+      this.forget(run);
+      return true;
+    }
+    if (run.stopReason) {
+      await this.cleanup(run);
+      if (run.stopReason === 'timeout') this.finish(run, 'TIMED_OUT', 'the run timed out');
+      else this.finish(run, 'ABORTED');
+      return true;
+    }
+    return false;
+  }
+
+  private async stopOrKill(containerId: string): Promise<void> {
+    try {
+      await this.docker.stopContainer(containerId, STOP_GRACE_SECS);
+    } catch {
+      await this.docker.killContainer(containerId).catch(() => {});
+    }
+  }
+
+  /**
+   * `ended` when the container has already ended by itself (not stopped by us): a transform must not revive it.
+   * `unknown` when Docker could not say, even on a second try: the transform is then refused, never treated as running.
+   */
+  private async endedByItself(run: Run, cid: string): Promise<ContainerInfo | 'ended' | 'unknown'> {
+    let info = await this.docker.inspectContainer(cid).catch(() => null);
+    if (!info) info = await this.docker.inspectContainer(cid).catch(() => null);
+    if (!info) return 'unknown';
+    if (info.started && !info.running && !run.stopReason) return 'ended';
+    return info;
+  }
+
+  private async doReboot(run: Run): Promise<'done' | 'stopped' | 'ended' | 'skipped'> {
+    const cid = run.containerId as string;
+    const before = await this.endedByItself(run, cid);
+    if (before === 'ended') return 'skipped';
+    if (before === 'unknown') {
+      this.log(`run ${run.runId}: reboot not carried out: the container's state is unknown`);
+      return 'skipped';
+    }
+    if (await this.transformGone(run)) return 'ended';
+    await this.stopOrKill(cid);
+    if (await this.transformGone(run)) return 'ended';
+    try {
+      // the same container: its volumes, env, labels and name are kept
+      run.followSince = Math.floor((this.deps.now ?? Date.now)() / 1000);
+      await this.docker.startContainer(cid);
+      if (run.proxy && run.onNetwork && !run.revoked) await this.proxies.pin(run.proxy, cid);
+      // Docker may give the restarted container another address: serve that one
+      if (run.shim && !run.revoked) await this.shims.pin(run.shim, cid);
+    } catch (e) {
+      if (await this.transformGone(run)) return 'ended';
+      await this.finishFailed(
+        run,
+        `could not restart the container: ${e instanceof Error ? e.message : String(e)}`.slice(
+          0,
+          500
+        )
+      );
+      return 'ended';
+    }
+    if (this.dead(run) || run.revoked) {
+      await this.transformGone(run);
+      return 'ended';
+    }
+    if (run.stopReason) {
+      await this.docker.killContainer(cid).catch(() => {});
+      return 'stopped';
+    }
+    return 'done';
+  }
+
+  private dead(run: Run): boolean {
+    return run.terminal || !run.active || this.runs.get(run.runId) !== run;
+  }
+
+  private async doMetamorph(
+    run: Run,
+    n: number,
+    sealed: SealedJobSpec | null
+  ): Promise<'done' | 'stopped' | 'ended' | 'skipped'> {
+    const { runId, epoch } = run;
+    const refuse = async (reason: string): Promise<'ended'> => {
+      this.log(`run ${runId}: metamorph ${n} refused: ${reason}`);
+      // the old container goes now, with the rest of the run: a bad request never stopped it before it was judged
+      await this.finishFailed(run, `the metamorph was refused: ${reason}`.slice(0, 200));
+      return 'ended';
+    };
+    // 1. open and check, before anything is touched. The same checks as an offer.
+    if (!sealed) return refuse('bad_request');
+    // a run found again without its memory label cannot say what the new container may use
+    if (!(run.memoryMb > 0)) return refuse('spec_memory_unknown');
+    const key = this.cfg.jobSpecSigningKey ?? this.id.jobSpecSigningKey;
+    if (!key) return refuse('no_signing_key');
+    let spec: JobSpec;
+    try {
+      spec = openJobSpec(sealed, {
+        encryptionKey: this.id.encryptionKey,
+        signingPublicKey: key,
+        runId,
+        epoch,
+        metamorph: n,
+      });
+    } catch (e) {
+      return refuse(e instanceof JobSpecError ? e.reason : 'cannot_open');
+    }
+    const bad = validateJobSpec(
+      spec,
+      { workspaceId: this.id.workspaceId, runnerId: this.id.runnerId, runId, epoch },
+      (this.deps.now ?? Date.now)()
+    );
+    if (bad) return refuse(bad);
+    const repo = pinnedRepository(spec.container.image);
+    if (!repo) return refuse('image_not_pinned');
+    const check = checkJobSpec(spec.container, [repo], {
+      volumePrefix: volumePrefix(runId, epoch),
+    });
+    if (!check.ok || !check.vetted) return refuse(`refused ${check.refusals.join(',')}`);
+    const vetted = check.vetted;
+    if (spec.proxy !== undefined) {
+      const pc = checkJobSpecProxy(spec.proxy, {
+        apifyUpstream: this.cfg.apifyProxyUpstream ?? null,
+      });
+      if (!pc.ok || !pc.vetted) return refuse(`spec_proxy ${pc.refusals.join(',')}`);
+    }
+    // the run's gateway stays as it is: a spec that wants another one (or none, or one where there was none) is refused
+    // before anything is stopped. A container with no network cannot use a gateway, so it is left out of the match.
+    const noNet = vetted.networkMode === 'none';
+    if (!noNet && (spec.proxy?.mode ?? null) !== (run.proxy?.mode ?? null))
+      return refuse('spec_proxy_changed');
+    // the run's shim stays as it is too: a run that has none cannot get one now (its network and listener are made
+    // before the container). Going to a container with no network is allowed: it gets no shim, as with the proxy.
+    if (!noNet && !run.shim && this.cfg.apiShim && spec.env.APIFY_TOKEN)
+      return refuse('spec_shim_changed');
+    if (
+      !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
+      !isAllowed(repo, this.cfg.allowedImages)
+    )
+      return refuse('image_not_allowed');
+    if (
+      spec.image.source === 'registry' &&
+      (!hasRegistryHost(spec.image.ref) || !hasRegistryHost(repo))
+    )
+      return refuse('image_not_allowed');
+    const mounts = vetted.mounts ?? [];
+    const names = mounts.flatMap((m) => (m.type === 'volume' && m.source ? [m.source] : []));
+    const fresh = [...new Set(names)].filter((v) => !run.volumes.includes(v));
+    // 2. the image, still with the old container running
+    let image = spec.image.digest;
+    try {
+      if (spec.image.source === 'local') {
+        const have = await this.docker.inspectImage(image);
+        if (!have || have.id !== image) return refuse('image_not_present');
+        if (
+          !have.repoTags.some((t) => {
+            const r = tagRepository(t);
+            return r === repo && isAllowed(r, this.cfg.allowedImages);
+          })
+        )
+          return refuse('image_not_allowed');
+      } else {
+        await this.docker.pullImage(vetted.image);
+        if (await this.transformGone(run)) return 'ended';
+        const got = await this.docker.inspectImage(vetted.image);
+        if (!got || !got.repoDigests.some((d) => d.endsWith(`@${spec.image.digest}`)))
+          return refuse('the pulled image does not match the digest in the spec');
+        image = vetted.image;
+      }
+    } catch (e) {
+      if (await this.transformGone(run)) return 'ended';
+      await this.finishFailed(
+        run,
+        `could not prepare the metamorph: ${e instanceof Error ? e.message : String(e)}`.slice(
+          0,
+          500
+        )
+      );
+      return 'ended';
+    }
+    if (await this.transformGone(run)) return 'ended';
+    // 3. from here the old container goes. A volume the run does not have yet must not exist: judged before the stop.
+    const old = run.containerId as string;
+    for (const v of fresh)
+      if (await this.docker.volumeExists(v).catch(() => true)) return refuse('volume_exists');
+    if (await this.transformGone(run)) return 'ended';
+    const state = await this.endedByItself(run, old);
+    if (state === 'ended') return 'skipped';
+    if (state === 'unknown') {
+      this.log(`run ${runId}: metamorph ${n} not carried out: the container's state is unknown`);
+      return 'skipped';
+    }
+    try {
+      await this.stopOrKill(old);
+      // the old container goes at once: a crash after this can no longer leave a stopped one for `recover` to report
+      // as finished while the metamorph was half done
+      await this.docker.removeContainer(old).catch((e: unknown) => {
+        this.log(`run ${runId}: could not remove the container: ${String(e)}`);
+      });
+      run.containerId = null;
+      if (await this.transformGone(run)) return 'ended';
+      for (const v of fresh) {
+        run.volumes.push(v);
+        await this.docker.createVolume(v, this.labels(run));
+      }
+      const inputKey = `INPUT-METAMORPH-${n}`;
+      if (spec.input) await this.putInput(spec, inputKey);
+      if (await this.transformGone(run)) return 'ended';
+      if (spec.input) run.inputKey = inputKey;
+      const px = noNet ? null : run.proxy;
+      const sh = noNet ? null : run.shim;
+      run.onNetwork = false;
+      const env: Record<string, string> = {
+        ...spec.env,
+        // the run's own memory and deadline, whatever the spec says
+        ACTOR_MEMORY_MBYTES: String(run.memoryMb),
+        APIFY_MEMORY_MBYTES: String(run.memoryMb),
+        // a spec with no input keeps the record the container was given before
+        ...(run.inputKey !== 'INPUT'
+          ? { APIFY_INPUT_KEY: run.inputKey, ACTOR_INPUT_KEY: run.inputKey }
+          : {}),
+        // the runner's own APIFY_PROXY_* win over the spec's
+        ...(px ? px.env : {}),
+        // and the shim's: the same address as before, whatever the spec's APIFY_API_BASE_URL says
+        ...(sh ? sh.env : {}),
+      };
+      if (run.deadline) {
+        env.ACTOR_TIMEOUT_AT = new Date(run.deadline).toISOString();
+        env.APIFY_TIMEOUT_AT = env.ACTOR_TIMEOUT_AT;
+      } else {
+        delete env.ACTOR_TIMEOUT_AT;
+        delete env.APIFY_TIMEOUT_AT;
+      }
+      const req: ContainerRequest = {
+        name: `ccrun-${runId}-${epoch}`,
+        image,
+        env,
+        labels: {
+          ...this.labels(run),
+          [LABEL_METAMORPH]: String(n),
+          ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
+          ...(px ? { [LABEL_PROXY]: px.mode } : {}),
+          ...(sh ? { [LABEL_SHIM]: '1' } : {}),
+          ...(run.inputKey !== 'INPUT' ? { [LABEL_INPUT_KEY]: run.inputKey } : {}),
+        },
+        // the run's memory is kept (it is what the slot was reserved for), and so is its timeout
+        memoryMb: run.memoryMb,
+        cpus: Math.max(0.05, (this.cfg.cpus * run.memoryMb) / this.cfg.memoryMb),
+        pidsLimit: this.cfg.pidsLimit,
+        networkMode: vetted.networkMode,
+        pidMode: vetted.pidMode,
+        ipcMode: vetted.ipcMode,
+        mounts,
+        securityOpt: vetted.securityOpt ?? ['no-new-privileges'],
+      };
+      run.containerId = await this.docker.createContainer(req);
+      if (await this.transformGone(run)) return 'ended';
+      if (px) {
+        await this.proxies.attach(px, run.containerId);
+        run.onNetwork = true;
+        if (await this.transformGone(run)) return 'ended';
+      }
+      if (sh) {
+        await this.shims.attach(sh, run.containerId, px?.networkId === sh.networkId);
+        if (await this.transformGone(run)) return 'ended';
+      }
+      await this.docker.startContainer(run.containerId);
+      if (px && !run.revoked) await this.proxies.pin(px, run.containerId);
+      if (sh && !run.revoked) await this.shims.pin(sh, run.containerId);
+    } catch (e) {
+      if (await this.transformGone(run)) return 'ended';
+      await this.finishFailed(
+        run,
+        `could not start the metamorph: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
+      );
+      return 'ended';
+    }
+    if (this.dead(run) || run.revoked) {
+      await this.transformGone(run);
+      return 'ended';
+    }
+    if (run.stopReason && run.containerId) {
+      await this.docker.killContainer(run.containerId).catch(() => {});
+      return 'stopped';
+    }
+    return 'done';
   }
 
   private labels(run: Run): Record<string, string> {

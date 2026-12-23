@@ -9,7 +9,7 @@ import {
   sign,
   type KeyObject,
 } from 'node:crypto';
-import type { SealedJobSpec } from '@crawlee-cloud/runner-protocol';
+import { metamorphAad, offerAad, type SealedJobSpec } from '@crawlee-cloud/runner-protocol';
 import { rawPublicKey } from '../src/identity.js';
 import type { JobSpec } from '../src/jobSpec.js';
 
@@ -29,7 +29,7 @@ export function seal(
   spec: JobSpec | string,
   signer: Signer,
   runnerEncryption: KeyObject,
-  offer: { runId: string; epoch: number }
+  offer: { runId: string; epoch: number; metamorph?: number }
 ): SealedJobSpec {
   const json = typeof spec === 'string' ? spec : JSON.stringify(spec);
   const sig = sign(
@@ -53,7 +53,13 @@ export function seal(
   );
   const iv = randomBytes(12);
   const c = createCipheriv('aes-256-gcm', key, iv);
-  c.setAAD(Buffer.from(`${offer.runId}\n${offer.epoch}`));
+  c.setAAD(
+    Buffer.from(
+      offer.metamorph === undefined
+        ? offerAad(offer.runId, offer.epoch)
+        : metamorphAad(offer.runId, offer.epoch, offer.metamorph)
+    )
+  );
   const ct = Buffer.concat([
     c.update(JSON.stringify({ spec: json, sig }), 'utf8'),
     c.final(),
