@@ -1,10 +1,19 @@
 /** Metamorph and reboot: what the runner does when the control plane asks it to change a running run. */
 import { generateKeyPairSync } from 'node:crypto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
 import type { Identity } from '../src/identity.js';
 import { JobSpecError, openJobSpec, type JobSpec } from '../src/jobSpec.js';
-import { LABEL_DEADLINE, RunManager } from '../src/runManager.js';
+import {
+  LABEL_DEADLINE,
+  LABEL_EPOCH,
+  LABEL_METAMORPH,
+  LABEL_RUN,
+  LABEL_RUNNER,
+  RunManager,
+} from '../src/runManager.js';
+import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
+import { LABEL_PROXY } from '../src/proxy/runProxy.js';
 import type { ContainerRequest } from '../src/docker.js';
 import { FakeDocker } from './fakeDocker.js';
 import { newSigner, seal } from './seal.js';
@@ -92,9 +101,20 @@ const until = async (f: () => boolean, ms = 2000) => {
 class GatedDocker extends FakeDocker {
   holdStart: Promise<void> | null = null;
   holdCreate: Promise<void> | null = null;
+  holdInspect: Promise<void> | null = null;
+  inspectHits = 0;
+  afterStart: ((cid: string) => void) | null = null;
   async startContainer(cid: string): Promise<void> {
     if (this.holdStart !== null) await this.holdStart;
-    return super.startContainer(cid);
+    await super.startContainer(cid);
+    this.afterStart?.(cid);
+  }
+  async inspectContainer(cid: string) {
+    if (this.holdInspect !== null) {
+      this.inspectHits += 1;
+      await this.holdInspect;
+    }
+    return super.inspectContainer(cid);
   }
   async createContainer(req: ContainerRequest): Promise<string> {
     if (this.holdCreate !== null) await this.holdCreate;
@@ -369,9 +389,10 @@ describe('metamorph', () => {
     expect(fresh.running).toBe(true);
     expect(fresh.req.image).toBe(`ghcr.io/acme/other@${DIGEST2}`);
     expect(fresh.req.mounts).toEqual(oldReq.mounts);
-    expect(fresh.req.labels).toEqual(oldReq.labels);
+    expect(fresh.req.labels).toEqual({ ...oldReq.labels, [LABEL_METAMORPH]: '1' });
     expect(fresh.req.memoryMb).toBe(oldReq.memoryMb);
     expect(fresh.req.env.APIFY_INPUT_KEY).toBe('INPUT-METAMORPH-1');
+    expect(fresh.req.env.ACTOR_INPUT_KEY).toBe('INPUT-METAMORPH-1');
     expect(docker.volumes.has(VOL)).toBe(true);
     expect(calls('createVolume')).toHaveLength(1); // the run's volume was kept, not made again
     // the input went to the key-value store under the new key
@@ -455,5 +476,290 @@ describe('deadlines are not reset', () => {
     await until(() => statuses().includes('TIMED_OUT'), 3000);
     expect(Date.now()).toBeGreaterThanOrEqual(Number(deadline) - 5);
     expect(fresh.running).toBe(false);
+  });
+});
+
+describe('a transform never outlives the run (fix round 1)', () => {
+  it('a request that lands while supervise looks at a container that exited by itself changes nothing', async () => {
+    const rm = make();
+    await startRun(rm);
+    const c = docker.first;
+    const g = gate();
+    docker.holdInspect = g.p;
+    docker.finish(c, 0);
+    await until(() => docker.inspectHits > 0);
+    rm.onReboot(reboot(1));
+    rm.onMetamorph(metamorph(next()));
+    g.open();
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(statuses()).toEqual(['RUNNING', 'SUCCEEDED']);
+    expect(calls('startContainer')).toHaveLength(1);
+    expect(calls('createContainer')).toHaveLength(1);
+    expect(calls('stopContainer')).toHaveLength(0);
+    expect(answers('runner.rebooted')).toHaveLength(0);
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+    expect([...docker.containers.values()].some((x) => x.running)).toBe(false);
+    expect(docker.containers.size).toBe(1);
+  });
+
+  it('a reboot that races an exit 0 in the same moment keeps SUCCEEDED and does not restart', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.finish(docker.first, 0);
+    rm.onReboot(reboot(1));
+    await until(() => statuses().includes('SUCCEEDED'));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(statuses()).toEqual(['RUNNING', 'SUCCEEDED']);
+    expect(calls('startContainer')).toHaveLength(1);
+    expect(answers('runner.rebooted')).toHaveLength(0);
+  });
+
+  it('a metamorph that races an exit 0 keeps SUCCEEDED and creates no new container', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.finish(docker.first, 0);
+    rm.onMetamorph(metamorph(next()));
+    await until(() => statuses().includes('SUCCEEDED'));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(statuses()).toEqual(['RUNNING', 'SUCCEEDED']);
+    expect(calls('createContainer')).toHaveLength(1);
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+    expect([...docker.containers.values()].some((x) => x.running)).toBe(false);
+  });
+
+  it('a revoke while the new container starts leaves no container behind', async () => {
+    const rm = make();
+    await startRun(rm);
+    const g = gate();
+    docker.holdStart = g.p;
+    rm.onMetamorph(metamorph(next()));
+    await until(() => calls('createContainer').length === 2);
+    rm.onRevoked('run1', 1);
+    g.open();
+    await until(() => docker.containers.size === 0);
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+    expect(rm.leases()).toEqual([]);
+  });
+});
+
+describe('request handling (fix round 1)', () => {
+  it('ignores a second request while one is in progress', async () => {
+    const rm = make();
+    await startRun(rm);
+    const g = gate();
+    const log: string[] = [];
+    docker.holdStart = g.p;
+    rm.onReboot(reboot(1));
+    await until(() => calls('stopContainer').length === 1);
+    rm.onReboot(reboot(2));
+    rm.onMetamorph(metamorph(next()));
+    g.open();
+    await until(() => answers('runner.rebooted').length === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(log).toEqual([]);
+    expect(answers('runner.rebooted')).toHaveLength(1);
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+    expect(calls('stopContainer')).toHaveLength(1);
+    expect(calls('startContainer')).toHaveLength(2);
+    expect(calls('createContainer')).toHaveLength(1);
+  });
+
+  it('a request that arrives before the container has started is carried out exactly once after the start', async () => {
+    const rm = make();
+    const g = gate();
+    docker.holdStart = g.p;
+    rm.onOffer(offer(spec()));
+    await until(() => statuses().includes('RUNNING'));
+    rm.onAck('run1', 1);
+    await until(() => calls('createContainer').length === 1);
+    rm.onReboot(reboot(1));
+    expect(calls('stopContainer')).toHaveLength(0);
+    g.open();
+    await until(() => answers('runner.rebooted').length === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(answers('runner.rebooted')).toHaveLength(1);
+    expect(calls('stopContainer')).toHaveLength(1);
+    expect(calls('startContainer')).toHaveLength(2);
+  });
+
+  it('a metamorph with no input leaves the input keys alone and stores nothing', async () => {
+    const rm = make();
+    await startRun(rm);
+    fetched = [];
+    rm.onMetamorph(metamorph(next({ input: null })));
+    await until(() => answers('runner.metamorphed').length === 1);
+    const fresh = [...docker.containers.values()][0]!;
+    expect(fresh.req.env.APIFY_INPUT_KEY).toBeUndefined();
+    expect(fresh.req.env.ACTOR_INPUT_KEY).toBeUndefined();
+    expect(fetched).toHaveLength(0);
+  });
+
+  it('a metamorph that names a new volume which already exists is refused before the old container is stopped', async () => {
+    const rm = make();
+    await startRun(rm);
+    const extra = 'ccrun-run1-1-extra';
+    await docker.createVolume(extra, {});
+    rm.onMetamorph(
+      metamorph(
+        next({
+          container: {
+            image: `ghcr.io/acme/other@${DIGEST2}`,
+            networkMode: 'bridge',
+            mounts: [{ type: 'volume', source: extra, target: '/x' }],
+          },
+        })
+      )
+    );
+    await until(() => statuses().includes('FAILED'));
+    expect(calls('stopContainer')).toHaveLength(0);
+    expect(String(sent.filter((m) => m.status === 'FAILED')[0].statusMessage)).toMatch(
+      /volume_exists/
+    );
+  });
+
+  it('after a reboot the logs are followed from the restart, even when the container already exited again', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.afterStart = (cid) => {
+      docker.emit(cid, 'stdout', 'after the restart\n');
+      docker.finish(cid, 0);
+    };
+    rm.onReboot(reboot(1));
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(typeof docker.sinces.at(-1)).toBe('number');
+    const logged = sent
+      .filter((m) => m.type === 'log')
+      .map((m) => String(m.data))
+      .join('');
+    expect(logged).toContain('after the restart');
+  });
+});
+
+describe('recovery (fix round 1)', () => {
+  const labels = {
+    [LABEL_RUNNER]: 'r1',
+    [LABEL_RUN]: 'run1',
+    [LABEL_EPOCH]: '1',
+    'crawlee-cloud.memory-mb': '512',
+  };
+  async function crashedRun(n?: number) {
+    await docker.createVolume(VOL, labels);
+    const cid = await docker.createContainer({
+      name: 'ccrun-run1-1',
+      image: `ghcr.io/acme/actor@${DIGEST}`,
+      env: {},
+      labels: { ...labels, ...(n ? { [LABEL_METAMORPH]: String(n) } : {}) },
+      memoryMb: 512,
+      pidsLimit: 1,
+      mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+    });
+    await docker.startContainer(cid);
+    return cid;
+  }
+
+  it("a metamorph after a recovery may mount the run's own volume", async () => {
+    await crashedRun();
+    const rm = make();
+    await rm.recover();
+    rm.onMetamorph(metamorph(next({}, 1), 1));
+    await until(() => answers('runner.metamorphed').length === 1);
+    expect(statuses()).not.toContain('FAILED');
+    expect(calls('createVolume')).toHaveLength(1); // only the test's own
+    expect(docker.volumes.has(VOL)).toBe(true);
+  });
+
+  it('a metamorph carried out before the crash and sent again afterwards is only answered again', async () => {
+    await crashedRun(2);
+    const rm = make();
+    await rm.recover();
+    const n = docker.calls.length;
+    rm.onMetamorph(metamorph(next({}, 2), 2));
+    expect(answers('runner.metamorphed')).toEqual([
+      { type: 'runner.metamorphed', runId: 'run1', epoch: 1, n: 2 },
+    ]);
+    expect(docker.calls.length).toBe(n);
+  });
+});
+
+describe('proxy runs (fix round 1)', () => {
+  let made: Array<ProxyGateway>;
+  const gw = (o: GatewayOptions) => {
+    const g = new ProxyGateway({ ...o, host: '127.0.0.1' });
+    made.push(g);
+    return g;
+  };
+  const makeP = () =>
+    new RunManager(cfg(), id, docker, (m) => sent.push(m), {
+      log: () => {},
+      timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+      fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+      proxyGateway: gw,
+      inContainer: () => false,
+    });
+  beforeEach(() => {
+    made = [];
+  });
+  afterEach(() => {
+    for (const g of made) void g.close().catch(() => {});
+  });
+
+  it('a run with no gateway refuses a spec that asks for one, before anything is stopped', async () => {
+    const rm = makeP();
+    await startRun(rm);
+    rm.onMetamorph(metamorph(next({ proxy: { mode: 'direct' } })));
+    await until(() => statuses().includes('FAILED'));
+    expect(calls('stopContainer')).toHaveLength(0);
+    expect(String(sent.filter((m) => m.status === 'FAILED')[0].statusMessage)).toMatch(
+      /spec_proxy_changed/
+    );
+  });
+
+  it('a run with a gateway refuses a spec without one, and one with another mode', async () => {
+    for (const proxy of [undefined, { mode: 'upstream', upstreams: ['http://u:p@h.example:80'] }]) {
+      sent = [];
+      docker = new GatedDocker();
+      docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref], repoTags: [] });
+      const rm = makeP();
+      await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+      rm.onMetamorph(metamorph(next(proxy ? { proxy: proxy as never } : {})));
+      await until(() => statuses().includes('FAILED'));
+      expect(calls('stopContainer')).toHaveLength(0);
+      expect(String(sent.filter((m) => m.status === 'FAILED')[0].statusMessage)).toMatch(
+        /spec_proxy_changed/
+      );
+    }
+  });
+
+  it('a matching spec joins the new container to the run network and keeps the gateway env and label', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    rm.onMetamorph(metamorph(next({ proxy: { mode: 'direct' } })));
+    await until(() => answers('runner.metamorphed').length === 1);
+    expect(calls('connectNetwork')).toHaveLength(2);
+    const fresh = [...docker.containers.values()][0]!;
+    expect(fresh.req.labels[LABEL_PROXY]).toBe('direct');
+    expect(fresh.req.env.APIFY_PROXY_HOSTNAME).toBeTruthy();
+    expect(fresh.req.env.APIFY_PROXY_PASSWORD).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('a container with no network is not attached and gets no gateway env', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    rm.onMetamorph(
+      metamorph(
+        next({
+          container: {
+            image: `ghcr.io/acme/other@${DIGEST2}`,
+            networkMode: 'none',
+            mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+          },
+        })
+      )
+    );
+    await until(() => answers('runner.metamorphed').length === 1);
+    expect(calls('connectNetwork')).toHaveLength(1);
+    const fresh = [...docker.containers.values()][0]!;
+    expect(fresh.req.labels[LABEL_PROXY]).toBeUndefined();
+    expect(fresh.req.env.APIFY_PROXY_HOSTNAME).toBeUndefined();
   });
 });
