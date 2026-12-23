@@ -44,6 +44,8 @@ interface Seed {
   ignoreOffset?: boolean;
   /** Dataset items GETs carry no pagination headers (a source that sends none). */
   noPageHeaders?: boolean;
+  /** The dataset detail carries no itemCount. */
+  noItemCount?: boolean;
 }
 
 interface Fake {
@@ -229,7 +231,12 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         if (!s) return json(404, { error: 'no store' });
         if (!m[2]) {
           return json(200, {
-            data: { id: s.id, itemCount: s.slots.length - (f.itemCountLag?.() ?? 0) },
+            data: {
+              id: s.id,
+              ...(seed.noItemCount
+                ? {}
+                : { itemCount: s.slots.length - (f.itemCountLag?.() ?? 0) }),
+            },
           });
         }
         if (m[2] === '/items' && method === 'GET') {
@@ -1475,6 +1482,110 @@ describe('migrate --yes: copy mapping (I3-I9)', () => {
     const r = await go(src, tgt);
     expect(r.code).toBe(1);
     expect(r.text).toContain('ignores offset');
+  });
+
+  it('I5: a source capping pages below the page size copies all 40 items in 4 pages', async () => {
+    const all = items(40);
+    const src = await fake({
+      datasets: [{ id: 'd', name: 'ds', items: all }],
+      maxPage: 10,
+      noPageHeaders: true,
+    });
+    const tgt = await fake();
+    expect((await go(src, tgt)).code).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('I5: with no count, no echo and no total, endless full pages fail the dataset at the page cap', async () => {
+    const src = await fake({
+      datasets: [{ id: 'd', name: 'ds', items: items(1000) }],
+      ignoreOffset: true,
+      noPageHeaders: true,
+      noItemCount: true,
+    });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    const { limits } = await import('../src/utils/migrate/copy.js'); // same registry as mod
+    limits.maxPages = 3;
+    const c = capture();
+    const code = await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io);
+    expect(code).toBe(1);
+    expect(everything(c)).toMatch(/datasets\] ds: failed .*3 pages/);
+    expect((await fs.readJson(state)).completed['datasets:ds']).toBeUndefined();
+  });
+
+  it('I8: a failed key whose record is gone from the source is skipped, and the store completes', async () => {
+    const rec = (x: string): [Buffer, string] => [Buffer.from(x), 'text/plain'];
+    const src = await fake({
+      stores: [{ id: 'k', name: 'kv', records: { a: rec('A'), b: rec('B') } }],
+    });
+    src.intercept = ({ method, path: p }) =>
+      method === 'GET' && p.endsWith('/records/b') ? { status: 500 } : undefined;
+    const tgt = await fake();
+    const first = await go(src, tgt);
+    expect(first.code).toBe(1);
+    src.intercept = undefined;
+    src.stores[0].records.delete('b');
+    const { mod } = await setup(src.url);
+    const c = capture();
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state: first.state }, c.io)
+    ).toBe(0);
+    expect(everything(c)).toContain('record no longer on the source');
+    const st = await fs.readJson(first.state);
+    expect(st.completed['keyValueStores:kv']).toBe(true);
+    expect(st.failedKeys?.['keyValueStores:kv']).toBeUndefined();
+  });
+
+  it('I8: a version failure replaces the Actor created result (one result per Actor, --json too)', async () => {
+    const src = await fake({
+      acts: [{ id: 'a1', name: 'x' }],
+      versions: {
+        a1: ['1', '2'].map((n) => ({
+          versionNumber: n,
+          sourceType: 'GIT_REPO',
+          sourceUrl: `https://g/${n}`,
+        })),
+      },
+    });
+    const tgt = await fake();
+    tgt.intercept = ({ method, path: p }) =>
+      method === 'POST' && p.endsWith('/versions') && tgt.requests.at(-1)?.body.includes('"2"')
+        ? { status: 400 }
+        : undefined;
+    const { mod, state } = await setup(src.url);
+    const c = capture();
+    expect(
+      await mod.runMigrate({ yes: true, json: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)
+    ).toBe(1);
+    const doc = JSON.parse(c.out.join('\n')) as {
+      results: Array<{ resource: string; key: string; status: string }>;
+    };
+    const mine = doc.results.filter((x) => x.resource === 'actors' && x.key === 'x');
+    expect(mine.map((x) => x.status)).toEqual(['partial']);
+  });
+
+  it('a state file written before failedKeys, storeListed and datasetInflight existed still loads', async () => {
+    const { loadState } = await import('../src/utils/migrate/state.js');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crc-migrate-old-'));
+    scratch.push(dir);
+    const file = path.join(dir, 's.json');
+    await fs.writeJson(file, {
+      version: 1,
+      source: 'a',
+      target: 'b',
+      sourceUser: null,
+      targetUser: null,
+      completed: { 'actors:x': true },
+      created: { 'actors:x': 'id' },
+      datasetOffsets: { ds: 5 },
+      storeCursors: {},
+    });
+    const st = await loadState(file, { source: 'a', target: 'b' });
+    expect(st.completed['actors:x']).toBe(true);
+    expect(Object.keys(st.failedKeys)).toEqual([]);
+    expect(Object.keys(st.storeListed)).toEqual([]);
+    expect(Object.keys(st.datasetInflight)).toEqual([]);
   });
 
   it('I6: version sources map to sourceUrl; unrepresentable ones are skipped, not created', async () => {

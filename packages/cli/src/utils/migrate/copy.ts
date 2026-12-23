@@ -78,6 +78,9 @@ function isFatal(err: unknown): boolean {
 class ItemFailure extends Error {}
 
 /** A dataset item page is POSTed in chunks whose JSON stays under this many bytes. */
+/** Safety limits; `maxPages` is only reached by a source that never runs dry. */
+export const limits = { maxPages: 100_000 };
+
 export const MAX_POST_BYTES = 5 * 1024 * 1024;
 
 /** Where the source version's code comes from, in the shape the target's version POST takes. */
@@ -363,12 +366,16 @@ export async function copy(
         if (!ok) failedVersions += 1;
       }
       if (failedVersions > 0) {
-        record(
-          'actors',
-          name,
-          'partial',
-          `${failedVersions} version(s) failed; the rest were copied`
-        );
+        const note = `${failedVersions} version(s) failed; the rest were copied`;
+        const earlier = results.find((r) => r.resource === 'actors' && r.key === name);
+        if (earlier) {
+          // One result per Actor: the version failure replaces its earlier one.
+          earlier.status = 'partial';
+          earlier.note = note;
+          log(`[actors] ${name}: partial (${note})`);
+        } else {
+          record('actors', name, 'partial', note);
+        }
       }
     })
   );
@@ -603,6 +610,13 @@ export async function copy(
       floor = offset;
       for (let pages = 0; ; pages += 1) {
         if (total !== undefined && offset >= total) break;
+        // With no item count, no offset echo and no total, only an empty or short page
+        // ends the paging: a source that never runs dry fails the dataset, never done.
+        if (total === undefined && pages >= limits.maxPages) {
+          throw new ItemFailure(
+            `dataset "${name}": the source kept returning pages after ${limits.maxPages} pages; stopped`
+          );
+        }
         const raw = await source.getBytes(
           `/v2/datasets/${enc(item.id)}/items?offset=${offset}&limit=${pageSize}&format=json`
         );
@@ -725,8 +739,6 @@ export async function copy(
         ) {
           break;
         }
-        // A source that never runs dry is cut off one page past its own item count.
-        if (total !== undefined && pages + 1 > Math.ceil(total / pageSize) + 1) break;
       }
       await done('datasets', name);
       record('datasets', name, 'created', `${pushed} items copied this run`);
@@ -772,13 +784,23 @@ export async function copy(
         else delete store.state.failedKeys[failKey];
         await store.save();
       };
-      const copyRecord = (key: string) =>
+      const copyRecord = (key: string, retrying = false) =>
         slot(async () => {
           // Each record has its own guard: one bad record does not stop the store.
+          let gone = false;
           const ok = await guarded('keyValueStores', `${name}/${key}`, async () => {
-            const rec = await source.getBytes(
-              `/v2/key-value-stores/${enc(item.id)}/records/${enc(key)}`
-            );
+            let rec: Awaited<ReturnType<typeof source.getBytes>>;
+            try {
+              rec = await source.getBytes(
+                `/v2/key-value-stores/${enc(item.id)}/records/${enc(key)}`
+              );
+            } catch (err) {
+              if (retrying && err instanceof MigrateApiError && err.status === 404) {
+                gone = true;
+                return;
+              }
+              throw err;
+            }
             const path = `/v2/key-value-stores/${enc(targetId)}/records/${enc(key)}`;
             const type = rec.contentType ?? 'application/octet-stream';
             try {
@@ -795,7 +817,10 @@ export async function copy(
               record('keyValueStores', `${name}/${key}`, 'created', 'content type not kept');
             }
           });
-          if (ok) {
+          if (gone) {
+            failed.delete(key);
+            record('keyValueStores', `${name}/${key}`, 'skipped', 'record no longer on the source');
+          } else if (ok) {
             failed.delete(key);
             records += 1;
           } else {
@@ -804,7 +829,7 @@ export async function copy(
         });
       // Records that failed in an earlier run come first.
       if (failed.size > 0) {
-        await mapLimit([...failed], concurrency, copyRecord);
+        await mapLimit([...failed], concurrency, (k) => copyRecord(k, true));
         await saveFailed();
       }
       while (!has(store.state.storeListed, name)) {
@@ -817,7 +842,7 @@ export async function copy(
         const keys = (Array.isArray(page.items) ? (page.items as Obj[]) : [])
           .map((k) => str(k.key))
           .filter((k): k is string => k !== undefined);
-        await mapLimit(keys, concurrency, copyRecord);
+        await mapLimit(keys, concurrency, (k) => copyRecord(k));
         const next =
           str(page.nextExclusiveStartKey) ?? (keys.length > 0 ? keys[keys.length - 1] : undefined);
         if (page.isTruncated !== true || !next || next === cursor) {
