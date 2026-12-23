@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
+import net from 'node:net';
 import { hostname } from 'node:os';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
@@ -2157,6 +2158,36 @@ describe('RunManager: the API shim', () => {
     const { s } = shims[0];
     await until(() => statuses().includes('TIMED_OUT'));
     expect(shimClosed(s)).toBe(true);
+  });
+
+  it('refuses connections once the run is over (the listener is really closed)', async () => {
+    const rm = makeS();
+    await startRun(rm);
+    const { s } = shims[0];
+    const port = s.address?.port as number;
+    const open = () =>
+      new Promise<string>((res) => {
+        const c = net.connect(port, '127.0.0.1');
+        c.on('connect', () => {
+          c.destroy();
+          res('open');
+        });
+        c.on('error', (e: NodeJS.ErrnoException) => res(e.code ?? 'error'));
+      });
+    expect(await open()).toBe('open');
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    expect(await open()).toBe('ECONNREFUSED');
+  });
+
+  it('closes the shim when the runner shuts down (dispose); the container and network stay for the restore', async () => {
+    const rm = makeS();
+    await startRun(rm);
+    const { s } = shims[0];
+    rm.dispose();
+    await until(() => shimClosed(s));
+    expect(docker.networks.size).toBe(1);
+    expect(docker.containers.size).toBe(1);
   });
 
   it('closes the shim and removes the network on a revoke (lost)', async () => {

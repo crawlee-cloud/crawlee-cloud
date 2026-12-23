@@ -30,7 +30,7 @@
     "@types/node": "^20.10.0",
     "@types/ws": "^8.18.1",
     "@vitest/coverage-v8": "^4.1.12",
-    "apify-client": "^2.26.2",
+    "apify-client": "^2.26.1",
     "typescript": "^5.7.2",
     "vitest": "^4.1.12"
   },
