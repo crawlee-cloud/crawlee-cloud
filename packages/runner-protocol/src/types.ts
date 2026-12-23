@@ -40,6 +40,12 @@ export interface ProtocolConfig {
   offerTimeoutMs: number;
   leaseTtlMs: number;
   lostGraceMs: number;
+  /**
+   * How long past its lease a runner may keep a container running without hearing
+   * from the API. Must be at least the runner's RUNNER_LEASE_GRACE_SECS: it sets how
+   * long a resurrect is held back after the machine ends a life on its own.
+   */
+  runnerLeaseGraceMs: number;
   unhealthyAfterMs: number;
   offlineAfterMs: number;
   keySwapWindowMs: number;
@@ -110,6 +116,15 @@ export interface RunRecord {
   unrecoverable: string | null;
   statusMessage: string | null;
   finishedAt: number | null;
+  /** How many times the run was resurrected. Missing means 0 (a record stored before resurrect existed). */
+  life?: number;
+  /**
+   * Set when the machine itself ended the run (the LOST grace ran out, or a
+   * stop deadline passed) without hearing from the runner. Until then (or until
+   * that runner is told to kill the container) the old container may still be
+   * running, so `api.resurrect_run` is refused. Missing or null: nothing pending.
+   */
+  unconfirmedUntil?: number | null;
 }
 
 export type RunnerMode = 'active' | 'draining' | 'drained';
@@ -203,6 +218,37 @@ export interface CreateRunMessage {
   /** Set when the host creates this run as a retry of a lost run. */
   retryOf?: string;
   attempt?: number;
+}
+
+/**
+ * Bring a finished run back as a new life, at a higher epoch. `minEpoch` is a
+ * floor the host sets to its highest known epoch for the run + 1, and `minLife`
+ * the host's last known life + 1 (at least 1). Both are required when the
+ * machine no longer holds the run (it was pruned): the run then restarts at
+ * exactly that epoch and life. For a known run the result is epoch
+ * `max(epoch, minEpoch - 1) + 1` and life `max(life + 1, minLife ?? 0)`. Both
+ * are at most 2^52, so epoch + 2 stays a safe integer.
+ *
+ * Refused (nothing changes) while: the previous life was ended by the machine
+ * without the runner's word and neither the runner has been fenced since nor
+ * `leaseTtlMs + stopTimeoutMs` has passed (`previous_life_unconfirmed`; retry
+ * later); the run is marked unrecoverable and `clearUnrecoverable` is not true
+ * (`unrecoverable`); its linked retry run is still unfinished (`retry_exists`).
+ */
+export interface ResurrectRunMessage {
+  type: 'api.resurrect_run';
+  runId: string;
+  timeoutMs?: number | null;
+  labels?: string[];
+  maxRetriesOnLost?: number;
+  memoryMb?: number;
+  minEpoch?: number;
+  minLife?: number;
+  /** Only used for a pruned run (the machine holds no record): its retry attempt and original. */
+  attempt?: number;
+  retryOf?: string;
+  /** Required to resurrect a run the host marked unrecoverable; the mark is then cleared. */
+  clearUnrecoverable?: boolean;
 }
 
 export interface AbortRunMessage {
@@ -377,6 +423,7 @@ export interface TimerFiredMessage {
 
 export type Message =
   | CreateRunMessage
+  | ResurrectRunMessage
   | AbortRunMessage
   | SetStatusMessage
   | DrainMessage
@@ -436,6 +483,7 @@ export type ServerMessageType = ServerMessage['type'];
 
 export type WebhookEventType =
   | 'ACTOR.RUN.CREATED'
+  | 'ACTOR.RUN.RESURRECTED'
   | 'ACTOR.RUN.SUCCEEDED'
   | 'ACTOR.RUN.FAILED'
   | 'ACTOR.RUN.ABORTED'
@@ -494,6 +542,9 @@ export type RejectionCode =
   | 'not_lease_holder'
   | 'run_terminal'
   | 'illegal_transition'
+  | 'previous_life_unconfirmed'
+  | 'unrecoverable'
+  | 'retry_exists'
   | 'offer_not_pending'
   | 'not_draining'
   | 'leases_active'

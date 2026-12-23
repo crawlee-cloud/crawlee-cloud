@@ -190,18 +190,18 @@ describe('RunManager: declines', () => {
     expect(declined()).toBe('image_not_present');
     expect(types()).not.toContain('accept');
     sent = [];
-    docker.volumes.set('ccrun-run2-data', {});
+    docker.volumes.set('ccrun-run2-1-data', {});
     const s = spec({
       runId: 'run2',
       container: {
         image: `ghcr.io/acme/actor@${DIGEST}`,
-        mounts: [{ type: 'volume', source: 'ccrun-run2-data', target: '/d' }],
+        mounts: [{ type: 'volume', source: 'ccrun-run2-1-data', target: '/d' }],
       },
     });
     rm.onOffer(offer(s));
     await until(() => declined() !== undefined);
     expect(declined()).toBe('volume_exists');
-    expect(docker.volumes.has('ccrun-run2-data')).toBe(true); // never touched
+    expect(docker.volumes.has('ccrun-run2-1-data')).toBe(true); // never touched
   });
 
   it('declines when the slots are taken, and when draining', async () => {
@@ -265,7 +265,7 @@ describe('RunManager: a run', () => {
         container: {
           image: `ghcr.io/acme/actor@${DIGEST}`,
           mounts: [
-            { type: 'volume', source: 'ccrun-run1-abc', target: '/d' },
+            { type: 'volume', source: 'ccrun-run1-1-abc', target: '/d' },
             { type: 'tmpfs', target: '/tmp' },
           ],
         },
@@ -449,7 +449,7 @@ describe('RunManager: a run', () => {
         spec({
           container: {
             image: spec().container.image,
-            mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+            mounts: [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }],
           },
           env: { APIFY_TOKEN: 't', APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv' },
           input: { contentType: 'text/plain', value: 'x' },
@@ -766,7 +766,7 @@ describe('fix round 1: recovery (I9, volumes, logs, waits)', () => {
       spec({
         container: {
           image: `ghcr.io/acme/actor@${DIGEST}`,
-          mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+          mounts: [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }],
         },
       })
     );
@@ -978,7 +978,7 @@ const withVolume = (extra: Partial<JobSpec> = {}) =>
   spec({
     container: {
       image: spec().container.image,
-      mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+      mounts: [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }],
     },
     ...extra,
   });
@@ -1164,7 +1164,7 @@ describe('fix round 3: a revoke while a docker call hangs (P1), starting cleared
     expect(
       [...docker.containers.values()].filter((c) => c.req.labels[LABEL_RUN] === 'run1')
     ).toHaveLength(0);
-    expect(docker.volumes.has('ccrun-run1-data')).toBe(false);
+    expect(docker.volumes.has('ccrun-run1-1-data')).toBe(false);
   });
 
   it('a revoke after a failed start still cleans up (starting is cleared on the fail path)', async () => {
@@ -1262,7 +1262,13 @@ describe('fix round 4: docker errors before the accept, leftover volumes', () =>
       container: {
         image: `ghcr.io/acme/actor@${DIGEST}`,
         networkMode: 'bridge',
-        mounts: [{ type: 'volume', source: 'ccrun-run1-data', target: '/d' }],
+        mounts: [
+          {
+            type: 'volume',
+            source: `ccrun-${over.runId ?? 'run1'}-${over.epoch ?? 1}-data`,
+            target: '/d',
+          },
+        ],
       },
       ...over,
     });
@@ -1315,10 +1321,15 @@ describe('fix round 4: docker errors before the accept, leftover volumes', () =>
   });
 
   it('removes volumes a runner left behind when it stopped before creating the container', async () => {
-    docker.volumes.set('ccrun-run1-data', {
+    // one named as this version names them, one as an older runner did (no epoch in the name)
+    docker.volumes.set('ccrun-run1-1-data', {
       [LABEL_RUNNER]: 'r1',
       [LABEL_RUN]: 'run1',
       [LABEL_EPOCH]: '1',
+    });
+    docker.volumes.set('ccrun-run1-data', {
+      [LABEL_RUNNER]: 'r1',
+      [LABEL_RUN]: 'run1',
     });
     // another runner's volume, and one with no labels: not ours to touch
     docker.volumes.set('ccrun-run7-data', { [LABEL_RUNNER]: 'other' });
@@ -1342,7 +1353,7 @@ describe('fix round 4: docker errors before the accept, leftover volumes', () =>
     rm1.dispose();
     const rm2 = make();
     expect(await rm2.recover()).toBe(1);
-    expect(docker.volumes.has('ccrun-run1-data')).toBe(true);
+    expect(docker.volumes.has('ccrun-run1-1-data')).toBe(true);
     expect(docker.volumes.has('ccrun-run1-old')).toBe(false);
     rm2.dispose();
   });
@@ -1997,5 +2008,68 @@ describe('RunProxies: a local Apify upstream', () => {
     await open(proxies({ hostname: '127.0.0.1', port: 18000 }), 'd', apify('127.0.0.1', 18000));
     expect(made.map((m) => m.o.apify?.allowLocalUpstream)).toEqual([false, false, false, true]);
     for (const m of made) await m.g.close();
+  });
+});
+
+describe('a new life of a run (resurrect)', () => {
+  const life = (epoch: number) =>
+    spec({
+      epoch,
+      container: {
+        image: `ghcr.io/acme/actor@${DIGEST}`,
+        mounts: [{ type: 'volume', source: `ccrun-run1-${epoch}-data`, target: '/d' }],
+      },
+    });
+
+  it('declines the next epoch busy until the first life is acked and cleaned up, then accepts it', async () => {
+    const rm = make();
+    await startRun(rm, life(1));
+    docker.finish(docker.first, 0);
+    await until(() => statuses().includes('SUCCEEDED'));
+    // finished, but the API has not acknowledged the final status yet
+    sent = [];
+    rm.onOffer(offer(life(3)));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('busy');
+    expect(types()).not.toContain('accept');
+
+    rm.onAck('run1', 2);
+    await until(() => rm.leases().length === 0 && docker.volumes.size === 0);
+    sent = [];
+    rm.onOffer(offer(life(3)));
+    await until(() => types().includes('accept'));
+    expect(sent.find((m) => m.type === 'accept')).toMatchObject({ runId: 'run1', epoch: 3 });
+    expect(declined()).toBeUndefined();
+    // the second life's volume carries its own epoch (made once the API acks the RUNNING status)
+    rm.onAck('run1', 1);
+    await until(() => docker.volumes.size > 0);
+    expect([...docker.volumes.keys()]).toEqual(['ccrun-run1-3-data']);
+  });
+
+  it('refuses a volume named for another epoch of the same run', async () => {
+    const rm = make();
+    const s = life(2);
+    s.container.mounts = [{ type: 'volume', source: 'ccrun-run1-1-data', target: '/d' }];
+    rm.onOffer(offer(s));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('refused');
+  });
+
+  it('leaves a leftover volume of an earlier life untouched', async () => {
+    docker.volumes.set('ccrun-run1-1-data', {});
+    const rm = make();
+    rm.onOffer(offer(life(2)));
+    await until(() => types().includes('accept'));
+    expect(declined()).toBeUndefined();
+    expect(docker.volumes.has('ccrun-run1-1-data')).toBe(true); // not ours to touch
+  });
+
+  it('declines a volume of this very epoch that already exists', async () => {
+    docker.volumes.set('ccrun-run1-2-data', {});
+    const rm = make();
+    rm.onOffer(offer(life(2)));
+    await until(() => declined() !== undefined);
+    expect(declined()).toBe('volume_exists');
+    expect(types()).not.toContain('accept');
   });
 });
