@@ -86,6 +86,8 @@ export const LABEL_EPOCH = 'crawlee-cloud.epoch';
 /** On the container a metamorph started: its number, so a runner restart still knows the last one applied. */
 export const LABEL_METAMORPH = 'crawlee-cloud.metamorph-n';
 export const LABEL_MEMORY = 'crawlee-cloud.memory-mb';
+/** On the container a metamorph started with its own input: the key of that record, for a runner restart. */
+export const LABEL_INPUT_KEY = 'crawlee-cloud.input-key';
 
 /** The API's frame limit is 80 KB: stay clear of it, and of the 64 KB batch limit. */
 const MAX_FRAME_BYTES = 60_000;
@@ -155,6 +157,10 @@ interface Run {
   finishing: boolean;
   /** A reboot restarted the container at this time (unix seconds): its logs are followed from then on. */
   followSince: number | null;
+  /** The key-value record the current container was given as its input (`INPUT` unless a metamorph named another). */
+  inputKey: string;
+  /** True while the current container is joined to the run's proxy network (a container with no network is not). */
+  onNetwork: boolean;
 }
 
 export class RunManager {
@@ -393,6 +399,8 @@ export class RunManager {
       watching: false,
       finishing: false,
       followSince: null,
+      inputKey: 'INPUT',
+      onNetwork: false,
     };
     this.runs.set(runId, run);
     this.ensureWatchdog();
@@ -562,6 +570,8 @@ export class RunManager {
         watching: false,
         finishing: false,
         followSince: null,
+        inputKey: c.labels[LABEL_INPUT_KEY] || 'INPUT',
+        onNetwork: false,
       };
       this.runs.set(runId, run);
       this.ensureWatchdog();
@@ -610,6 +620,7 @@ export class RunManager {
             await run.proxy.gateway.close().catch(() => {});
             return;
           }
+          run.onNetwork = true;
           this.log(`run ${runId}: proxy gateway restored`);
         }
         await this.supervise(run, c, true);
@@ -796,6 +807,7 @@ export class RunManager {
       if (await gone()) return;
       if (px) {
         await this.proxies.attach(px, run.containerId);
+        run.onNetwork = true;
         if (await gone()) return;
       }
       await this.docker.startContainer(run.containerId);
@@ -1088,10 +1100,15 @@ export class RunManager {
     }
   }
 
-  /** True when the container has already ended by itself (not stopped by us): a transform must not revive it. */
-  private async endedByItself(run: Run, cid: string): Promise<ContainerInfo | 'ended' | null> {
-    const info = await this.docker.inspectContainer(cid).catch(() => null);
-    if (info && info.started && !info.running && !run.stopReason) return 'ended';
+  /**
+   * `ended` when the container has already ended by itself (not stopped by us): a transform must not revive it.
+   * `unknown` when Docker could not say, even on a second try: the transform is then refused, never treated as running.
+   */
+  private async endedByItself(run: Run, cid: string): Promise<ContainerInfo | 'ended' | 'unknown'> {
+    let info = await this.docker.inspectContainer(cid).catch(() => null);
+    if (!info) info = await this.docker.inspectContainer(cid).catch(() => null);
+    if (!info) return 'unknown';
+    if (info.started && !info.running && !run.stopReason) return 'ended';
     return info;
   }
 
@@ -1099,6 +1116,10 @@ export class RunManager {
     const cid = run.containerId as string;
     const before = await this.endedByItself(run, cid);
     if (before === 'ended') return 'skipped';
+    if (before === 'unknown') {
+      this.log(`run ${run.runId}: reboot not carried out: the container's state is unknown`);
+      return 'skipped';
+    }
     if (await this.transformGone(run)) return 'ended';
     await this.stopOrKill(cid);
     if (await this.transformGone(run)) return 'ended';
@@ -1106,7 +1127,7 @@ export class RunManager {
       // the same container: its volumes, env, labels and name are kept
       run.followSince = Math.floor((this.deps.now ?? Date.now)() / 1000);
       await this.docker.startContainer(cid);
-      if (run.proxy && !run.revoked) await this.proxies.pin(run.proxy, cid);
+      if (run.proxy && run.onNetwork && !run.revoked) await this.proxies.pin(run.proxy, cid);
     } catch (e) {
       if (await this.transformGone(run)) return 'ended';
       await this.finishFailed(
@@ -1147,6 +1168,8 @@ export class RunManager {
     };
     // 1. open and check, before anything is touched. The same checks as an offer.
     if (!sealed) return refuse('bad_request');
+    // a run found again without its memory label cannot say what the new container may use
+    if (!(run.memoryMb > 0)) return refuse('spec_memory_unknown');
     const key = this.cfg.jobSpecSigningKey ?? this.id.jobSpecSigningKey;
     if (!key) return refuse('no_signing_key');
     let spec: JobSpec;
@@ -1236,9 +1259,20 @@ export class RunManager {
     for (const v of fresh)
       if (await this.docker.volumeExists(v).catch(() => true)) return refuse('volume_exists');
     if (await this.transformGone(run)) return 'ended';
-    if ((await this.endedByItself(run, old)) === 'ended') return 'skipped';
+    const state = await this.endedByItself(run, old);
+    if (state === 'ended') return 'skipped';
+    if (state === 'unknown') {
+      this.log(`run ${runId}: metamorph ${n} not carried out: the container's state is unknown`);
+      return 'skipped';
+    }
     try {
       await this.stopOrKill(old);
+      // the old container goes at once: a crash after this can no longer leave a stopped one for `recover` to report
+      // as finished while the metamorph was half done
+      await this.docker.removeContainer(old).catch((e: unknown) => {
+        this.log(`run ${runId}: could not remove the container: ${String(e)}`);
+      });
+      run.containerId = null;
       if (await this.transformGone(run)) return 'ended';
       for (const v of fresh) {
         run.volumes.push(v);
@@ -1247,25 +1281,38 @@ export class RunManager {
       const inputKey = `INPUT-METAMORPH-${n}`;
       if (spec.input) await this.putInput(spec, inputKey);
       if (await this.transformGone(run)) return 'ended';
-      await this.docker.removeContainer(old).catch((e: unknown) => {
-        this.log(`run ${runId}: could not remove the container: ${String(e)}`);
-      });
-      run.containerId = null;
+      if (spec.input) run.inputKey = inputKey;
       const px = noNet ? null : run.proxy;
+      run.onNetwork = false;
+      const env: Record<string, string> = {
+        ...spec.env,
+        // the run's own memory and deadline, whatever the spec says
+        ACTOR_MEMORY_MBYTES: String(run.memoryMb),
+        APIFY_MEMORY_MBYTES: String(run.memoryMb),
+        // a spec with no input keeps the record the container was given before
+        ...(run.inputKey !== 'INPUT'
+          ? { APIFY_INPUT_KEY: run.inputKey, ACTOR_INPUT_KEY: run.inputKey }
+          : {}),
+        // the runner's own APIFY_PROXY_* win over the spec's
+        ...(px ? px.env : {}),
+      };
+      if (run.deadline) {
+        env.ACTOR_TIMEOUT_AT = new Date(run.deadline).toISOString();
+        env.APIFY_TIMEOUT_AT = env.ACTOR_TIMEOUT_AT;
+      } else {
+        delete env.ACTOR_TIMEOUT_AT;
+        delete env.APIFY_TIMEOUT_AT;
+      }
       const req: ContainerRequest = {
         name: `ccrun-${runId}-${epoch}`,
         image,
-        env: {
-          ...spec.env,
-          ...(spec.input ? { APIFY_INPUT_KEY: inputKey, ACTOR_INPUT_KEY: inputKey } : {}),
-          // the runner's own APIFY_PROXY_* win over the spec's
-          ...(px ? px.env : {}),
-        },
+        env,
         labels: {
           ...this.labels(run),
           [LABEL_METAMORPH]: String(n),
           ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
           ...(px ? { [LABEL_PROXY]: px.mode } : {}),
+          ...(run.inputKey !== 'INPUT' ? { [LABEL_INPUT_KEY]: run.inputKey } : {}),
         },
         // the run's memory is kept (it is what the slot was reserved for), and so is its timeout
         memoryMb: run.memoryMb,
@@ -1281,6 +1328,7 @@ export class RunManager {
       if (await this.transformGone(run)) return 'ended';
       if (px) {
         await this.proxies.attach(px, run.containerId);
+        run.onNetwork = true;
         if (await this.transformGone(run)) return 'ended';
       }
       await this.docker.startContainer(run.containerId);

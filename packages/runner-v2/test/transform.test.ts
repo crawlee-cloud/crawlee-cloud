@@ -7,6 +7,7 @@ import { JobSpecError, openJobSpec, type JobSpec } from '../src/jobSpec.js';
 import {
   LABEL_DEADLINE,
   LABEL_EPOCH,
+  LABEL_INPUT_KEY,
   LABEL_METAMORPH,
   LABEL_RUN,
   LABEL_RUNNER,
@@ -110,6 +111,10 @@ class GatedDocker extends FakeDocker {
     this.afterStart?.(cid);
   }
   async inspectContainer(cid: string) {
+    if (this.failInspects > 0) {
+      this.failInspects -= 1;
+      throw new Error('daemon down');
+    }
     if (this.failNextInspect) {
       this.failNextInspect = false;
       throw new Error('daemon hiccup');
@@ -123,6 +128,7 @@ class GatedDocker extends FakeDocker {
   holdWaitOnce: Promise<void> | null = null;
   holdLogsOnce: Promise<void> | null = null;
   failNextInspect = false;
+  failInspects = 0;
   async waitContainer(cid: string): Promise<number> {
     const code = await super.waitContainer(cid);
     const h = this.holdWaitOnce;
@@ -413,7 +419,11 @@ describe('metamorph', () => {
     expect(fresh.running).toBe(true);
     expect(fresh.req.image).toBe(`ghcr.io/acme/other@${DIGEST2}`);
     expect(fresh.req.mounts).toEqual(oldReq.mounts);
-    expect(fresh.req.labels).toEqual({ ...oldReq.labels, [LABEL_METAMORPH]: '1' });
+    expect(fresh.req.labels).toEqual({
+      ...oldReq.labels,
+      [LABEL_METAMORPH]: '1',
+      [LABEL_INPUT_KEY]: 'INPUT-METAMORPH-1',
+    });
     expect(fresh.req.memoryMb).toBe(oldReq.memoryMb);
     expect(fresh.req.env.APIFY_INPUT_KEY).toBe('INPUT-METAMORPH-1');
     expect(fresh.req.env.ACTOR_INPUT_KEY).toBe('INPUT-METAMORPH-1');
@@ -822,5 +832,205 @@ describe('a request right after a transition (fix round 2)', () => {
     await until(() => answers('runner.rebooted').length === 2);
     expect(statuses()).not.toContain('SUCCEEDED');
     expect(calls('startContainer')).toHaveLength(3);
+  });
+});
+
+describe('review findings (fix round 3)', () => {
+  let made: Array<ProxyGateway>;
+  const makeP = () =>
+    new RunManager(cfg(), id, docker, (m) => sent.push(m), {
+      log: () => {},
+      timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+      fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+      proxyGateway: (o: GatewayOptions) => {
+        const g = new ProxyGateway({ ...o, host: '127.0.0.1' });
+        made.push(g);
+        return g;
+      },
+      inContainer: () => false,
+    });
+  beforeEach(() => {
+    made = [];
+  });
+  afterEach(() => {
+    for (const g of made) void g.close().catch(() => {});
+  });
+  const noNetwork = () =>
+    next({
+      container: {
+        image: `ghcr.io/acme/other@${DIGEST2}`,
+        networkMode: 'none',
+        mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+      },
+    });
+
+  it('I1: a reboot after a metamorph to a container with no network does not pin the gateway', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    rm.onMetamorph(metamorph(noNetwork()));
+    await until(() => answers('runner.metamorphed').length === 1);
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+    expect(statuses()).not.toContain('FAILED');
+    expect(calls('startContainer')).toHaveLength(3);
+  });
+
+  it('I1: a reboot of a container on the run network still pins the gateway', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    const pins: string[][] = [];
+    const orig = made[0].setAllowedClients.bind(made[0]);
+    made[0].setAllowedClients = (ips: string[]) => {
+      pins.push(ips);
+      return orig(ips);
+    };
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+    expect(pins.at(-1)).toHaveLength(1);
+  });
+
+  it('I2: a reboot whose inspect keeps failing is not carried out, and the container is left alone', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.failInspects = 2;
+    rm.onReboot(reboot(1));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(calls('stopContainer')).toHaveLength(0);
+    expect(answers('runner.rebooted')).toHaveLength(0);
+    expect(statuses()).toEqual(['RUNNING']);
+  });
+
+  it('I2: a metamorph whose inspect keeps failing is not carried out, and nothing is stopped or created', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.failInspects = 2;
+    rm.onMetamorph(metamorph(next()));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(calls('stopContainer')).toHaveLength(0);
+    expect(calls('createContainer')).toHaveLength(1);
+    expect(answers('runner.metamorphed')).toHaveLength(0);
+    expect(statuses()).toEqual(['RUNNING']);
+  });
+
+  it('I2: one failed inspect is retried', async () => {
+    const rm = make();
+    await startRun(rm);
+    docker.failInspects = 1;
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+  });
+
+  describe('recovered run', () => {
+    const base = { [LABEL_RUNNER]: 'r1', [LABEL_RUN]: 'run1', [LABEL_EPOCH]: '1' };
+    async function crashed(extra: Record<string, string>) {
+      await docker.createVolume(VOL, base);
+      const cid = await docker.createContainer({
+        name: 'ccrun-run1-1',
+        image: `ghcr.io/acme/actor@${DIGEST}`,
+        env: {},
+        labels: { ...base, ...extra },
+        memoryMb: 512,
+        pidsLimit: 1,
+        mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+      });
+      await docker.startContainer(cid);
+      return cid;
+    }
+
+    it('I3: a metamorph of a run recovered without its memory label is refused before anything is stopped', async () => {
+      await crashed({});
+      const rm = make();
+      await rm.recover();
+      const before = docker.calls.length;
+      rm.onMetamorph(metamorph(next()));
+      await until(() => statuses().includes('FAILED'));
+      expect(String(sent.filter((m) => m.status === 'FAILED')[0].statusMessage)).toMatch(
+        /spec_memory_unknown/
+      );
+      const after = docker.calls.slice(before);
+      expect(after.some((x) => x.startsWith('stopContainer'))).toBe(false);
+      expect(after.some((x) => x.startsWith('createContainer'))).toBe(false);
+      expect(answers('runner.metamorphed')).toHaveLength(0);
+    });
+
+    it('I5: a metamorph without input after a recovery keeps the input key of the container before the crash', async () => {
+      await crashed({
+        'crawlee-cloud.memory-mb': '512',
+        [LABEL_METAMORPH]: '1',
+        [LABEL_INPUT_KEY]: 'INPUT-METAMORPH-1',
+      });
+      const rm = make();
+      await rm.recover();
+      rm.onMetamorph(metamorph(next({ input: null }, 2), 2));
+      await until(() => answers('runner.metamorphed').length === 1);
+      const fresh = [...docker.containers.values()][0]!;
+      expect(fresh.req.env.APIFY_INPUT_KEY).toBe('INPUT-METAMORPH-1');
+      expect(fresh.req.env.ACTOR_INPUT_KEY).toBe('INPUT-METAMORPH-1');
+      expect(fresh.req.labels[LABEL_INPUT_KEY]).toBe('INPUT-METAMORPH-1');
+    });
+  });
+
+  it('I4: the old container is removed as soon as it is stopped, so a crash before the input is stored leaves none', async () => {
+    const g = gate();
+    const rm = new RunManager(cfg(), id, docker, (m) => sent.push(m), {
+      log: () => {},
+      timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+      fetch: () => g.p.then(() => new Response(null, { status: 200 })),
+    });
+    await startRun(rm);
+    const old = docker.first;
+    rm.onMetamorph(metamorph(next()));
+    await until(() => calls('stopContainer').length === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    // the input is still being stored (the crash happens here)
+    expect(docker.containers.has(old)).toBe(false);
+    const rm2 = make();
+    expect(await rm2.recover()).toBe(0);
+    g.open();
+  });
+
+  it('I5: a metamorph without input after one with input keeps the key of that input', async () => {
+    const rm = make();
+    await startRun(rm);
+    rm.onMetamorph(metamorph(next({}, 1), 1));
+    await until(() => answers('runner.metamorphed').length === 1);
+    rm.onMetamorph(metamorph(next({ input: null }, 2), 2));
+    await until(() => answers('runner.metamorphed').length === 2);
+    const fresh = [...docker.containers.values()][0]!;
+    expect(fresh.req.env.APIFY_INPUT_KEY).toBe('INPUT-METAMORPH-1');
+    expect(fresh.req.env.ACTOR_INPUT_KEY).toBe('INPUT-METAMORPH-1');
+    expect(fresh.req.labels[LABEL_INPUT_KEY]).toBe('INPUT-METAMORPH-1');
+  });
+
+  const stale = {
+    APIFY_TOKEN: 'tok',
+    APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+    ACTOR_MEMORY_MBYTES: '9999',
+    APIFY_MEMORY_MBYTES: '9999',
+    ACTOR_TIMEOUT_AT: '2000-01-01T00:00:00.000Z',
+  };
+
+  it("I6: the new container's memory and deadline are the run's, whatever the spec's env says", async () => {
+    const rm = make();
+    await startRun(rm, spec({ timeoutSecs: 1000, env: stale }));
+    rm.onMetamorph(metamorph(next({ env: stale })));
+    await until(() => answers('runner.metamorphed').length === 1);
+    const fresh = [...docker.containers.values()][0]!;
+    expect(fresh.req.env.ACTOR_MEMORY_MBYTES).toBe('512');
+    expect(fresh.req.env.APIFY_MEMORY_MBYTES).toBe('512');
+    expect(fresh.req.env.ACTOR_TIMEOUT_AT).toBe(
+      new Date(Number(fresh.req.labels[LABEL_DEADLINE])).toISOString()
+    );
+  });
+
+  it('I6: a run with no timeout gets no deadline in the new env', async () => {
+    const rm = make();
+    await startRun(rm);
+    rm.onMetamorph(
+      metamorph(next({ env: { ...stale, ACTOR_TIMEOUT_AT: '2000-01-01T00:00:00.000Z' } }))
+    );
+    await until(() => answers('runner.metamorphed').length === 1);
+    const fresh = [...docker.containers.values()][0]!;
+    expect(fresh.req.env.ACTOR_TIMEOUT_AT).toBeUndefined();
   });
 });
