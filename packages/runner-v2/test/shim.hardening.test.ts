@@ -264,7 +264,7 @@ describe('shim: limits', () => {
     });
     expect(closed).toBe(true);
     expect(a.seen).toEqual([]);
-    expect(out === '' || status(out) === 408).toBe(true);
+    expect(status(out)).toBe(408);
   });
 
   it('decoded brotli bytes are capped: 413 and the upstream request is aborted', async () => {
@@ -280,6 +280,59 @@ describe('shim: limits', () => {
     await new Promise((x) => setTimeout(x, 200));
     expect(a.seen.every((s) => s.body.length <= (1 << 20) + 65536)).toBe(true);
     expect(a.seen).toEqual([]);
+  });
+});
+
+describe('shim: a cap hit while the body still streams', () => {
+  it('answers 413 to a client that keeps sending, and never calls the API', async () => {
+    const a = await api();
+    const { port } = await shim(a, { maxDecodedBytes: 1 << 20 });
+    const bomb = brotliCompressSync(Buffer.alloc(8 << 20));
+    for (let round = 0; round < 3; round++) {
+      const c = net.connect(port, '127.0.0.1');
+      socks.push(c);
+      let out = '';
+      c.on('data', (d: Buffer) => (out += d.toString()));
+      c.on('error', () => undefined);
+      c.write(
+        'POST /v2/a?token=T HTTP/1.1\r\nHost: x\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n'
+      );
+      c.write(`${bomb.length.toString(16)}\r\n`);
+      c.write(bomb);
+      c.write('\r\n');
+      // the body never ends: more chunks keep coming
+      const iv = setInterval(() => {
+        if (!c.destroyed) c.write(`10000\r\n${'x'.repeat(65536)}\r\n`);
+      }, 2);
+      await new Promise((r) => setTimeout(r, 600));
+      clearInterval(iv);
+      c.destroy();
+      expect(status(out), `round ${round}`).toBe(413);
+    }
+    expect(a.seen).toEqual([]);
+  });
+});
+
+describe('shim: lifecycle', () => {
+  it('close() while start() is pending leaves no listener', async () => {
+    const a = await api();
+    const s = new ApiShim({ host: '127.0.0.1', upstream: a.url });
+    shims.push(s);
+    const started = s.start();
+    const closed = s.close();
+    await started.catch(() => undefined);
+    await closed;
+    const port = s.address?.port ?? 0;
+    expect(port).toBeGreaterThan(0);
+    const refused = await new Promise<boolean>((res) => {
+      const c = net.connect(port, '127.0.0.1');
+      c.on('connect', () => {
+        c.destroy();
+        res(false);
+      });
+      c.on('error', () => res(true));
+    });
+    expect(refused).toBe(true);
   });
 });
 
@@ -516,5 +569,44 @@ describe('shim: fix round', () => {
     );
     expect(status(ok)).toBe(200);
     expect(a.seen.map((x) => x.url)).toEqual(['/v2/key-value-stores/x/records/a%20b']);
+  });
+
+  it('forwards an encoded separator inside a record key exactly as received', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    const g = await raw(
+      port,
+      'GET /v2/key-value-stores/s/records/a%2Fb?token=T HTTP/1.1\r\nHost: x\r\n\r\n'
+    );
+    expect(status(g)).toBe(200);
+    const p = await raw(
+      port,
+      'PUT /v2/key-value-stores/s/records/a%5Cb%2fc HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi'
+    );
+    expect(status(p)).toBe(200);
+    expect(a.seen.map((x) => `${x.method} ${x.url}`)).toEqual([
+      'GET /v2/key-value-stores/s/records/a%2Fb?token=T',
+      'PUT /v2/key-value-stores/s/records/a%5Cb%2fc',
+    ]);
+  });
+
+  it('still refuses encoded separators outside the key, and dot or NUL keys', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    for (const t of [
+      '/v2/key-value-stores/s/records/%2E%2E',
+      '/v2/key-value-stores/s/records/%2e',
+      '/v2/key-value-stores/s/records/a%00b',
+      '/v2/key-value-stores/s/records/%2F..%2F',
+      '/v2/key-value-stores/s/records/a%2Fb/extra',
+      '/v2/key-value-stores/s%2Fx/records/a',
+      '/v2/%2F..',
+      '/v2/datasets/a%2Fb/items',
+      '/v2/datasets/a%5cb/items',
+    ]) {
+      const out = await raw(port, `GET ${t} HTTP/1.1\r\nHost: x\r\n\r\n`);
+      expect(status(out), t).toBe(400);
+    }
+    expect(a.seen).toEqual([]);
   });
 });

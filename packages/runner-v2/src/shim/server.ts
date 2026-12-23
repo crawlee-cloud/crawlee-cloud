@@ -68,6 +68,7 @@ export class ApiShim {
   private allowed: Set<string> | null = null;
   private allowedNet: { list: net.BlockList; except: Set<string> } | null = null;
   private closed = false;
+  private starting: Promise<void> | null = null;
   private addr: { host: string; port: number } | null = null;
   /** The shim's own connections to the API: no other run's request can ride on them. */
   private readonly agent: http.Agent;
@@ -117,13 +118,15 @@ export class ApiShim {
   }
 
   async start(): Promise<{ host: string; port: number }> {
-    await new Promise<void>((resolve, reject) => {
+    const listening = new Promise<void>((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen({ host: this.o.host, port: this.o.port ?? 0, exclusive: true }, () => {
         this.server.off('error', reject);
         resolve();
       });
     });
+    this.starting = listening;
+    await listening;
     const a = this.server.address() as net.AddressInfo;
     this.addr = { host: a.address, port: a.port };
     return this.addr;
@@ -168,6 +171,8 @@ export class ApiShim {
     for (const s of this.sockets) s.destroy();
     this.sockets.clear();
     this.agent.destroy();
+    // a start() still pending would otherwise leave its listener behind
+    await this.starting?.catch(() => undefined);
     await new Promise<void>((r) => (this.server.listening ? this.server.close(() => r()) : r()));
     const s = this.stats;
     this.o.log?.(`API shim closed: requests=${s.requests} dropped=${s.dropped} failed=${s.failed}`);
@@ -187,8 +192,18 @@ export class ApiShim {
         parsed = null;
       }
     }
-    // an encoded separator could be decoded and normalised by an origin or CDN further on, leaving /v2/
-    if (parsed && /%(2f|5c)/i.test(raw.split('?')[0] ?? '')) parsed = null;
+    // an encoded separator could be decoded and normalised by an origin or CDN further on, leaving /v2/. The one
+    // place it is allowed is the final key segment of a record URL (keys such as `a/b` are legal), and that path
+    // is forwarded exactly as received.
+    const rawPath = raw.split('?')[0] ?? '';
+    let rawTarget: string | undefined;
+    if (parsed) {
+      const rec = RECORD_PATH.exec(rawPath);
+      if (rec) {
+        if (!safeKeySegment(rec[2] ?? '') || /%(2f|5c)/i.test(rec[1] ?? '')) parsed = null;
+        else if (/%(2f|5c)/i.test(rec[2] ?? '')) rawTarget = rawPath;
+      } else if (/%(2f|5c)/i.test(rawPath)) parsed = null;
+    }
     if (!parsed) {
       res.statusCode = 400;
       res.setHeader('content-type', 'application/json');
@@ -206,7 +221,7 @@ export class ApiShim {
       req.resume();
       return;
     }
-    const target = `${parsed.pathname}${parsed.search}`;
+    const target = `${rawTarget ?? parsed.pathname}${parsed.search}`;
     for (const i of this.o.interceptors ?? []) {
       const answer = await i.beforeForward({
         method: req.method ?? 'GET',
@@ -255,6 +270,20 @@ async function sendResponse(res: http.ServerResponse, r: Response): Promise<void
     if (!res.write(value)) await new Promise((ok) => res.once('drain', ok));
   }
   res.end();
+}
+
+/** `/v2/key-value-stores/<id>/records/<key>`: group 1 is the store id, group 2 the key segment, both still encoded. */
+const RECORD_PATH = /^\/v2\/key-value-stores\/([^/]+)\/records\/([^/]+)$/;
+
+/** A key segment that decodes to, or holds between separators, a dot segment, or holds a NUL (or is not valid percent-encoding) is refused. */
+function safeKeySegment(seg: string): boolean {
+  let d: string;
+  try {
+    d = decodeURIComponent(seg);
+  } catch {
+    return false;
+  }
+  return !d.includes('\0') && !d.split(/[/\\]/).some((x) => x === '.' || x === '..');
 }
 
 /** A fragment, a backslash, a space or a control character: something two parsers may read differently. */
