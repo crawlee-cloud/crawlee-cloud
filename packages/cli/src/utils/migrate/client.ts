@@ -168,6 +168,7 @@ export class ApifyApiClient {
         clearTimeout(headerTimer);
       }
       if (res.status >= 300 && res.status < 400) {
+        void res.body?.cancel().catch(() => undefined);
         throw new MigrateApiError(
           `${displayUrl(this.baseUrl)} redirected to another location; update the URL`,
           res.status

@@ -342,7 +342,9 @@ export async function copy(
         if (d.options) body.options = d.options;
         if (input !== undefined) body.input = input;
         const { adopted } = await create('/v2/actor-tasks', body, item.key, async () =>
-          (await findIn('/v2/actor-tasks', (o) => o.name === item.key)) ? item.key : undefined
+          (await findIn('/v2/actor-tasks', (o) => o.name === item.key && o.actId === body.actId))
+            ? item.key
+            : undefined
         );
         await done('tasks', item.key);
         record('tasks', item.label, 'created', adoptedNote(adopted));
@@ -450,7 +452,6 @@ export async function copy(
         return;
       }
       let id = owned('datasets', name);
-      const fresh = id === undefined;
       if (id === undefined) {
         if (item.conflict) {
           record('datasets', name, 'skipped', CONFLICT_NOTE);
@@ -468,26 +469,33 @@ export async function copy(
         return;
       }
       const targetId = id;
+      const targetPath = `/v2/datasets/${enc(targetId)}`;
+      /** The target index the next POST will be reserved at: its itemCount. */
+      const countOnTarget = async (): Promise<number> => {
+        const n = numberOf((await lookup(targetPath))?.itemCount);
+        if (n === undefined) {
+          throw new MigrateApiError(`dataset "${name}": cannot read the target's item count`);
+        }
+        return n;
+      };
       /**
-       * Delivered means readable: the target holds `len` items at [start, start+len).
-       * itemCount is no proof (the core raises it before the items are stored).
+       * How many items are readable at [start, start+len) on the target. itemCount is
+       * no proof of delivery: the core raises it before the items are stored, and a
+       * failed POST still moves it, so only items that can be read count.
        */
-      const holds = async (start: number, len: number): Promise<boolean> => {
+      const readable = async (start: number, len: number): Promise<number> => {
         try {
           const got = await target.get(
-            `/v2/datasets/${enc(targetId)}/items?offset=${start}&limit=${len}&format=json`
+            `${targetPath}/items?offset=${start}&limit=${len}&format=json`
           );
-          return Array.isArray(got) && got.length === len;
+          return Array.isArray(got) ? Math.min(got.length, len) : 0;
         } catch (err) {
-          if (err instanceof MigrateApiError) return false;
+          if (err instanceof MigrateApiError && err.status === 404) return 0;
           throw err;
         }
       };
       const total = numberOf(data(await source.get(`/v2/datasets/${enc(item.id)}`)).itemCount);
       let offset = has(store.state.datasetOffsets, name) ? store.state.datasetOffsets[name]! : 0;
-      // The first page of a resumed run may already be on the target (a crash can
-      // fall between a page landing and the state write): read it back first.
-      let resumed = offset > 0 || !fresh;
       let last = '';
       let pushed = 0;
       for (let pages = 0; ; pages += 1) {
@@ -516,25 +524,61 @@ export async function copy(
         last = text;
         const pageStart = offset;
         const len = items.length;
-        const send = () =>
-          target.post(`/v2/datasets/${enc(targetId)}/items`, items, () => holds(pageStart, len));
-        if (resumed && (await holds(pageStart, len))) {
-          // already delivered by an earlier run
-        } else {
+        // The in-flight record (written before each POST) says where the page was
+        // reserved on the target; the target index is not the source offset.
+        const rec = store.state.datasetInflight[name];
+        const same = rec !== undefined && rec.offset === pageStart;
+        let skip = same ? Math.min(rec.skip, len) : 0;
+        let base: number | undefined = same ? rec.base : undefined;
+        let uncertain = base !== undefined;
+        const remember = async () => {
+          store.state.datasetInflight[name] = { offset: pageStart, base: base!, skip };
+          await store.save();
+        };
+        let attempts = 0;
+        while (skip < len) {
+          if (base === undefined) {
+            base = await countOnTarget();
+            await remember();
+          }
+          const rem = (items as unknown[]).slice(skip);
+          if (uncertain) {
+            // A previous attempt may have landed in whole or in part: read it back.
+            uncertain = false;
+            const k = await readable(base, rem.length);
+            skip += k;
+            // The reservation at the old base is spent: take a fresh one.
+            base = skip < len ? await countOnTarget() : base;
+            await remember();
+            continue;
+          }
           try {
-            await send();
+            await target.post(`${targetPath}/items`, rem, async () => {
+              const k = await readable(base!, rem.length);
+              if (k === rem.length) return true;
+              if (k > 0) throw new PartialPage(k);
+              // Nothing stored, but the failed attempt moved the count: re-base.
+              base = await countOnTarget();
+              await remember();
+              return false;
+            });
+            skip = len;
           } catch (err) {
-            // A timeout or 5xx can arrive after the page landed: read it back, and
-            // send it again only when it is not there.
+            if (err instanceof PartialPage) {
+              skip += err.stored;
+              base = undefined;
+              continue;
+            }
+            // A timeout or 5xx can arrive after (part of) the page landed.
             const unsure =
               err instanceof MigrateApiError && (err.status === undefined || err.status >= 500);
-            if (!unsure) throw err;
-            if (!(await holds(pageStart, len))) await send();
+            if (!unsure || (attempts += 1) > 1) throw err;
+            uncertain = true;
           }
         }
-        resumed = false;
-        offset += items.length;
-        pushed += items.length;
+        delete store.state.datasetInflight[name];
+        offset += len;
+        pushed += len;
         store.state.datasetOffsets[name] = offset;
         await store.save();
         log(`[datasets] ${name}: ${offset}${total !== undefined ? `/${total}` : ''} items`);
@@ -614,4 +658,11 @@ export async function copy(
 
 function numberOf(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+/** A retry check found only the first `stored` items of a page on the target. */
+class PartialPage extends Error {
+  constructor(readonly stored: number) {
+    super('partial page');
+  }
 }

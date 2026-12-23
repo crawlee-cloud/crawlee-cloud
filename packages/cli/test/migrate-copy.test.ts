@@ -20,8 +20,11 @@ interface Store {
   name?: string;
   items: Obj[];
   records: Map<string, { data: Buffer; type: string }>;
-  /** Items counted by itemCount but not readable (core raises the count before the S3 write). */
-  phantom: number;
+  /**
+   * Index-addressed storage, like the core: a POST reserves [start, start+len) and raises
+   * itemCount first; a failed POST leaves holes. `items` is the stored items in index order.
+   */
+  slots: Array<Obj | undefined>;
 }
 
 interface Seed {
@@ -62,6 +65,8 @@ interface Fake {
   landThen503?: (method: string, path: string) => boolean;
   /** Dataset-items POST: count the items but do not store them, then answer with this status. */
   phantomWrite?: () => number | undefined;
+  /** Dataset-items POST: reserve the indices, store only the first `stored`, answer with `status`. */
+  reservePost?: (len: number) => { status: number; stored: number } | undefined;
   maxRecordsInFlight: number;
   close: () => Promise<void>;
 }
@@ -81,13 +86,13 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
       name: d.name,
       items: [...(d.items ?? [])],
       records: new Map(),
-      phantom: 0,
+      slots: [...(d.items ?? [])],
     })),
     stores: (seed.stores ?? []).map((s) => ({
       id: s.id,
       name: s.name,
       items: [],
-      phantom: 0,
+      slots: [],
       records: new Map(
         Object.entries(s.records ?? {}).map(([k, [data, type]]) => [k, { data, type }])
       ),
@@ -202,7 +207,7 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         if (p === `/v2/${base}` && method === 'POST') {
           const name = u.searchParams.get('name') ?? undefined;
           if (!find(stores, name ?? '')) {
-            stores.push({ id: `n-${name}`, name, items: [], phantom: 0, records: new Map() });
+            stores.push({ id: `n-${name}`, name, items: [], slots: [], records: new Map() });
           }
           return json(201, { data: { id: `n-${name}`, name } });
         }
@@ -210,22 +215,30 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         if (!m) continue;
         const s = find(stores, decodeURIComponent(m[1]));
         if (!s) return json(404, { error: 'no store' });
-        if (!m[2]) return json(200, { data: { id: s.id, itemCount: s.items.length + s.phantom } });
+        if (!m[2]) return json(200, { data: { id: s.id, itemCount: s.slots.length } });
         if (m[2] === '/items' && method === 'GET') {
           const offset = Number(u.searchParams.get('offset') ?? 0);
           const limit = Math.min(Number(u.searchParams.get('limit') ?? 1000), seed.maxPage ?? 1e9);
-          return json(200, s.items.slice(offset, offset + limit));
+          return json(
+            200,
+            s.slots.slice(offset, offset + limit).filter((x): x is Obj => x !== undefined)
+          );
         }
         if (m[2] === '/items' && method === 'POST') {
           const b = body() as Obj[];
           f.posted.push({ path: p, body: b });
           const ph = f.phantomWrite?.();
-          if (ph) {
-            s.phantom += b.length;
-            res.writeHead(ph, { 'retry-after': '0' });
+          const rp = f.reservePost?.(b.length) ?? (ph ? { status: ph, stored: 0 } : undefined);
+          if (rp) {
+            const start = s.slots.length;
+            s.slots.length += b.length;
+            for (let i = 0; i < rp.stored; i += 1) s.slots[start + i] = b[i];
+            s.items = s.slots.filter((x): x is Obj => x !== undefined);
+            res.writeHead(rp.status, { 'retry-after': '0' });
             return res.end();
           }
-          s.items.push(...b);
+          s.slots.push(...b);
+          s.items = s.slots.filter((x): x is Obj => x !== undefined);
           const late = f.failAfterWrite?.();
           if (late) {
             res.writeHead(late, { 'retry-after': '0' });
@@ -470,6 +483,7 @@ describe('migrate --yes', () => {
       completed: {},
       created: { 'datasets:ds': 'n-ds' },
       datasetOffsets: { ds: 0 },
+      datasetInflight: { ds: { offset: 0, base: 0, skip: 0 } },
       storeCursors: {},
     });
     expect(
@@ -1052,10 +1066,11 @@ describe('migrate --yes: delivery is read back, not counted (I1)', () => {
     const all = items(20);
     const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
     const tgt = await fake({ datasets: [{ id: 'n-ds', name: 'ds' }] });
-    tgt.datasets[0].phantom = 10; // count says 10, nothing readable
+    tgt.datasets[0].slots.length = 10; // count says 10, nothing readable
     const code = await run(src, tgt, {
       created: { 'datasets:ds': 'n-ds' },
       datasetOffsets: { ds: 0 },
+      datasetInflight: { ds: { offset: 0, base: 0, skip: 0 } },
     });
     expect(code).toBe(0);
     expect(tgt.datasets[0].items).toEqual(all);
@@ -1066,7 +1081,11 @@ describe('migrate --yes: delivery is read back, not counted (I1)', () => {
     const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
     const tgt = await fake({ datasets: [{ id: 'n-ds', name: 'ds', items: all.slice(0, 10) }] });
     expect(
-      await run(src, tgt, { created: { 'datasets:ds': 'n-ds' }, datasetOffsets: { ds: 0 } })
+      await run(src, tgt, {
+        created: { 'datasets:ds': 'n-ds' },
+        datasetOffsets: { ds: 0 },
+        datasetInflight: { ds: { offset: 0, base: 0, skip: 0 } },
+      })
     ).toBe(0);
     expect(tgt.datasets[0].items).toEqual(all);
   });
@@ -1080,6 +1099,77 @@ describe('migrate --yes: delivery is read back, not counted (I1)', () => {
     let p = 0;
     tgt.phantomWrite = () => ((p += 1) === 2 ? 500 : undefined);
     expect(await run(src, tgt)).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+});
+
+describe('migrate --yes: reserved indices and partial pages (D1, D2)', () => {
+  const run = async (src: Fake, tgt: Fake, stateOver?: Record<string, unknown>) => {
+    const { mod, state } = await setup(src.url);
+    if (stateOver) await writeState(state, stateOver, src.url, tgt.url);
+    return mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io);
+  };
+  const itemPosts = (f: Fake) =>
+    f.posted.filter((p) => p.path.endsWith('/items')).map((p) => p.body as Obj[]);
+
+  it('D1: a page that landed in part sends only the rest', async () => {
+    const all = items(10);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }] });
+    const tgt = await fake();
+    let n = 0;
+    tgt.reservePost = () => ((n += 1) === 1 ? { status: 503, stored: 4 } : undefined);
+    expect(await run(src, tgt)).toBe(0);
+    const posts = itemPosts(tgt);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).toEqual(all.slice(4));
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('D2: two consecutive failed pages that reserved indices lose and duplicate nothing', async () => {
+    const all = items(30);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake();
+    let n = 0;
+    tgt.reservePost = () => {
+      n += 1;
+      if (n === 1) return { status: 503, stored: 0 }; // page 1: reserved, nothing stored
+      if (n === 3) return { status: 500, stored: 3 }; // page 2: reserved, part stored
+      return undefined;
+    };
+    expect(await run(src, tgt)).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('D2: a failure on consecutive pages in a row (empty, then partial) keeps order', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake();
+    let n = 0;
+    tgt.reservePost = () => {
+      n += 1;
+      if (n <= 2) return { status: 503, stored: n === 1 ? 0 : 2 };
+      return undefined;
+    };
+    expect(await run(src, tgt)).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('D2: resume uses the recorded target base of the in-flight page', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake({ datasets: [{ id: 'n-ds', name: 'ds', items: all.slice(0, 10) }] });
+    // Page 2 (offset 10) was reserved at target index 12 after a failed attempt at 10..12 left
+    // holes, and 3 of its items landed.
+    const ds = tgt.datasets[0];
+    ds.slots.length = 12;
+    ds.slots.push(...all.slice(10, 13));
+    ds.items = ds.slots.filter((x): x is Obj => x !== undefined);
+    const code = await run(src, tgt, {
+      created: { 'datasets:ds': 'n-ds' },
+      datasetOffsets: { ds: 10 },
+      datasetInflight: { ds: { offset: 10, base: 12, skip: 0 } },
+    });
+    expect(code).toBe(0);
     expect(tgt.datasets[0].items).toEqual(all);
   });
 });
@@ -1149,6 +1239,26 @@ describe('migrate --yes: a create that landed before a 503 is not posted again (
       '/v2/actor-tasks'
     );
     expect(tgt.tasks).toHaveLength(1);
+  });
+  it('tasks: a same-named task of another Actor is not adopted', async () => {
+    const src = await fake({
+      acts: [act],
+      tasks: [{ id: 't1', name: 'daily', actId: 'a1', input: { q: 1 } }],
+    });
+    const tgt = await fake();
+    let hits = 0;
+    tgt.intercept = ({ method, path: p }) => {
+      if (method !== 'POST' || p !== '/v2/actor-tasks' || (hits += 1) !== 1) return undefined;
+      // The create did not land, but another Actor's task of the same name appears meanwhile.
+      tgt.tasks.push({ id: 'other-t', name: 'daily', actId: 'other-actor' });
+      return { status: 503, retryAfter: '0' };
+    };
+    const { mod, state } = await setup(src.url);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    expect(tgt.tasks.filter((x) => x.actId === 'new-scraper')).toHaveLength(1);
+    expect(tgt.tasks).toHaveLength(2);
   });
   it('datasets', async () => {
     const tgt = await landed(

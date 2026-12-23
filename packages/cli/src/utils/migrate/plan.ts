@@ -85,7 +85,7 @@ async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo & { us
     }
     throw err;
   }
-  const meData = ((me as { data?: Obj } | null)?.data ?? {});
+  const meData = (me as { data?: Obj } | null)?.data ?? {};
   const user = str(meData.username);
   const userId = str(meData.id);
   let version: string | undefined;

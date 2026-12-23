@@ -31,8 +31,20 @@ export interface MigrateState {
   created: StateMap<string>;
   /** Items already pushed, per dataset name. */
   datasetOffsets: StateMap<number>;
+  /**
+   * The dataset page being sent: source `offset`, the target item index `base` it was
+   * reserved at (the target's itemCount before the POST) and `skip`, how many leading
+   * items of the page are already delivered. Set before the POST, cleared after.
+   */
+  datasetInflight: StateMap<DatasetInflight>;
   /** Start key of the page being copied, per key-value store name. */
   storeCursors: StateMap<string>;
+}
+
+export interface DatasetInflight {
+  offset: number;
+  base: number;
+  skip: number;
 }
 
 export interface Identity {
@@ -55,6 +67,7 @@ export function emptyState(id: Identity): MigrateState {
     completed: newMap(),
     created: newMap(),
     datasetOffsets: newMap(),
+    datasetInflight: newMap(),
     storeCursors: newMap(),
   };
 }
@@ -123,6 +136,11 @@ export async function loadState(file: string, id: Identity): Promise<MigrateStat
       'datasetOffsets',
       (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0
     ),
+    datasetInflight: readMap<DatasetInflight>(parsed.datasetInflight, 'datasetInflight', (v) => {
+      const o = v as Partial<DatasetInflight> | null;
+      const n = (x: unknown) => typeof x === 'number' && Number.isInteger(x) && x >= 0;
+      return typeof o === 'object' && o !== null && n(o.offset) && n(o.base) && n(o.skip);
+    }),
     storeCursors: readMap<string>(
       parsed.storeCursors,
       'storeCursors',
