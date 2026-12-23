@@ -68,6 +68,7 @@ export const SHAPES: Record<Message['type'], Record<string, Check>> = {
     maxRetriesOnLost: opt(int),
     retryOf: opt(str),
     attempt: opt(int),
+    lineageId: opt(str),
   },
   'api.resurrect_run': {
     runId: str,
@@ -79,6 +80,7 @@ export const SHAPES: Record<Message['type'], Record<string, Check>> = {
     minLife: opt((v) => floor(v) && (v as number) >= 1),
     attempt: opt(int),
     retryOf: opt(str),
+    lineageId: opt(str),
     clearUnrecoverable: opt((v) => typeof v === 'boolean'),
   },
   'api.metamorph': { runId: str },

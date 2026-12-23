@@ -300,6 +300,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           ...(chance(0.2) ? { timeoutMs: pick([null, 10_000]) } : {}),
           ...(chance(0.2) ? { attempt: pick([0, 1, 2]), retryOf: pick(RUNS) } : {}),
           ...(chance(0.4) ? { clearUnrecoverable: chance(0.5) } : {}),
+          ...(chance(0.3) ? { lineageId: pick(RUNS) } : {}),
         };
       case 'abort':
         return { type: 'api.abort', runId };
@@ -511,7 +512,7 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           () => `${where()}: resurrect of ${id} with a live retry ${before.retryRunId}`
         );
         // No other run of its lineage (retryOf up, retryRunId down) may be going or inside a window.
-        const bad = lineageLive(prev, before, now);
+        const bad = lineageLive(prev, before, now) ?? sameLineageLive(prev, before, now);
         check(bad === null, () => `${where()}: resurrect of ${id} with ${bad} live in its lineage`);
         seen.add('resurrect');
       } else if (resurrect && result.rejection !== undefined && TERMINAL.has(before.status)) {
@@ -533,6 +534,22 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       const created =
         !getRun(prev, run.id) && (message as { type?: unknown } | null)?.type === 'api.create_run';
       // A record that comes back after a prune starts its counters afresh (the host keeps its stats).
+      if (
+        !getRun(prev, run.id) &&
+        (message as { type?: unknown; runId?: unknown } | null)?.type === 'api.resurrect_run' &&
+        (message as { runId?: unknown }).runId === run.id
+      ) {
+        // A pruned run came back: nothing in its lineage (by id, default its own) may be live.
+        const lineage = (message as { lineageId?: string }).lineageId ?? run.id;
+        const other = allHeld(prev).find(
+          (r) => r.id !== run.id && rootOf(prev, r) === lineage && isLiveRun(r, now)
+        );
+        check(
+          other === undefined,
+          () =>
+            `${where()}: pruned resurrect of ${run.id} with ${other?.id} live in lineage ${lineage}`
+        );
+      }
       if (!getRun(prev, run.id)) {
         highRestart.delete(run.id);
         highTransform.delete(run.id);
@@ -857,6 +874,34 @@ function liveBelow(state: ProtocolState, run: RunRecord, now: number): string | 
     if (!r) return null;
     if (isLiveRun(r, now)) return r.id;
     next = r.retryRunId;
+  }
+  return null;
+}
+
+/** The lineage a record belongs to, written independently of src: stored id, else the oldest held ancestor. */
+function rootOf(state: ProtocolState, run: RunRecord): string {
+  if (run.lineageId !== undefined) return run.lineageId;
+  let cur = run;
+  const seen = new Set<string>([run.id]);
+  for (let i = 0; i < 64 && cur.retryOf != null; i++) {
+    const parent = getRun(state, cur.retryOf);
+    if (!parent || seen.has(parent.id)) break;
+    if (parent.lineageId !== undefined) return parent.lineageId;
+    seen.add(parent.id);
+    cur = parent;
+  }
+  return cur.id;
+}
+
+function allHeld(state: ProtocolState): RunRecord[] {
+  return Object.values(state.runShards).flatMap((shard) => Object.values(shard ?? {}));
+}
+
+/** Any other held run with the same lineage that is live or unconfirmed, or null. */
+function sameLineageLive(state: ProtocolState, run: RunRecord, now: number): string | null {
+  const root = rootOf(state, run);
+  for (const r of allHeld(state)) {
+    if (r.id !== run.id && rootOf(state, r) === root && isLiveRun(r, now)) return r.id;
   }
   return null;
 }

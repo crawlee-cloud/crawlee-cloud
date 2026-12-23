@@ -618,7 +618,9 @@ function isLive(r: RunRecord): boolean {
 function heldLiveRetry(tx: Tx, run: RunRecord): boolean {
   let next = run.retryRunId;
   const seen = new Set<string>([run.id]);
-  for (let step = 0; next != null && step < CHAIN_CAP && !seen.has(next); step++) {
+  for (let step = 0; next != null && !seen.has(next); step++) {
+    // A chain past the cap can't be shown finished: keep the run.
+    if (step >= CHAIN_CAP) return true;
     seen.add(next);
     const retry = tx.run(next);
     if (!retry) return false;
@@ -626,6 +628,52 @@ function heldLiveRetry(tx: Tx, run: RunRecord): boolean {
     next = retry.retryRunId;
   }
   return false;
+}
+
+/**
+ * The lineage a run belongs to: its stored `lineageId`, else (a record saved
+ * before the field existed) the oldest ancestor the machine holds, else itself.
+ */
+function lineageOf(tx: Tx, run: RunRecord): string {
+  if (run.lineageId !== undefined) return run.lineageId;
+  let oldest = run;
+  const seen = new Set<string>([run.id]);
+  for (let step = 0; step < CHAIN_CAP && oldest.retryOf != null; step++) {
+    const parent = tx.run(oldest.retryOf);
+    if (!parent || seen.has(parent.id)) break;
+    if (parent.lineageId !== undefined) return parent.lineageId;
+    seen.add(parent.id);
+    oldest = parent;
+  }
+  return oldest.id;
+}
+
+/**
+ * Refuse while any other held run of the lineage is going, has a retry to
+ * create, or is inside its window. Independent of retry links, which a
+ * resurrect clears. A live run wins over an open window.
+ */
+function lineageScan(tx: Tx, run: { id: string }, lineage: string): Outcome | null {
+  let unconfirmed: RunRecord | null = null;
+  for (const r of tx.allRuns()) {
+    if (r.id === run.id || lineageOf(tx, r) !== lineage) continue;
+    if (isLive(r)) {
+      return reject(
+        'retry_exists',
+        `run ${run.id} shares a lineage with run ${r.id}, which is not finished or has a retry pending`,
+        { runId: run.id }
+      );
+    }
+    if (unconfirmed === null && windowOpen(tx, r.unconfirmedUntil)) unconfirmed = r;
+  }
+  if (unconfirmed !== null) {
+    return reject(
+      'previous_life_unconfirmed',
+      `run ${unconfirmed.id}, in the lineage of run ${run.id}, was ended without the runner's word; retry after ${unconfirmed.unconfirmedUntil}`,
+      { runId: run.id }
+    );
+  }
+  return null;
 }
 
 interface LineageScan {
@@ -1011,6 +1059,7 @@ function onCreateRun(tx: Tx, m: Extract<Message, { type: 'api.create_run' }>): O
     maxRetriesOnLost: m.maxRetriesOnLost ?? 0,
     attempt: m.attempt ?? 0,
     retryOf: m.retryOf ?? null,
+    lineageId: m.retryOf !== undefined ? lineageOf(tx, tx.run(m.retryOf)!) : (m.lineageId ?? m.runId),
     retryRunId: null,
     retryPending: false,
     offerExpiresAt: null,
@@ -1051,12 +1100,15 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
         `run ${m.runId} is unknown: minEpoch and minLife are required`,
         { runId: m.runId }
       );
+    const lineage = m.lineageId ?? m.runId;
     // Runs the machine still holds may be retries of this one (or of its ancestors).
     const children = tx
       .allRuns()
       .filter((r) => r.retryOf === m.runId)
       .map((r) => r.id);
-    const blocked = lineageBlock(tx, m.runId, m.retryOf, children);
+    const blocked =
+      lineageBlock(tx, m.runId, m.retryOf, children) ??
+      lineageScan(tx, { id: m.runId }, lineage);
     if (blocked) return blocked;
     tx.addRun({
       id: m.runId,
@@ -1074,6 +1126,7 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       maxRetriesOnLost: m.maxRetriesOnLost ?? 0,
       attempt: m.attempt ?? 0,
       retryOf: m.retryOf ?? null,
+      lineageId: lineage,
       retryRunId: null,
       retryPending: false,
       offerExpiresAt: null,
@@ -1108,7 +1161,10 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
       { runId: m.runId }
     );
   }
-  const blocked = lineageBlock(tx, m.runId, current.retryOf, [current.retryRunId]);
+  const lineage = lineageOf(tx, current);
+  const blocked =
+    lineageBlock(tx, m.runId, current.retryOf, [current.retryRunId]) ??
+    lineageScan(tx, current, lineage);
   if (blocked) return blocked;
   if (windowOpen(tx, current.unconfirmedUntil)) {
     return reject(
@@ -1118,6 +1174,7 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
     );
   }
   const run = tx.mutRun(m.runId);
+  run.lineageId = lineage;
   run.unconfirmedUntil = null;
   // Never back: ids and epochs only grow, whatever the host knows.
   run.life = Math.max((run.life ?? 0) + 1, m.minLife ?? 0);

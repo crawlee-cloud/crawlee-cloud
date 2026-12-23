@@ -97,6 +97,13 @@ export interface RunRecord {
   maxRetriesOnLost: number;
   attempt: number;
   retryOf: string | null;
+  /**
+   * The lineage the run belongs to: the first run's id, shared by its retries
+   * and every life. A resurrect is refused while another held run of the
+   * lineage is going or inside its window. Absent in state saved before it
+   * existed: the oldest held ancestor's id then stands in.
+   */
+  lineageId?: string;
   retryRunId: string | null;
   /**
    * Set when grace expiry emitted `create_retry_run`: the only state in which
@@ -252,6 +259,8 @@ export interface CreateRunMessage {
   /** Set when the host creates this run as a retry of a lost run. */
   retryOf?: string;
   attempt?: number;
+  /** A new run starts its own lineage (default: its id); a retry takes its original's. The host may name one for a run it recreates. */
+  lineageId?: string;
 }
 
 /**
@@ -267,7 +276,7 @@ export interface CreateRunMessage {
  * without the runner's word and neither the runner has been fenced since nor
  * `leaseEnd + max(lostGraceMs, runnerLeaseGraceMs) + stopTimeoutMs` has passed (a kill extends it) (`previous_life_unconfirmed`; retry
  * later); the run is marked unrecoverable and `clearUnrecoverable` is not true
- * (`unrecoverable`); a run in its retry lineage (retries above it, retries below it) is unfinished, has a retry pending, or has a missing or over-long link (`retry_exists`).
+ * (`unrecoverable`); any other run the machine holds with the same `lineageId` (or in its retry links, up or down) is unfinished or has a retry pending, or has a missing or over-long link (`retry_exists`); or is inside its own window (`previous_life_unconfirmed`).
  */
 export interface ResurrectRunMessage {
   type: 'api.resurrect_run';
@@ -281,6 +290,8 @@ export interface ResurrectRunMessage {
   /** Only used for a pruned run (the machine holds no record): its retry attempt and original. */
   attempt?: number;
   retryOf?: string;
+  /** Only used for a pruned run: the lineage it belongs to (default: its own id). */
+  lineageId?: string;
   /** Required to resurrect a run the host marked unrecoverable; the mark is then cleared. */
   clearUnrecoverable?: boolean;
 }

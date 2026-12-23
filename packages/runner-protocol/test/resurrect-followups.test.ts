@@ -253,14 +253,11 @@ describe('resurrect follow-ups: lineage (round 1)', () => {
     expect(resurrect(sim).rejection).toBeUndefined();
   });
 
-  it('D2: a 70-link chain with a live tail keeps what reaches the tail and prunes the oldest', () => {
+  it('D2: a 70-link chain with a live tail is kept whole (a chain past the cap counts as live)', () => {
     const sim = new Sim(CHEAP);
     chain(sim, 70, true);
     sim.send({ type: 'host.prune_runs', finishedBefore: sim.now + 1 } as never);
-    expect(getRun(sim.state, 'run1')).toBeUndefined();
-    expect(getRun(sim.state, 'x1')).toBeUndefined();
-    expect(getRun(sim.state, 'x69')).toBeDefined();
-    expect(getRun(sim.state, 'x10')).toBeDefined();
+    for (const id of ['run1', 'x1', 'x10', 'x69']) expect(getRun(sim.state, id)).toBeDefined();
   });
 
   it('D1a: A->B->C finished, A resurrected: C is refused', () => {
@@ -325,5 +322,133 @@ describe('resurrect follow-ups: lineage (round 1)', () => {
     sim.send({ type: 'host.prune_runs', finishedBefore: sim.now + 1 } as never);
     expect(getRun(sim.state, 'run1')).toBeUndefined();
     expect(getRun(sim.state, 'retry1')).toBeUndefined();
+  });
+});
+
+describe('resurrect lineage id (round 2)', () => {
+  /** run1 -> B -> C by lost retries; run1 and B finished, C running. */
+  function liveTail() {
+    const sim = new Sim(CHEAP);
+    sim.enroll('r1', { slots: 4 });
+    sim.startRun('run1', 'r1', { maxRetriesOnLost: 5 });
+    let prev = 'run1';
+    for (const id of ['B', 'C']) {
+      sim.advance(LEASE_TTL_MS + 2);
+      sim.enroll(`r-${id}`, { slots: 4 });
+      sim.send({
+        type: 'api.create_run',
+        runId: id,
+        retryOf: prev,
+        attempt: id === 'B' ? 1 : 2,
+        maxRetriesOnLost: 5,
+      } as never);
+      const e = sim.run(id).epoch;
+      sim.accept(id, `r-${id}`, e);
+      sim.report(id, `r-${id}`, e, 1, 'RUNNING');
+      prev = id;
+    }
+    const eC = sim.run('C').epoch;
+    for (let t = 0; t < 3_600_000; t += 60_000) {
+      sim.advance(60_000);
+      sim.metrics('r-C', [{ runId: 'C', epoch: eC }]);
+    }
+    expect(sim.run('C').status).toBe('RUNNING');
+    return sim;
+  }
+
+  it('retries copy the lineage id; a resurrect keeps it', () => {
+    const sim = liveTail();
+    expect(sim.run('run1').lineageId).toBe('run1');
+    expect(sim.run('B').lineageId).toBe('run1');
+    expect(sim.run('C').lineageId).toBe('run1');
+  });
+
+  it('S1: a live retry of an older retry is found after the links were cleared', () => {
+    const sim = new Sim(CHEAP);
+    sim.enroll('r1', { slots: 4 });
+    sim.startRun('A', 'r1', { maxRetriesOnLost: 1 });
+    sim.advance(LEASE_TTL_MS + 2);
+    sim.enroll('r2', { slots: 4 });
+    sim.send({ type: 'api.create_run', runId: 'B', retryOf: 'A', attempt: 1 } as never);
+    const eb = sim.run('B').epoch;
+    sim.accept('B', 'r2', eb);
+    sim.report('B', 'r2', eb, 1, 'RUNNING');
+    sim.report('B', 'r2', eb, 2, 'FAILED');
+    // A comes back: its retry link is cleared, B is no longer reachable from it.
+    expect(resurrect(sim, 'A').rejection).toBeUndefined();
+    expect(sim.run('A').retryRunId).toBeNull();
+    sim.send({ type: 'api.abort', runId: 'A' } as never);
+    expect(sim.run('A').status).toBe('ABORTED');
+    // B gets a retry C, which runs.
+    sim.run('B').retryPending = true;
+    sim.enroll('r3', { slots: 4 });
+    sim.send({ type: 'api.create_run', runId: 'C', retryOf: 'B', attempt: 2 } as never);
+    expect(sim.run('C').lineageId).toBe('A');
+    const before = sim.state;
+    expect(resurrect(sim, 'A').rejection?.code).toBe('retry_exists');
+    expect(sim.state).toBe(before);
+  });
+
+  it('S1b: B is refused while the new life of A runs', () => {
+    const sim = new Sim(CHEAP);
+    sim.enroll('r1', { slots: 4 });
+    sim.startRun('A', 'r1', { maxRetriesOnLost: 1 });
+    sim.advance(LEASE_TTL_MS + 2);
+    sim.enroll('r2', { slots: 4 });
+    sim.send({ type: 'api.create_run', runId: 'B', retryOf: 'A', attempt: 1 } as never);
+    const eb = sim.run('B').epoch;
+    sim.accept('B', 'r2', eb);
+    sim.report('B', 'r2', eb, 1, 'RUNNING');
+    sim.report('B', 'r2', eb, 2, 'FAILED');
+    expect(resurrect(sim, 'A').rejection).toBeUndefined();
+    sim.run('B').retryOf = null;
+    expect(resurrect(sim, 'B').rejection?.code).toBe('retry_exists');
+  });
+
+  it('S2: pruned head, pruned middle, live tail: refused with or without a lineage id', () => {
+    for (const extra of [{}, { lineageId: 'run1' }]) {
+      const sim = liveTail();
+      drop(sim, 'run1');
+      drop(sim, 'B');
+      const before = sim.state;
+      const r = resurrect(sim, 'run1', { minEpoch: 50, minLife: 3, ...extra });
+      expect(r.rejection?.code).toBe('retry_exists');
+      expect(sim.state).toBe(before);
+    }
+  });
+
+  it('S2b: a lineage id the host names for a pruned run is checked', () => {
+    const sim = liveTail();
+    drop(sim, 'B');
+    expect(
+      resurrect(sim, 'run1', { minEpoch: 50, minLife: 3, lineageId: 'run1' }).rejection?.code
+    ).toBe('retry_exists');
+  });
+
+  it('S3: records saved without lineageId are checked through retryOf', () => {
+    const sim = liveTail();
+    for (const id of ['run1', 'B', 'C']) delete sim.run(id).lineageId;
+    // Links cleared too, as if an older resurrect had run: only retryOf remains.
+    sim.run('run1').retryRunId = null;
+    sim.run('B').retryRunId = null;
+    expect(resurrect(sim, 'run1').rejection?.code).toBe('retry_exists');
+    expect(resurrect(sim, 'B').rejection?.code).toBe('retry_exists');
+  });
+
+  it('S4: an open window anywhere in the lineage refuses previous_life_unconfirmed', () => {
+    const sim = liveTail();
+    sim.report('C', 'r-C', sim.run('C').epoch, 99, 'FAILED');
+    sim.run('B').retryRunId = null;
+    sim.run('run1').retryRunId = null;
+    sim.run('C').unconfirmedUntil = NaN;
+    expect(sim.run('C').status).toBe('FAILED');
+    expect(resurrect(sim, 'run1').rejection?.code).toBe('previous_life_unconfirmed');
+  });
+
+  it('S5: lineageId is validated', () => {
+    const sim = new Sim(CHEAP);
+    expect(resurrect(sim, 'x', { minEpoch: 1, minLife: 1, lineageId: 5 }).rejection?.code).toBe(
+      'invalid_message'
+    );
   });
 });
