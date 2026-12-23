@@ -319,6 +319,30 @@ describe('shim: a cap hit while the body still streams', () => {
     expect(a.bytes).toBeLessThanOrEqual(3 * ((1 << 20) + 65536));
   });
 
+  it('a body that already arrived complete: 413 with Connection: close, no keep-alive socket left to cut later', async () => {
+    const a = await api();
+    const { port } = await shim(a, { maxDecodedBytes: 1 << 20 });
+    const bomb = brotliCompressSync(Buffer.alloc(8 << 20));
+    const c = net.connect(port, '127.0.0.1');
+    socks.push(c);
+    let out = '';
+    const t0 = Date.now();
+    let closedAt = 0;
+    c.on('data', (d: Buffer) => (out += d.toString()));
+    c.on('error', () => undefined);
+    c.on('close', () => (closedAt = Date.now() - t0));
+    c.write(
+      `POST /v2/a?token=T HTTP/1.1\r\nHost: x\r\nContent-Encoding: br\r\nContent-Length: ${bomb.length}\r\n\r\n`
+    );
+    c.write(bomb);
+    await new Promise((r) => setTimeout(r, 700));
+    expect(status(out)).toBe(413);
+    expect(out.toLowerCase()).toContain('connection: close');
+    expect(closedAt).toBeGreaterThan(0);
+    expect(closedAt).toBeLessThan(250);
+    expect(a.seen).toEqual([]);
+  });
+
   it('cuts the connection when the drain window ends, even if the client keeps streaming', async () => {
     const a = await api();
     const { port } = await shim(a, { maxDecodedBytes: 1 << 20 });

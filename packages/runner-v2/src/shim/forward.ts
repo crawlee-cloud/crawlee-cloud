@@ -313,25 +313,31 @@ export function forward(
         if (e.code === 'ERR_DECODED_TOO_LARGE') {
           // Node resets a connection it closes while the container is still sending, and the answer is lost with
           // it: so the answer goes out first and the rest of the body is read and dropped for a short grace
+          // a body that has all arrived leaves nothing to reset: close after the answer. Else (still streaming) the
+          // answer goes out and the rest is drained for a bounded time.
+          const complete = req.complete;
+          if (complete) res.setHeader('connection', 'close');
           fail(res, 413, 'payload_too_large', 'the decoded request body is too large');
-          // the stall timer is off from here: this window is the only bound
-          overCap = true;
-          clearTimeout(idle);
-          const sock = req.socket;
-          const cut = () => {
-            clearTimeout(t);
-            sock.destroy();
-          };
-          const t = setTimeout(cut, OVERSIZE_DRAIN_MS);
-          t.unref();
-          let dropped = 0;
-          req.on('data', (c: Buffer) => {
-            dropped += c.length;
-            if (dropped > OVERSIZE_DRAIN_BYTES) cut();
-          });
-          req.once('end', () => clearTimeout(t));
-          sock.once('close', () => clearTimeout(t));
-          req.resume();
+          if (!complete) {
+            // the stall timer is off from here: this window is the only bound
+            overCap = true;
+            clearTimeout(idle);
+            const sock = req.socket;
+            const cut = () => {
+              clearTimeout(t);
+              sock.destroy();
+            };
+            const t = setTimeout(cut, OVERSIZE_DRAIN_MS);
+            t.unref();
+            let dropped = 0;
+            req.on('data', (c: Buffer) => {
+              dropped += c.length;
+              if (dropped > OVERSIZE_DRAIN_BYTES) cut();
+            });
+            req.once('end', () => clearTimeout(t));
+            sock.once('close', () => clearTimeout(t));
+            req.resume();
+          }
         } else {
           res.setHeader('connection', 'close');
           fail(res, 400, 'bad_request', 'the request body is not valid brotli');
