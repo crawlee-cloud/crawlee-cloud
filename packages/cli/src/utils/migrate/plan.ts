@@ -71,7 +71,7 @@ type Obj = Record<string, unknown>;
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 
-async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo> {
+async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo & { userId?: string }> {
   // Authenticated call first: it proves both reachability and the token.
   let me: unknown;
   try {
@@ -85,7 +85,7 @@ async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo> {
     }
     throw err;
   }
-  const meData = (me as { data?: Obj } | null)?.data ?? {};
+  const meData = ((me as { data?: Obj } | null)?.data ?? {}) as Obj;
   const user = str(meData.username);
   const userId = str(meData.id);
   let version: string | undefined;
@@ -108,9 +108,33 @@ async function listOrMissing(client: ApifyApiClient, path: string): Promise<Obj[
   }
 }
 
-function webhookKey(w: Obj): string {
+/** ids of Actors and tasks mapped to their names, for matching webhooks across APIs. */
+interface NameMaps {
+  actors: Map<string, string>;
+  tasks: Map<string, string>;
+}
+
+const nameMap = (items: Obj[]): Map<string, string> =>
+  new Map(items.map((i) => [String(i.id), str(i.name) ?? String(i.id)]));
+
+/** Ad-hoc webhooks and webhooks bound to one run belong to that run, not to the account. */
+function isMovableWebhook(w: Obj): boolean {
+  if (w.isAdHoc === true) return false;
+  const cond = (w.condition ?? {}) as Obj;
+  return !str(cond.actorRunId);
+}
+
+function webhookKey(w: Obj, names: NameMaps): string {
   const events = Array.isArray(w.eventTypes) ? [...(w.eventTypes as string[])].sort() : [];
-  return `${str(w.requestUrl) ?? '(no url)'} [${events.join(',')}]`;
+  const cond = (w.condition ?? {}) as Obj;
+  const actorId = str(cond.actorId);
+  const taskId = str(cond.actorTaskId);
+  const scope = taskId
+    ? `task:${names.tasks.get(taskId) ?? taskId}`
+    : actorId
+      ? `actor:${names.actors.get(actorId) ?? actorId}`
+      : 'any';
+  return `${str(w.requestUrl) ?? '(no url)'} [${events.join(',')}] ${scope}`;
 }
 
 /** Webhook id plus the URL's origin only: paths and queries often carry secrets. */
@@ -171,14 +195,25 @@ const NOT_MOVED: Array<[ResourceKey, string, string]> = [
 ];
 
 export async function plan(source: ApifyApiClient, target: ApifyApiClient): Promise<MigrationPlan> {
-  const [sourceInfo, targetInfo] = [await endpointInfo(source), await endpointInfo(target)];
+  const [sourceMe, targetMe] = [await endpointInfo(source), await endpointInfo(target)];
+  const sourceInfo = sourceMe;
+  const targetInfo = targetMe;
+  const sourceUserId = sourceMe.userId;
   const rows: PlanRow[] = [];
   let estimatedBytes = 0;
   let unknownSizes = 0;
 
   // Actors, versions and builds.
-  const srcActors = await source.listAll<Obj>('/v2/acts');
-  const tgtActors = await target.listAll<Obj>('/v2/acts');
+  // my=1: without it Apify lists Store Actors too. Skip anything not owned by the source user.
+  const ownedBySource = (a: Obj): boolean => {
+    const username = str(a.username);
+    const userId = str(a.userId);
+    if (username && sourceInfo.user && username !== sourceInfo.user) return false;
+    if (userId && sourceUserId && userId !== sourceUserId) return false;
+    return true;
+  };
+  const srcActors = (await source.listAll<Obj>('/v2/acts?my=1')).filter(ownedBySource);
+  const tgtActors = await target.listAll<Obj>('/v2/acts?my=1');
   rows.push(
     buildRow(
       'actors',
@@ -272,18 +307,21 @@ export async function plan(source: ApifyApiClient, target: ApifyApiClient): Prom
     )
   );
 
-  // Webhooks have no name: compare by request URL and event types.
+  // Webhooks have no name: compare by request URL, event types and the Actor or task
+  // they are bound to (by name, since ids differ between APIs).
   const [srcHooks, tgtHooks] = [
-    await source.listAll<Obj>('/v2/webhooks'),
-    await target.listAll<Obj>('/v2/webhooks'),
+    (await source.listAll<Obj>('/v2/webhooks')).filter(isMovableWebhook),
+    (await target.listAll<Obj>('/v2/webhooks')).filter(isMovableWebhook),
   ];
+  const srcNames: NameMaps = { actors: nameMap(srcActors), tasks: nameMap(srcTasks ?? []) };
+  const tgtNames: NameMaps = { actors: nameMap(tgtActors), tasks: nameMap(tgtTasks ?? []) };
   rows.push(
     buildRow(
       'webhooks',
       'Webhooks',
       srcHooks,
-      new Set(tgtHooks.map(webhookKey)),
-      webhookKey,
+      new Set(tgtHooks.map((w) => webhookKey(w, tgtNames))),
+      (w) => webhookKey(w, srcNames),
       undefined,
       webhookLabel
     )

@@ -36,6 +36,14 @@ export interface MigrateOptions {
 export interface MigrateIo {
   out: (line: string) => void;
   err: (line: string) => void;
+  /** Reads all of stdin; used by `--to-token -`. */
+  readStdin?: () => Promise<string>;
+}
+
+async function readAllStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk as Uint8Array));
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 const defaultIo: MigrateIo = {
@@ -46,16 +54,29 @@ const defaultIo: MigrateIo = {
 /** Where the target token came from; never the token itself. */
 export type TokenSource = 'profile' | '--to-token' | 'env';
 
+/** An explicit token (flag, then env) always wins over a saved profile for the same URL. */
 export async function resolveTargetToken(
   to: string,
   toToken: string | undefined
 ): Promise<{ token: string; from: TokenSource } | undefined> {
-  const profile = await findProfileByApiUrl(to);
-  if (profile?.token) return { token: profile.token, from: 'profile' };
   if (toToken) return { token: toToken, from: '--to-token' };
   const env = process.env.CRAWLEE_CLOUD_TO_TOKEN;
   if (env) return { token: env, from: 'env' };
+  const profile = await findProfileByApiUrl(to);
+  if (profile?.token) return { token: profile.token, from: 'profile' };
   return undefined;
+}
+
+function sameUrl(a: string, b: string): boolean {
+  const norm = (u: string) => {
+    try {
+      const x = new URL(u.trim());
+      return `${x.origin}${x.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      return u.trim().replace(/\/+$/, '');
+    }
+  };
+  return norm(a) === norm(b);
 }
 
 function formatBytes(n: number): string {
@@ -151,7 +172,20 @@ export async function runMigrate(
     assertSafeBaseUrl(sourceCfg.apiBaseUrl);
     secrets.push(sourceCfg.token);
 
-    const target = await resolveTargetToken(to, options.toToken);
+    let toToken = options.toToken;
+    if (toToken === '-') {
+      toToken = (await (io.readStdin ?? readAllStdin)()).trim();
+      if (!toToken) {
+        io.err('--to-token -: stdin was empty; pipe the target token in.');
+        return 1;
+      }
+    } else if (toToken) {
+      io.err(
+        'Warning: --to-token puts the token in your shell history and process list. ' +
+          'Prefer CRAWLEE_CLOUD_TO_TOKEN, a saved profile, or `--to-token -` (read from stdin).'
+      );
+    }
+    const target = await resolveTargetToken(to, toToken);
     if (!target) {
       io.err(
         'No token for the target. Save a profile for it with `crc login --profile <name>`, ' +
@@ -160,6 +194,10 @@ export async function runMigrate(
       return 1;
     }
     secrets.push(target.token);
+    if (target.token === sourceCfg.token && sameUrl(to, sourceCfg.apiBaseUrl)) {
+      io.err('The target is the same API and token as the source; nothing to migrate.');
+      return 2;
+    }
 
     const sourceClient = new ApifyApiClient({
       baseUrl: sourceCfg.apiBaseUrl,
@@ -241,7 +279,7 @@ export const migrateCommand = new Command('migrate')
   .option('--profile <name>', 'Source profile (default: the active profile)')
   .option(
     '--to-token <token>',
-    'Target token (else a saved profile for --to, else CRAWLEE_CLOUD_TO_TOKEN)'
+    'Target token, or - to read it from stdin (else CRAWLEE_CLOUD_TO_TOKEN, else a saved profile for --to); prefer the env var or a profile'
   )
   .option('--dry-run', 'Read both APIs and print the plan; write nothing')
   .option('--yes', 'Copy for real (without it the plan is printed and nothing is written)')

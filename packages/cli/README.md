@@ -110,26 +110,27 @@ crc migrate --to https://api.example.com --yes
 crc migrate --to https://api.example.com --yes --state ./my-migration.json
 ```
 
-- **Target token**: the saved profile whose API URL equals `--to`, else `--to-token`, else `CRAWLEE_CLOUD_TO_TOKEN`. Tokens are never printed.
+- **Target token**: `--to-token`, else `CRAWLEE_CLOUD_TO_TOKEN`, else the saved profile whose API URL equals `--to`. Prefer the environment variable or a profile: a token passed as `--to-token` lands in your shell history and process list (the command warns on stderr). `--to-token -` reads the token from stdin. The command refuses (exit `2`) when the target is the same API URL with the same token as the source. Tokens are never printed.
+- **Scope**: only Actors you own are planned (`my=1`; Store Actors are not listed). Webhooks are matched by URL, events and the Actor or task they are bound to; ad-hoc and run-bound webhooks are not planned.
 - **Planned**: Actors and their versions, schedules (they would be created disabled), webhooks, named datasets and named key-value stores. Tasks are included only when both APIs serve `/v2/actor-tasks`; otherwise the row is skipped with a note. Builds are listed as needing a build on the target.
 - **Not moved**: request queues, run history, unnamed storages, API keys and users.
 - Names that already exist on the target are reported as conflicts; the size estimate comes from the storages' stats, and is a lower bound when some report none.
 - **Copy** (`--yes`): in dependency order: Actors, their versions, schedules (always created **disabled**; enable them on the target when ready), webhooks, named datasets (items copied in pages) and named key-value stores (binary records are kept byte for byte with their content type). Webhooks are re-created, so the signing secrets that receivers verify change. Builds are not copied: each Actor is reported as needing a build on the target. Tasks are copied only when both APIs serve `/v2/actor-tasks`.
 - **Safe to re-run**: anything whose name already exists on the target is skipped and reported, never overwritten. Progress is kept in `.crawlee-cloud-migrate.json` in the current directory (or `--state <path>`), keyed by the source and target URLs; it holds no tokens, but does hold both account ids and the ids of what this run created; a file from another account, or a malformed one, is refused. Servers that return no account id, or a constant one, cannot be told apart by the account check. Recorded progress is trusted, not re-checked. Actor environment variables are copied as they are, and a schedule keeps only its first action. With `--json` stdout is one JSON document. If a run stops (network error, or the API keeps answering 429/503 after a bounded number of retries that honour `Retry-After`), run the same command again to continue; datasets resume from the last copied item.
 - Without `--yes` the plan is printed and nothing is written.
-- Exit codes: `0` done (or plan printed), `1` an API is unreachable, rejects its token, the copy stopped or some items failed, `2` copying was requested without `--yes`.
+- Exit codes: `0` done (or plan printed), `1` an API is unreachable, rejects its token, the copy stopped or some items failed, `2` copying was requested without `--yes` or the target equals the source.
 
 ### Environment Variables
 
-| Variable                     | Description                                                            |
-| ---------------------------- | ---------------------------------------------------------------------- |
-| `CRAWLEE_CLOUD_API_URL`      | Override the active profile's API base URL                             |
-| `CRAWLEE_CLOUD_TOKEN`        | Override the active profile's API token                                |
-| `CRAWLEE_CLOUD_PROFILE`      | Override the active profile name for this invocation                   |
-| `CRAWLEE_CLOUD_TO_TOKEN`     | Target token for `crc migrate` when no profile or `--to-token` applies |
-| `CRAWLEE_CLOUD_REGISTRY_URL` | Docker registry URL used by `crc push` for image push, optional        |
-| `GHCR_TOKEN`                 | GitHub Container Registry token used by the `crc push --ghcr` path     |
-| `GHCR_USER`                  | GHCR username for `crc push --ghcr` (default: `github`)                |
+| Variable                     | Description                                                        |
+| ---------------------------- | ------------------------------------------------------------------ |
+| `CRAWLEE_CLOUD_API_URL`      | Override the active profile's API base URL                         |
+| `CRAWLEE_CLOUD_TOKEN`        | Override the active profile's API token                            |
+| `CRAWLEE_CLOUD_PROFILE`      | Override the active profile name for this invocation               |
+| `CRAWLEE_CLOUD_TO_TOKEN`     | Target token for `crc migrate` (used unless `--to-token` is given) |
+| `CRAWLEE_CLOUD_REGISTRY_URL` | Docker registry URL used by `crc push` for image push, optional    |
+| `GHCR_TOKEN`                 | GitHub Container Registry token used by the `crc push --ghcr` path |
+| `GHCR_USER`                  | GHCR username for `crc push --ghcr` (default: `github`)            |
 
 ## Documentation
 
