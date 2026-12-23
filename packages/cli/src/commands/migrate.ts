@@ -2,12 +2,12 @@
  * `crawlee-cloud migrate` command.
  *
  * Plans a migration of resources from one Apify-compatible API (the source:
- * the active or `--profile` profile) to another (`--to`). This version only
- * supports `--dry-run`, which reads and prints the plan and writes nothing.
+ * the active or `--profile` profile) to another (`--to`) and, with `--yes`,
+ * copies them. `--dry-run` reads and prints the plan and writes nothing.
  *
- * Exit codes: 0 plan printed, 1 an API was unreachable or rejected the token
- * (or other failure), 2 copying was requested but is not available yet.
- * Tokens never appear in any output.
+ * Exit codes: 0 done (or plan printed), 1 an API was unreachable, rejected the
+ * token, or some resource failed, 2 copying needs `--yes`.
+ * Tokens never appear in any output or in the state file.
  */
 
 import { Command } from 'commander';
@@ -20,9 +20,13 @@ import {
   scrub,
 } from '../utils/migrate/client.js';
 import { plan, type MigrationPlan } from '../utils/migrate/plan.js';
+import { copy, type CopyResult } from '../utils/migrate/copy.js';
+import { StateStore, loadState, resolveStatePath } from '../utils/migrate/state.js';
 
 export interface MigrateOptions {
   dryRun?: boolean;
+  yes?: boolean;
+  state?: string;
   json?: boolean;
   profile?: string;
   to?: string;
@@ -66,10 +70,14 @@ function formatBytes(n: number): string {
   return `${v.toFixed(1)} ${units[i]}`;
 }
 
-export function formatPlanJson(p: MigrationPlan): string {
+export function formatPlanJson(
+  p: MigrationPlan,
+  extra: { dryRun: boolean; results?: CopyResult[] } = { dryRun: true }
+): string {
   return JSON.stringify(
     {
-      dryRun: true,
+      dryRun: extra.dryRun,
+      ...(extra.results ? { results: extra.results } : {}),
       source: p.source,
       target: p.target,
       estimatedBytes: p.estimatedBytes,
@@ -88,7 +96,7 @@ export function formatPlanJson(p: MigrationPlan): string {
   );
 }
 
-export function formatPlanTable(p: MigrationPlan): string {
+export function formatPlanTable(p: MigrationPlan, dryRun = true): string {
   const endpoint = (e: MigrationPlan['source']) => `${e.url}${e.version ? ` (v${e.version})` : ''}`;
   const header = [`Source: ${endpoint(p.source)}`, `Target: ${endpoint(p.target)}`, ''].join('\n');
   const rows = p.rows.map((r) => {
@@ -108,7 +116,7 @@ export function formatPlanTable(p: MigrationPlan): string {
     columns: { 2: { width: 70, wrapWord: true } },
   });
   const total = `Estimated data: ${p.bytesIncomplete ? 'at least ' : ''}${formatBytes(p.estimatedBytes)}`;
-  return `${header}${body}${total}\nDry run: nothing was written.`;
+  return `${header}${body}${total}${dryRun ? '\nDry run: nothing was written.' : ''}`;
 }
 
 /** Runs the command and returns the exit code; never calls process.exit. */
@@ -116,16 +124,12 @@ export async function runMigrate(
   options: MigrateOptions,
   io: MigrateIo = defaultIo
 ): Promise<number> {
-  if (!options.dryRun) {
-    io.err('Copying is not available yet; use --dry-run to see what would be migrated.');
-    return 2;
-  }
-
   if (!options.to) {
     io.err('Missing --to <url>: the API base URL of the target.');
     return 1;
   }
   const to = options.to;
+  const copying = !options.dryRun;
   const secrets: string[] = [];
   const safe = (text: string) => secrets.reduce((t, s) => scrub(t, s), text);
   try {
@@ -157,24 +161,69 @@ export async function runMigrate(
     }
     secrets.push(target.token);
 
-    const result = await plan(
-      new ApifyApiClient({ baseUrl: sourceCfg.apiBaseUrl, token: sourceCfg.token }),
-      new ApifyApiClient({ baseUrl: to, token: target.token })
+    const sourceClient = new ApifyApiClient({
+      baseUrl: sourceCfg.apiBaseUrl,
+      token: sourceCfg.token,
+    });
+    const targetClient = new ApifyApiClient({ baseUrl: to, token: target.token });
+    const result = await plan(sourceClient, targetClient);
+
+    if (!copying) {
+      io.out(options.json ? formatPlanJson(result) : formatPlanTable(result));
+      return 0;
+    }
+
+    io.out(
+      options.json ? formatPlanJson(result, { dryRun: false }) : formatPlanTable(result, false)
     );
-    io.out(options.json ? formatPlanJson(result) : formatPlanTable(result));
+    if (!options.yes) {
+      io.err('Nothing was written: re-run with --yes to copy.');
+      return 2;
+    }
+
+    const stateFile = resolveStatePath(options.state);
+    const state = await loadState(stateFile, result.source.url, result.target.url);
+    const store = new StateStore(stateFile, state);
+    // Progress goes to stderr with --json so stdout stays one JSON document.
+    const progress = (line: string) => (options.json ? io.err(safe(line)) : io.out(safe(line)));
+    progress(`Copying; progress is saved in ${stateFile}`);
+    let results: CopyResult[];
+    try {
+      results = await copy(result, sourceClient, targetClient, store, { log: progress });
+    } catch (err) {
+      io.err(safe(err instanceof Error ? err.message : String(err)));
+      io.err(`Stopped. Progress is kept in ${stateFile}; re-run the same command to resume.`);
+      return 1;
+    }
+    const count = (s: CopyResult['status']) => results.filter((r) => r.status === s).length;
+    const failed = results.filter((r) => r.status === 'failed');
+    const summary =
+      `Done: ${count('created')} created, ${count('already-copied')} already copied, ` +
+      `${count('skipped')} skipped, ${failed.length} failed.`;
+    if (options.json) {
+      io.out(formatPlanJson(result, { dryRun: false, results }).replace(/\n$/, ''));
+    }
+    progress(summary);
+    if (failed.length > 0) {
+      for (const f of failed) io.err(safe(`Failed: ${f.resource} ${f.key}: ${f.note ?? ''}`));
+      io.err(`Progress is kept in ${stateFile}; fix the cause and re-run to retry the rest.`);
+      return 1;
+    }
     return 0;
   } catch (err) {
     const message =
       err instanceof MigrateApiError
         ? err.message
-        : `Migration plan failed: ${err instanceof Error ? err.message : String(err)}`;
+        : `Migration failed: ${err instanceof Error ? err.message : String(err)}`;
     io.err(safe(message));
     return 1;
   }
 }
 
 export const migrateCommand = new Command('migrate')
-  .description('Plan a migration of Actors, schedules, webhooks and storages to another API')
+  .description(
+    'Copy Actors, schedules, webhooks and storages to another API (or plan with --dry-run)'
+  )
   .option('--to <url>', 'API base URL of the target')
   .option('--profile <name>', 'Source profile (default: the active profile)')
   .option(
@@ -182,10 +231,17 @@ export const migrateCommand = new Command('migrate')
     'Target token (else a saved profile for --to, else CRAWLEE_CLOUD_TO_TOKEN)'
   )
   .option('--dry-run', 'Read both APIs and print the plan; write nothing')
-  .option('-j, --json', 'Output the plan as JSON')
+  .option('--yes', 'Copy for real (without it the plan is printed and nothing is written)')
+  .option(
+    '--state <path>',
+    'Resume state file (default: .crawlee-cloud-migrate.json in the current directory)'
+  )
+  .option('-j, --json', 'Output the plan (and results) as JSON')
   .addHelpText(
     'after',
-    '\nCopying is not available yet: pass --dry-run. Not moved: request queues, run history, unnamed storages, keys, users.'
+    '\nCopies in order: Actors, versions, tasks, schedules (created disabled), webhooks, named datasets, named key-value stores. ' +
+      'Existing names on the target are skipped, never overwritten. Builds are not copied. ' +
+      'Not moved: request queues, run history, unnamed storages, keys, users.'
   )
   .action(async (options: MigrateOptions) => {
     const code = await runMigrate(options);
