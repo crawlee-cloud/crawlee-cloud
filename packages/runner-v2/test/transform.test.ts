@@ -110,11 +110,35 @@ class GatedDocker extends FakeDocker {
     this.afterStart?.(cid);
   }
   async inspectContainer(cid: string) {
+    if (this.failNextInspect) {
+      this.failNextInspect = false;
+      throw new Error('daemon hiccup');
+    }
     if (this.holdInspect !== null) {
       this.inspectHits += 1;
       await this.holdInspect;
     }
     return super.inspectContainer(cid);
+  }
+  holdWaitOnce: Promise<void> | null = null;
+  holdLogsOnce: Promise<void> | null = null;
+  failNextInspect = false;
+  async waitContainer(cid: string): Promise<number> {
+    const code = await super.waitContainer(cid);
+    const h = this.holdWaitOnce;
+    this.holdWaitOnce = null;
+    if (h !== null) await h;
+    return code;
+  }
+  async followLogs(
+    cid: string,
+    onChunk: Parameters<FakeDocker['followLogs']>[1],
+    since?: number
+  ): Promise<void> {
+    await super.followLogs(cid, onChunk, since);
+    const h = this.holdLogsOnce;
+    this.holdLogsOnce = null;
+    if (h !== null) await h;
   }
   async createContainer(req: ContainerRequest): Promise<string> {
     if (this.holdCreate !== null) await this.holdCreate;
@@ -742,6 +766,23 @@ describe('proxy runs (fix round 1)', () => {
     expect(fresh.req.env.APIFY_PROXY_PASSWORD).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it('a reboot whose pre-stop inspect fails still pins the gateway to the container', async () => {
+    const rm = makeP();
+    await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+    const pins: string[][] = [];
+    const g = made[0];
+    const orig = g.setAllowedClients.bind(g);
+    g.setAllowedClients = (ips: string[]) => {
+      pins.push(ips);
+      return orig(ips);
+    };
+    docker.failNextInspect = true;
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+    expect(pins.length).toBeGreaterThan(0);
+    expect(pins.at(-1)).toHaveLength(1);
+  });
+
   it('a container with no network is not attached and gets no gateway env', async () => {
     const rm = makeP();
     await startRun(rm, spec({ proxy: { mode: 'direct' } }));
@@ -761,5 +802,25 @@ describe('proxy runs (fix round 1)', () => {
     const fresh = [...docker.containers.values()][0]!;
     expect(fresh.req.labels[LABEL_PROXY]).toBeUndefined();
     expect(fresh.req.env.APIFY_PROXY_HOSTNAME).toBeUndefined();
+  });
+});
+
+describe('a request right after a transition (fix round 2)', () => {
+  it('is carried out when the old container wait wakes late', async () => {
+    const rm = make();
+    await startRun(rm);
+    const w = gate();
+    const l = gate();
+    docker.holdWaitOnce = w.p;
+    docker.holdLogsOnce = l.p;
+    rm.onReboot(reboot(1));
+    await until(() => answers('runner.rebooted').length === 1);
+    w.open();
+    await new Promise((r) => setTimeout(r, 40));
+    rm.onReboot(reboot(2));
+    l.open();
+    await until(() => answers('runner.rebooted').length === 2);
+    expect(statuses()).not.toContain('SUCCEEDED');
+    expect(calls('startContainer')).toHaveLength(3);
   });
 });

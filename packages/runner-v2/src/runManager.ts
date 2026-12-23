@@ -884,7 +884,7 @@ export class RunManager {
       }
     }
     // nobody changed the container: this exit is the run's end, and from here no metamorph or reboot may start
-    if (!run.transition) run.finishing = true;
+    if (!run.transition && run.supGen === gen) run.finishing = true;
     await logs;
     this.addLog(run, decoders.stdout.end() + decoders.stderr.end());
     await this.flushLogs(run, true);
@@ -1106,8 +1106,7 @@ export class RunManager {
       // the same container: its volumes, env, labels and name are kept
       run.followSince = Math.floor((this.deps.now ?? Date.now)() / 1000);
       await this.docker.startContainer(cid);
-      if (run.proxy && before?.labels[LABEL_PROXY] && !run.revoked)
-        await this.proxies.pin(run.proxy, cid);
+      if (run.proxy && !run.revoked) await this.proxies.pin(run.proxy, cid);
     } catch (e) {
       if (await this.transformGone(run)) return 'ended';
       await this.finishFailed(
