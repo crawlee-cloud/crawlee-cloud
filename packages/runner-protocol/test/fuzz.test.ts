@@ -51,6 +51,8 @@ const SERVER_TYPES = new Set([
   'queue_refused',
   'drain',
   'resume',
+  'metamorph',
+  'reboot',
 ]);
 
 function mulberry32(seed: number) {
@@ -136,6 +138,11 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
   const resurrectedEvents = new Map<string, number>();
   const leaseStarted = new Map<string, number>();
   const leaseEnded = new Map<string, number>();
+  // Highest restartCount / transformCount per run: they never go down while the record lives.
+  const highRestart = new Map<string, number>();
+  const highTransform = new Map<string, number>();
+  // Highest issued n per run, epoch and kind: it only grows, so an issued number is never issued twice.
+  const highIssued = new Map<string, number>();
 
   const epochFor = (runId: string): number => {
     const e = getRun(state, runId)?.epoch ?? 0;
@@ -176,7 +183,17 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
     const runId = pick(RUNS);
     const h = chance(0.45) ? holder(runId) : null;
     if (h) {
-      switch (pick(['accept', 'status', 'status', 'metrics', 'queue'] as const)) {
+      switch (
+        pick([
+          'accept',
+          'status',
+          'status',
+          'metrics',
+          'queue',
+          'transformed',
+          'transformed',
+        ] as const)
+      ) {
         case 'accept':
           return {
             type: 'runner.accept',
@@ -191,6 +208,26 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
             ...h,
             status: pick([...REPORTED, 'RUNNING', 'RUNNING', 'RUNNING']),
           };
+        case 'transformed': {
+          const run = getRun(state, runId);
+          const n =
+            (run.pendingTransform?.n ??
+              (chance(0.5) ? (run.transformCount ?? 0) : (run.restartCount ?? 0))) +
+            pick([0, 0, 0, -1, 1]);
+          return {
+            type:
+              run.pendingTransform && chance(0.9)
+                ? run.pendingTransform.kind === 'metamorph'
+                  ? 'runner.metamorphed'
+                  : 'runner.rebooted'
+                : pick(['runner.metamorphed', 'runner.rebooted']),
+            runnerId: h.runnerId,
+            connectionId: h.connectionId,
+            runId,
+            epoch: h.epoch,
+            n: Math.max(1, n),
+          };
+        }
         case 'metrics':
           return {
             type: 'runner.metrics',
@@ -216,6 +253,9 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
         'resurrect',
         'resurrect',
         'abort',
+        'transform',
+        'transform',
+        'transform',
         'set_status',
         'drain',
         'resume',
@@ -263,6 +303,14 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
         };
       case 'abort':
         return { type: 'api.abort', runId };
+      case 'transform': {
+        // Runs are rarely RUNNING in this mix: aim at one most of the time.
+        const running = RUNS.filter((id) => getRun(state, id)?.status === 'RUNNING');
+        return {
+          type: pick(['api.metamorph', 'api.reboot']),
+          runId: running.length > 0 && chance(0.8) ? pick(running) : runId,
+        };
+      }
       case 'set_status':
         return {
           type: 'api.set_status',
@@ -299,6 +347,12 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           labels,
           // A subset of `labels`; left out half of the time.
           ...(chance(0.5) ? { exclusiveLabels: labels.filter(() => chance(0.8)) } : {}),
+          // Most runners can do both; the rest sometimes one, sometimes neither.
+          capabilities: chance(0.7)
+            ? { metamorph: true, reboot: true }
+            : chance(0.5)
+              ? { [pick(['metamorph', 'reboot'])]: true }
+              : {},
           leases: claims(),
         };
       }
@@ -469,6 +523,106 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       checkRun(run, where);
       const created =
         !getRun(prev, run.id) && (message as { type?: unknown } | null)?.type === 'api.create_run';
+      // A record that comes back after a prune starts its counters afresh (the host keeps its stats).
+      if (!getRun(prev, run.id)) {
+        highRestart.delete(run.id);
+        highTransform.delete(run.id);
+        for (const k of [...highIssued.keys()])
+          if (k.startsWith(`${run.id}:`)) highIssued.delete(k);
+      }
+      check(
+        (run.restartCount ?? 0) >= (highRestart.get(run.id) ?? 0) &&
+          (run.transformCount ?? 0) >= (highTransform.get(run.id) ?? 0),
+        () => `${where()}: a transform counter of ${run.id} went down`
+      );
+      const prevRun = getRun(prev, run.id);
+      if (prevRun) {
+        const dT = (run.transformCount ?? 0) - (prevRun.transformCount ?? 0);
+        const dR = (run.restartCount ?? 0) - (prevRun.restartCount ?? 0);
+        const mt = (message as { type?: string; runId?: string; n?: number } | null) ?? {};
+        const answered =
+          mt.runId === run.id &&
+          prevRun.pendingTransform !== undefined &&
+          prevRun.pendingTransform.n === mt.n &&
+          ((mt.type === 'runner.metamorphed' && prevRun.pendingTransform.kind === 'metamorph') ||
+            (mt.type === 'runner.rebooted' && prevRun.pendingTransform.kind === 'reboot'));
+        // A counter moves by at most 1, and only by completing the matching pending request.
+        check(
+          dT >= 0 && dT <= 1 && dR >= 0 && dR <= 1 && dT + dR <= 1,
+          () => `${where()}: ${run.id} counters moved by ${dT}/${dR}`
+        );
+        if (dT + dR > 0) {
+          check(
+            answered &&
+              (dT === 1) === (prevRun.pendingTransform?.kind === 'metamorph') &&
+              run.pendingTransform === undefined &&
+              run.epoch === prevRun.epoch,
+            () => `${where()}: ${run.id} counter moved without a matching answer`
+          );
+          // An answer counts only on a run that is RUNNING after the step (recovery into a stop does not count).
+          check(
+            run.status === 'RUNNING',
+            () => `${where()}: ${run.id} counted a transform answer in ${run.status}`
+          );
+        }
+        // A new epoch (offer or resurrect) starts the transform bookkeeping afresh.
+        if (run.epoch > prevRun.epoch) {
+          check(
+            run.pendingTransform === undefined &&
+              run.lastMetamorphN === undefined &&
+              run.lastRebootN === undefined &&
+              run.lastMetamorphDone === undefined &&
+              run.lastRebootDone === undefined,
+            () => `${where()}: ${run.id} kept transform state across an epoch change`
+          );
+        }
+        // Exactly one run_restarted per restartCount increment.
+        const restarted = (result.effects as Effect[]).filter(
+          (e) => e.type === 'run_restarted' && e.runId === run.id
+        );
+        check(
+          restarted.length === dR,
+          () => `${where()}: ${restarted.length} run_restarted for a restartCount step of ${dR}`
+        );
+      }
+      if (run.pendingTransform) {
+        const count =
+          run.pendingTransform.kind === 'metamorph'
+            ? (run.transformCount ?? 0)
+            : (run.restartCount ?? 0);
+        const t = run.pendingTransform;
+        const lastIssued = (t.kind === 'metamorph' ? run.lastMetamorphN : run.lastRebootN) ?? count;
+        check(
+          t.n === lastIssued && lastIssued >= count + 1,
+          () => `${where()}: pending ${t.kind} n ${t.n} is not the last issued ${lastIssued}`
+        );
+        const key = `${run.id}:${run.epoch}:${t.kind}`;
+        const isNew =
+          !prevRun?.pendingTransform ||
+          prevRun.pendingTransform.kind !== t.kind ||
+          prevRun.pendingTransform.n !== t.n ||
+          prevRun.epoch !== run.epoch;
+        if (isNew) {
+          check(
+            t.n > (highIssued.get(key) ?? 0),
+            () => `${where()}: ${t.kind} n ${t.n} of ${run.id} was issued before`
+          );
+        }
+        highIssued.set(key, Math.max(highIssued.get(key) ?? 0, t.n));
+      }
+      check(
+        run.pendingTransform === undefined ||
+          run.status === 'RUNNING' ||
+          run.status === 'LOST' ||
+          run.status === 'ABORTING' ||
+          run.status === 'TIMING_OUT',
+        () => `${where()}: ${run.status} run ${run.id} has a pending transform`
+      );
+      if (run.pendingTransform) seen.add('pending transform');
+      if ((run.restartCount ?? 0) > 0) seen.add('reboot done');
+      if ((run.transformCount ?? 0) > 0) seen.add('metamorph done');
+      highRestart.set(run.id, Math.max(highRestart.get(run.id) ?? 0, run.restartCount ?? 0));
+      highTransform.set(run.id, Math.max(highTransform.get(run.id) ?? 0, run.transformCount ?? 0));
       if (created) {
         highEpoch.delete(run.id);
         lastLife.delete(run.id);
@@ -579,6 +733,12 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           () => `${where()}: lease end outside server bounds`
         );
       }
+      if (e.type === 'run_restarted') {
+        check(
+          e.restartCount === getRun(next, e.runId).restartCount,
+          () => `${where()}: run_restarted count ${e.restartCount} is not the record's`
+        );
+      }
       if (e.type === 'send') {
         // The server vocabulary is closed (nothing can touch the allowlist).
         check(
@@ -679,7 +839,10 @@ describe('fuzz: random message sequences', () => {
     for (let seed = 1; seed <= 1000; seed++) runSequence(seed, 250, edges, seen);
     expect([...seen].sort()).toEqual([
       'exclusive offer',
+      'metamorph done',
+      'pending transform',
       'pruned resurrect',
+      'reboot done',
       'removal',
       'removal refused',
       'resurrect',

@@ -38,7 +38,9 @@ const capacity: Check = (v) => obj(v) && int(v.slots) && int(v.memoryMb);
 const capabilities: Check = (v) =>
   obj(v) &&
   (v.proxyGateway === undefined || typeof v.proxyGateway === 'boolean') &&
-  (v.apifyProxy === undefined || typeof v.apifyProxy === 'boolean');
+  (v.apifyProxy === undefined || typeof v.apifyProxy === 'boolean') &&
+  (v.metamorph === undefined || typeof v.metamorph === 'boolean') &&
+  (v.reboot === undefined || typeof v.reboot === 'boolean');
 const claims: Check = (v) =>
   Array.isArray(v) &&
   v.length <= MAX_LIST_LENGTH &&
@@ -79,6 +81,8 @@ export const SHAPES: Record<Message['type'], Record<string, Check>> = {
     retryOf: opt(str),
     clearUnrecoverable: opt((v) => typeof v === 'boolean'),
   },
+  'api.metamorph': { runId: str },
+  'api.reboot': { runId: str },
   'api.abort': { runId: str },
   'api.set_status': { runId: str, status: str },
   'api.drain': { runnerId: str },
@@ -113,6 +117,8 @@ export const SHAPES: Record<Message['type'], Record<string, Check>> = {
     statusMessage: opt(message),
     reportedAt: opt((v) => typeof v === 'number'),
   },
+  'runner.metamorphed': { ...conn, runId: str, epoch: int, n: seq },
+  'runner.rebooted': { ...conn, runId: str, epoch: int, n: seq },
   'runner.drained': conn,
   'runner.queue_open': { ...conn, runId: str, epoch: int, queueName: str },
   'runner.disconnected': conn,

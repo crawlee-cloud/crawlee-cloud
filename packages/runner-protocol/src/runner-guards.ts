@@ -306,6 +306,8 @@ const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, FieldC
   offer: { runId: id, epoch: positive, leaseTtlMs: positive },
   lease_revoked: { runId: id, epoch: nonNegative, reason: text },
   abort: { runId: id, epoch: positive, reason: (v) => v === 'user' || v === 'timeout' },
+  metamorph: { runId: id, epoch: positive, n: positive },
+  reboot: { runId: id, epoch: positive, n: positive },
   ack: { runId: id, seq: positive },
   queue_opened: { runId: id, queueName: id },
   queue_refused: { runId: id, queueName: id, code: shortCode, message: longText },
@@ -346,10 +348,14 @@ export function parseServerMessage(
     if (!check(o[field])) return { ok: false, error: `${type}: invalid field "${field}"` };
     out[field] = o[field];
   }
-  if (type === 'offer' && o.jobSpec !== undefined) {
+  if ((type === 'offer' || type === 'metamorph') && o.jobSpec !== undefined) {
     const env = parseJobSpecEnvelope(o.jobSpec);
-    if (!env) return { ok: false, error: 'offer: invalid field "jobSpec"' };
+    if (!env) return { ok: false, error: `${type}: invalid field "jobSpec"` };
     out.jobSpec = env;
+  }
+  // A metamorph without its new spec is meaningless: the runner has nothing to run.
+  if (type === 'metamorph' && out.jobSpec === undefined) {
+    return { ok: false, error: 'metamorph: missing field "jobSpec"' };
   }
   if (type === 'queue_opened' && o.hosted !== undefined && o.hosted !== null) {
     // hosted absent, false or null is a local open. A host that keeps the
