@@ -16,7 +16,7 @@
 import type { ApifyApiClient } from './client.js';
 import { MigrateApiError } from './client.js';
 import type { MigrationPlan, PlanItem, PlanRow, ResourceKey } from './plan.js';
-import type { StateStore } from './state.js';
+import { has, type StateStore } from './state.js';
 
 type Obj = Record<string, unknown>;
 
@@ -74,6 +74,26 @@ function isFatal(err: unknown): boolean {
   return err.status === undefined || err.status === 429 || err.status === 503;
 }
 
+const CONFLICT_NOTE =
+  'exists on target, not created by this migration; versions/items not copied';
+
+/** Allows at most `n` calls of `run` at once; slots are handed to waiters in order. */
+export function limiter(n: number) {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active < n) active += 1;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active -= 1;
+    }
+  };
+}
+
 const rowOf = (plan: MigrationPlan, resource: ResourceKey): PlanRow | undefined =>
   plan.rows.find((r) => r.resource === resource);
 
@@ -119,30 +139,60 @@ export async function copy(
   const done = (resource: ResourceKey, stateKey: string) =>
     store.markDone(`${resource}:${stateKey}`);
 
-  // Source actor id -> name, and the Actor names that exist on the target
-  // once this run has created what it can.
+  // Source actor id -> name; Actor name -> how the target is addressed
+  // (the id of the Actor we created, or the name of one that was already there).
   const actorItems = rowOf(plan, 'actors')?.items ?? [];
   const idToName = new Map(actorItems.map((i) => [i.id, i.key]));
-  const onTarget = new Set<string>();
-  const createdHere = new Map<string, string>(); // name -> source id, Actors this migration owns
+  const onTarget = new Map<string, string>();
+  const createdHere = new Map<string, { source: string; target: string }>();
+  const owned = (resource: ResourceKey, name: string): string | undefined => {
+    const k = `${resource}:${name}`;
+    return has(store.state.created, k) ? store.state.created[k] : undefined;
+  };
+  const own = async (resource: ResourceKey, name: string, id: string) => {
+    store.state.created[`${resource}:${name}`] = id;
+    await store.save();
+  };
+  /** The target's id for a create response; the name when it carries none. */
+  const idOf = (resp: unknown, name: string) => str(data(resp).id) ?? name;
+  /** GET on the target; null when it is not there (404). */
+  const lookup = async (path: string): Promise<Obj | null> => {
+    try {
+      return data(await target.get(path));
+    } catch (err) {
+      if (err instanceof MigrateApiError && err.status === 404) return null;
+      throw err;
+    }
+  };
+  let envVarsCopied = false;
 
   // ---- Actors
   await mapLimit(actorItems, concurrency, (item) =>
     guarded('actors', item.label, async () => {
-      if (store.isDone(`actors:${item.key}`)) {
-        onTarget.add(item.key);
-        createdHere.set(item.key, item.id);
+      const key = `actors:${item.key}`;
+      const mine = owned('actors', item.key);
+      if (store.isDone(key)) {
+        const ref = mine ?? item.key;
+        onTarget.set(item.key, ref);
+        createdHere.set(item.key, { source: item.id, target: ref });
         record('actors', item.label, 'already-copied');
         return;
       }
+      if (mine !== undefined) {
+        // Created by an earlier run that stopped before finishing: continue into it.
+        if (!(await lookup(`/v2/acts/${enc(mine)}`))) {
+          record('actors', item.label, 'skipped', 'the Actor this migration created is gone');
+          return;
+        }
+        onTarget.set(item.key, mine);
+        createdHere.set(item.key, { source: item.id, target: mine });
+        await done('actors', item.key);
+        record('actors', item.label, 'created', 'resumed');
+        return;
+      }
       if (item.conflict) {
-        onTarget.add(item.key);
-        record(
-          'actors',
-          item.label,
-          'skipped',
-          'already on the target; its versions are left alone'
-        );
+        onTarget.set(item.key, item.key);
+        record('actors', item.label, 'skipped', CONFLICT_NOTE);
         return;
       }
       const d = data(await source.get(`/v2/acts/${enc(item.id)}`));
@@ -152,18 +202,23 @@ export async function copy(
       for (const k of ['timeoutSecs', 'memoryMbytes', 'envVars']) {
         if (run[k] !== undefined && run[k] !== null) defaultRunOptions[k] = run[k];
       }
+      if (defaultRunOptions.envVars !== undefined) envVarsCopied = true;
       const body: Obj = { name: item.key };
       for (const k of ['title', 'description', 'maxRetries', 'retryDelaySecs']) {
         if (d[k] !== undefined && d[k] !== null) body[k] = d[k];
       }
       if (Object.keys(defaultRunOptions).length > 0) body.defaultRunOptions = defaultRunOptions;
-      await target.post('/v2/acts', body);
+      const ref = idOf(await target.post('/v2/acts', body), item.key);
+      await own('actors', item.key, ref);
       await done('actors', item.key);
-      onTarget.add(item.key);
-      createdHere.set(item.key, item.id);
+      onTarget.set(item.key, ref);
+      createdHere.set(item.key, { source: item.id, target: ref });
       record('actors', item.label, 'created');
     })
   );
+  if (envVarsCopied) {
+    log('Note: Actor default environment variables are copied as they are (secret values too).');
+  }
 
   // ---- Versions (only of Actors this migration created)
   const versionItems = rowOf(plan, 'versions')?.items ?? [];
@@ -174,9 +229,9 @@ export async function copy(
       record('versions', item.label, 'skipped', 'the Actor is not created by this migration');
     }
   }
-  await mapLimit([...createdHere], concurrency, ([name, id]) =>
+  await mapLimit([...createdHere], concurrency, ([name, ids]) =>
     guarded('versions', name, async () => {
-      for (const v of await source.listAll<Obj>(`/v2/acts/${enc(id)}/versions`)) {
+      for (const v of await source.listAll<Obj>(`/v2/acts/${enc(ids.source)}/versions`)) {
         const num = str(v.versionNumber);
         if (!num) continue;
         const key = `${name}@${num}`;
@@ -198,7 +253,7 @@ export async function copy(
         } else if (v.envVars && typeof v.envVars === 'object') {
           body.envVars = v.envVars;
         }
-        await target.post(`/v2/acts/${enc(name)}/versions`, body);
+        await target.post(`/v2/acts/${enc(ids.target)}/versions`, body);
         await done('versions', key);
         record('versions', key, 'created');
       }
@@ -235,7 +290,7 @@ export async function copy(
             if (!(err instanceof MigrateApiError && err.status === 404)) throw err;
           }
         }
-        const body: Obj = { actId: actor, name: item.key };
+        const body: Obj = { actId: onTarget.get(actor), name: item.key };
         if (d.options) body.options = d.options;
         if (input !== undefined) body.input = input;
         await target.post('/v2/actor-tasks', body);
@@ -260,7 +315,7 @@ export async function copy(
         return;
       }
       const body: Obj = {
-        actorId: actor,
+        actorId: onTarget.get(actor),
         name: item.key,
         cronExpression: d.cronExpression,
         isEnabled: false,
@@ -269,7 +324,14 @@ export async function copy(
       if (d.input !== undefined && d.input !== null) body.input = d.input;
       await target.post('/v2/schedules', body);
       await done('schedules', item.key);
-      record('schedules', item.label, 'created', 'disabled');
+      record(
+        'schedules',
+        item.label,
+        'created',
+        actions.length > 1
+          ? `disabled; only the first of ${actions.length} actions was copied`
+          : 'disabled'
+      );
     })
   );
 
@@ -306,7 +368,7 @@ export async function copy(
           record('webhooks', item.label, 'failed', 'its Actor is not on the target');
           return;
         }
-        body.condition = { actorId: actor };
+        body.condition = { actorId: onTarget.get(actor) };
       }
       await target.post('/v2/webhooks', body);
       await done('webhooks', item.id);
@@ -325,23 +387,27 @@ export async function copy(
         record('datasets', name, 'already-copied');
         return;
       }
-      const resuming = name in store.state.datasetOffsets;
-      if (item.conflict && !resuming) {
-        record('datasets', name, 'skipped', 'already on the target');
+      let id = owned('datasets', name);
+      if (id === undefined) {
+        if (item.conflict) {
+          record('datasets', name, 'skipped', CONFLICT_NOTE);
+          return;
+        }
+        id = idOf(await target.post(`/v2/datasets?name=${enc(name)}`, {}), name);
+        store.state.datasetOffsets[name] = 0;
+        await own('datasets', name, id);
+      } else if (!(await lookup(`/v2/datasets/${enc(id)}`))) {
+        record('datasets', name, 'skipped', 'the dataset this migration created is gone');
         return;
       }
-      if (!resuming) {
-        // Written before the dataset exists: a crash in between must not turn
-        // our own half-copied dataset into a "conflict" on the next run.
-        store.state.datasetOffsets[name] = 0;
-        await store.save();
-      }
-      if (!item.conflict) await target.post(`/v2/datasets?name=${enc(name)}`, {});
+      const targetId = id;
+      const countOnTarget = async () =>
+        numberOf((await lookup(`/v2/datasets/${enc(targetId)}`))?.itemCount);
       const total = numberOf(data(await source.get(`/v2/datasets/${enc(item.id)}`)).itemCount);
-      let offset = store.state.datasetOffsets[name] ?? 0;
+      let offset = has(store.state.datasetOffsets, name) ? store.state.datasetOffsets[name]! : 0;
       // The target is the truth about what already arrived (a crash can fall
       // between a page landing and the state write).
-      const there = numberOf(data(await target.get(`/v2/datasets/${enc(name)}`)).itemCount);
+      const there = await countOnTarget();
       if (there !== undefined && there >= offset && (total === undefined || there <= total)) {
         offset = there;
       }
@@ -371,7 +437,12 @@ export async function copy(
           throw new MigrateApiError(`dataset "${name}": the source ignores offset; stopped paging`);
         }
         last = text;
-        await target.post(`/v2/datasets/${enc(name)}/items`, items);
+        const pageStart = offset;
+        // A 503 can arrive after the page landed: look before sending it again.
+        await target.post(`/v2/datasets/${enc(targetId)}/items`, items, async () => {
+          const n = await countOnTarget();
+          return n !== undefined && n >= pageStart + (items as unknown[]).length;
+        });
         offset += items.length;
         pushed += items.length;
         store.state.datasetOffsets[name] = offset;
@@ -384,6 +455,7 @@ export async function copy(
   );
 
   // ---- Named key-value stores, records with their content type
+  const slot = limiter(concurrency); // one budget for all stores' record transfers
   await mapLimit(rowOf(plan, 'keyValueStores')?.items ?? [], concurrency, (item) =>
     guarded('keyValueStores', item.label, async () => {
       const name = item.key;
@@ -391,17 +463,21 @@ export async function copy(
         record('keyValueStores', name, 'already-copied');
         return;
       }
-      const resuming = name in store.state.storeCursors;
-      if (item.conflict && !resuming) {
-        record('keyValueStores', name, 'skipped', 'already on the target');
+      let id = owned('keyValueStores', name);
+      if (id === undefined) {
+        if (item.conflict) {
+          record('keyValueStores', name, 'skipped', CONFLICT_NOTE);
+          return;
+        }
+        id = idOf(await target.post(`/v2/key-value-stores?name=${enc(name)}`, {}), name);
+        store.state.storeCursors[name] = '';
+        await own('keyValueStores', name, id);
+      } else if (!(await lookup(`/v2/key-value-stores/${enc(id)}`))) {
+        record('keyValueStores', name, 'skipped', 'the store this migration created is gone');
         return;
       }
-      if (!resuming) {
-        store.state.storeCursors[name] = '';
-        await store.save();
-      }
-      if (!item.conflict) await target.post(`/v2/key-value-stores?name=${enc(name)}`, {});
-      let cursor = store.state.storeCursors[name] ?? '';
+      const targetId = id;
+      let cursor = has(store.state.storeCursors, name) ? store.state.storeCursors[name]! : '';
       let records = 0;
       for (;;) {
         const page = data(
@@ -413,16 +489,18 @@ export async function copy(
         const keys = (Array.isArray(page.items) ? (page.items as Obj[]) : [])
           .map((k) => str(k.key))
           .filter((k): k is string => k !== undefined);
-        await mapLimit(keys, concurrency, async (key) => {
-          const rec = await source.getBytes(
-            `/v2/key-value-stores/${enc(item.id)}/records/${enc(key)}`
-          );
-          await target.put(
-            `/v2/key-value-stores/${enc(name)}/records/${enc(key)}`,
-            rec.data,
-            rec.contentType ?? 'application/octet-stream'
-          );
-        });
+        await mapLimit(keys, concurrency, (key) =>
+          slot(async () => {
+            const rec = await source.getBytes(
+              `/v2/key-value-stores/${enc(item.id)}/records/${enc(key)}`
+            );
+            await target.put(
+              `/v2/key-value-stores/${enc(targetId)}/records/${enc(key)}`,
+              rec.data,
+              rec.contentType ?? 'application/octet-stream'
+            );
+          })
+        );
         records += keys.length;
         const next =
           str(page.nextExclusiveStartKey) ?? (keys.length > 0 ? keys[keys.length - 1] : undefined);

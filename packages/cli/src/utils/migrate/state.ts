@@ -1,8 +1,13 @@
 /**
- * Resume state for `crc migrate`: which resources are already copied and how
- * far each dataset got. Keyed by the source and target display URLs (no
- * credentials, query or hash) and never holds a token. Written atomically
- * (temp file + rename) so an interrupt leaves the old or the new file whole.
+ * Resume state for `crc migrate`: which resources are already copied, which
+ * target resources this migration created (by id), and how far each dataset
+ * got. Keyed by the source and target display URLs plus the account ids the
+ * APIs report for the tokens (never the tokens, nor anything derived from
+ * them). Written atomically (temp file + rename) so an interrupt leaves the
+ * old or the new file whole.
+ *
+ * Every map is a null-prototype object and is read with `Object.hasOwn`, so a
+ * resource called `constructor` or `__proto__` is just another key.
  */
 
 import fs from 'node:fs/promises';
@@ -11,57 +16,118 @@ import { MigrateApiError } from './client.js';
 
 export const DEFAULT_STATE_FILE = '.crawlee-cloud-migrate.json';
 
+export type StateMap<T> = Record<string, T>;
+
 export interface MigrateState {
   version: 1;
   source: string;
   target: string;
+  /** Account ids the source and target report for the tokens in use. */
+  sourceUser: string | null;
+  targetUser: string | null;
   /** `<resource>:<key>` of every resource fully copied. */
-  completed: Record<string, true>;
+  completed: StateMap<true>;
+  /** Target id of each resource this migration created, `<resource>:<name>`. */
+  created: StateMap<string>;
   /** Items already pushed, per dataset name. */
-  datasetOffsets: Record<string, number>;
+  datasetOffsets: StateMap<number>;
   /** Start key of the page being copied, per key-value store name. */
-  storeCursors: Record<string, string>;
+  storeCursors: StateMap<string>;
 }
 
-export function emptyState(source: string, target: string): MigrateState {
-  return { version: 1, source, target, completed: {}, datasetOffsets: {}, storeCursors: {} };
+export interface Identity {
+  source: string;
+  target: string;
+  sourceUser?: string;
+  targetUser?: string;
+}
+
+export const newMap = <T>(): StateMap<T> => Object.create(null) as StateMap<T>;
+export const has = (map: object, key: string): boolean => Object.hasOwn(map, key);
+
+export function emptyState(id: Identity): MigrateState {
+  return {
+    version: 1,
+    source: id.source,
+    target: id.target,
+    sourceUser: id.sourceUser ?? null,
+    targetUser: id.targetUser ?? null,
+    completed: newMap(),
+    created: newMap(),
+    datasetOffsets: newMap(),
+    storeCursors: newMap(),
+  };
 }
 
 export function resolveStatePath(statePath: string | undefined): string {
   return path.resolve(statePath ?? path.join(process.cwd(), DEFAULT_STATE_FILE));
 }
 
-/** Loads the state for this source/target pair, or an empty one when there is no file. */
-export async function loadState(
-  file: string,
-  source: string,
-  target: string
-): Promise<MigrateState> {
+const bad = (what: string) =>
+  new MigrateApiError(
+    `The state file is malformed (${what}); fix or remove it, or pass another --state`
+  );
+
+function readMap<T>(raw: unknown, name: string, ok: (v: unknown) => boolean): StateMap<T> {
+  const out = newMap<T>();
+  if (raw === undefined) return out;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw bad(name);
+  for (const [k, v] of Object.entries(raw)) {
+    if (!ok(v)) throw bad(`${name}["${k.slice(0, 40)}"]`);
+    out[k] = v as T;
+  }
+  return out;
+}
+
+/** Loads the state for this migration, or an empty one when there is no file. */
+export async function loadState(file: string, id: Identity): Promise<MigrateState> {
   let raw: string;
   try {
     raw = await fs.readFile(file, 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyState(source, target);
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyState(id);
     throw new MigrateApiError('Cannot read the state file; check --state and its permissions');
   }
-  let parsed: Partial<MigrateState>;
+  let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(raw) as Partial<MigrateState>;
+    const p = JSON.parse(raw) as unknown;
+    if (typeof p !== 'object' || p === null || Array.isArray(p)) throw new Error('shape');
+    parsed = p as Record<string, unknown>;
   } catch {
     throw new MigrateApiError(
       'The state file is not valid JSON; fix or remove it, or pass another --state'
     );
   }
-  if (parsed.version !== 1 || parsed.source !== source || parsed.target !== target) {
+  if (parsed.version !== 1 || parsed.source !== id.source || parsed.target !== id.target) {
     throw new MigrateApiError(
       'The state file belongs to a different source/target pair; pass another --state, or remove it to start over'
     );
   }
+  const stored = (v: unknown) => (typeof v === 'string' ? v : null);
+  if (stored(parsed.sourceUser) !== (id.sourceUser ?? null)) {
+    throw new MigrateApiError(
+      'The state file was written for a different source account; pass another --state, or remove it to start over'
+    );
+  }
+  if (stored(parsed.targetUser) !== (id.targetUser ?? null)) {
+    throw new MigrateApiError(
+      'The state file was written for a different target account; pass another --state, or remove it to start over'
+    );
+  }
   return {
-    ...emptyState(source, target),
-    completed: parsed.completed ?? {},
-    datasetOffsets: parsed.datasetOffsets ?? {},
-    storeCursors: parsed.storeCursors ?? {},
+    ...emptyState(id),
+    completed: readMap<true>(parsed.completed, 'completed', (v) => v === true),
+    created: readMap<string>(parsed.created, 'created', (v) => typeof v === 'string' && v !== ''),
+    datasetOffsets: readMap<number>(
+      parsed.datasetOffsets,
+      'datasetOffsets',
+      (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0
+    ),
+    storeCursors: readMap<string>(
+      parsed.storeCursors,
+      'storeCursors',
+      (v) => typeof v === 'string'
+    ),
   };
 }
 
@@ -76,15 +142,20 @@ export class StateStore {
   ) {}
 
   isDone(key: string): boolean {
-    return this.state.completed[key] === true;
+    return has(this.state.completed, key);
   }
 
   save(): Promise<void> {
     const run = async () => {
       const tmp = `${this.file}.${process.pid}.${(this.counter += 1)}.tmp`;
       await fs.mkdir(path.dirname(this.file), { recursive: true });
-      await fs.writeFile(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
-      await fs.rename(tmp, this.file);
+      try {
+        await fs.writeFile(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+        await fs.rename(tmp, this.file);
+      } catch (err) {
+        await fs.rm(tmp, { force: true }).catch(() => undefined);
+        throw err;
+      }
     };
     const next = this.chain.then(run, run);
     this.chain = next.catch(() => undefined);

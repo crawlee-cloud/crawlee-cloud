@@ -54,6 +54,8 @@ export interface EndpointInfo {
   url: string;
   version?: string;
   user?: string;
+  /** Account id the API reports for the token (state-file identity). */
+  userId?: string;
 }
 
 export interface MigrationPlan {
@@ -83,7 +85,9 @@ async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo> {
     }
     throw err;
   }
-  const user = str(((me as { data?: Obj } | null)?.data ?? {}).username);
+  const meData = (me as { data?: Obj } | null)?.data ?? {};
+  const user = str(meData.username);
+  const userId = str(meData.id);
   let version: string | undefined;
   try {
     const health = (await client.get('/health', false)) as Obj | null;
@@ -91,7 +95,7 @@ async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo> {
   } catch {
     // /health is not part of the Apify API; the version is informational.
   }
-  return { url: displayUrl(client.baseUrl), version, user };
+  return { url: displayUrl(client.baseUrl), version, user, userId };
 }
 
 /** GET a list; a 404 means the API doesn't serve it. */

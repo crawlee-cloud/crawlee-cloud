@@ -120,8 +120,10 @@ export class ApifyApiClient {
       authenticated?: boolean;
       body?: string | Uint8Array;
       headers?: Record<string, string>;
+      /** Asked before each 429/503 retry; true means the write already landed, stop. */
+      beforeRetry?: () => Promise<boolean>;
     } = {}
-  ): Promise<Response> {
+  ): Promise<Response | undefined> {
     const url = `${this.baseUrl}${path}`;
     const where = `${method} ${path.split('?')[0]} on ${displayUrl(this.baseUrl)}`;
     for (let attempt = 0; ; attempt += 1) {
@@ -159,6 +161,7 @@ export class ApifyApiClient {
         await this.sleep(
           retryDelayMs(res.headers.get('retry-after'), attempt, this.maxRetryWaitMs)
         );
+        if (opts.beforeRetry && (await opts.beforeRetry())) return undefined;
         continue;
       }
       if (res.status === 429 || res.status === 503) {
@@ -190,31 +193,44 @@ export class ApifyApiClient {
 
   /** GET a path, returning the parsed JSON body. Throws MigrateApiError. */
   async get(path: string, authenticated = true): Promise<unknown> {
-    const res = await this.send('GET', path, { authenticated });
+    const res = (await this.send('GET', path, { authenticated }))!;
     return this.json(res, 'GET', path);
   }
 
   /** GET a path as bytes plus its content type (key-value store records). */
   async getBytes(path: string): Promise<{ data: Buffer; contentType: string | undefined }> {
-    const res = await this.send('GET', path, { headers: { Accept: '*/*' } });
+    const res = (await this.send('GET', path, { headers: { Accept: '*/*' } }))!;
     return {
       data: Buffer.from(await res.arrayBuffer()),
       contentType: res.headers.get('content-type') ?? undefined,
     };
   }
 
-  /** POST a JSON body (copy path only). */
-  async post(path: string, body: unknown): Promise<unknown> {
+  /**
+   * POST a JSON body (copy path only). With `beforeRetry`, a 429/503 is not
+   * retried blindly: the callback says whether the write already landed, in
+   * which case this returns null without sending it again.
+   */
+  async post(
+    path: string,
+    body: unknown,
+    beforeRetry?: () => Promise<boolean>
+  ): Promise<unknown> {
     const res = await this.send('POST', path, {
       body: JSON.stringify(body),
       headers: { 'Content-Type': 'application/json' },
+      beforeRetry,
     });
+    if (!res) return null;
     return this.json(res, 'POST', path, true);
   }
 
   /** PUT raw bytes with a content type (copy path only). */
   async put(path: string, body: Uint8Array, contentType: string): Promise<void> {
-    const res = await this.send('PUT', path, { body, headers: { 'Content-Type': contentType } });
+    const res = (await this.send('PUT', path, {
+      body,
+      headers: { 'Content-Type': contentType },
+    }))!;
     await res.arrayBuffer().catch(() => undefined);
   }
 

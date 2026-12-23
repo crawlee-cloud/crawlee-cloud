@@ -78,8 +78,8 @@ export function formatPlanJson(
     {
       dryRun: extra.dryRun,
       ...(extra.results ? { results: extra.results } : {}),
-      source: p.source,
-      target: p.target,
+      source: { ...p.source, userId: undefined },
+      target: { ...p.target, userId: undefined },
       estimatedBytes: p.estimatedBytes,
       bytesIncomplete: p.bytesIncomplete,
       resources: p.rows.map((r) => ({
@@ -173,20 +173,33 @@ export async function runMigrate(
       return 0;
     }
 
-    io.out(
-      options.json ? formatPlanJson(result, { dryRun: false }) : formatPlanTable(result, false)
-    );
     if (!options.yes) {
+      io.out(
+        options.json ? formatPlanJson(result, { dryRun: false }) : formatPlanTable(result, false)
+      );
       io.err('Nothing was written: re-run with --yes to copy.');
       return 2;
     }
+    // With --json stdout carries one document: the plan and results at the end.
+    if (!options.json) io.out(formatPlanTable(result, false));
 
     const stateFile = resolveStatePath(options.state);
-    const state = await loadState(stateFile, result.source.url, result.target.url);
+    const state = await loadState(stateFile, {
+      source: result.source.url,
+      target: result.target.url,
+      sourceUser: result.source.userId,
+      targetUser: result.target.userId,
+    });
     const store = new StateStore(stateFile, state);
     // Progress goes to stderr with --json so stdout stays one JSON document.
     const progress = (line: string) => (options.json ? io.err(safe(line)) : io.out(safe(line)));
     progress(`Copying; progress is saved in ${stateFile}`);
+    if (Object.keys(state.completed).length + Object.keys(state.created).length > 0) {
+      progress(
+        'Resuming: progress recorded in the state file is trusted, not re-checked against the ' +
+          'source; remove the file to start over.'
+      );
+    }
     let results: CopyResult[];
     try {
       results = await copy(result, sourceClient, targetClient, store, { log: progress });

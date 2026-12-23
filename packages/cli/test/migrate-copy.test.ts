@@ -32,6 +32,9 @@ interface Seed {
   stores?: Array<{ id: string; name?: string; records?: Record<string, [Buffer, string]> }>;
   tasks?: Obj[] | null;
   maxPage?: number;
+  userId?: string;
+  /** Delay (ms) before serving a KV record, to observe concurrency. */
+  recordDelay?: number;
 }
 
 interface Fake {
@@ -49,6 +52,9 @@ interface Fake {
     method: string;
     path: string;
   }) => { status: number; retryAfter?: string } | undefined;
+  /** Applies a dataset-items POST, then answers with this status instead. */
+  failAfterWrite?: () => number | undefined;
+  maxRecordsInFlight: number;
   close: () => Promise<void>;
 }
 
@@ -75,8 +81,10 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         Object.entries(s.records ?? {}).map(([k, [data, type]]) => [k, { data, type }])
       ),
     })),
+    maxRecordsInFlight: 0,
     close: async () => undefined,
   };
+  let inFlight = 0;
   const find = (list: Store[], ref: string) => list.find((s) => s.id === ref || s.name === ref);
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -106,13 +114,16 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         return res.end();
       }
       if (p === '/health') return json(200, { version: '1.0.0' });
-      if (p === '/v2/users/me') return json(200, { data: { username: 'tester' } });
+      if (p === '/v2/users/me')
+        return json(200, {
+          data: { username: 'tester', ...(seed.userId ? { id: seed.userId } : {}) },
+        });
       if (p === '/v2/acts' && method === 'GET') return list(f.acts);
       if (p === '/v2/acts' && method === 'POST') {
         const b = body() as Obj;
         f.posted.push({ path: p, body: b });
         f.acts.push({ id: `new-${String(b.name)}`, ...b });
-        return json(201, { data: b });
+        return json(201, { data: { id: `new-${String(b.name)}`, ...b } });
       }
       let m = /^\/v2\/acts\/([^/]+)$/.exec(p);
       if (m) return json(200, { data: f.acts.find((a) => a.id === m[1] || a.name === m[1]) });
@@ -164,7 +175,7 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
           if (!find(stores, name ?? '')) {
             stores.push({ id: `n-${name}`, name, items: [], records: new Map() });
           }
-          return json(201, { data: { name } });
+          return json(201, { data: { id: `n-${name}`, name } });
         }
         m = new RegExp(`^/v2/${base}/([^/]+)(/items|/keys|/records/(.+))?$`).exec(p);
         if (!m) continue;
@@ -180,6 +191,11 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
           const b = body() as Obj[];
           f.posted.push({ path: p, body: b });
           s.items.push(...b);
+          const late = f.failAfterWrite?.();
+          if (late) {
+            res.writeHead(late, { 'retry-after': '0' });
+            return res.end();
+          }
           return json(201, { data: {} });
         }
         if (m[2] === '/keys') {
@@ -203,8 +219,18 @@ async function startFake(seed: Seed = {}): Promise<Fake> {
         }
         const rec = s.records.get(key);
         if (!rec) return json(404, { error: 'no record' });
-        res.writeHead(200, { 'content-type': rec.type });
-        return res.end(rec.data);
+        const send = () => {
+          res.writeHead(200, { 'content-type': rec.type });
+          res.end(rec.data);
+        };
+        if (!seed.recordDelay) return send();
+        inFlight += 1;
+        f.maxRecordsInFlight = Math.max(f.maxRecordsInFlight, inFlight);
+        setTimeout(() => {
+          inFlight -= 1;
+          send();
+        }, seed.recordDelay);
+        return;
       }
       return json(404, { error: 'unknown' });
     });
@@ -305,7 +331,7 @@ describe('migrate --yes', () => {
     const order = tgt.posted.map((p) => p.path);
     expect(order).toEqual([
       '/v2/acts',
-      '/v2/acts/scraper/versions',
+      '/v2/acts/new-scraper/versions',
       '/v2/schedules',
       '/v2/webhooks',
     ]);
@@ -318,14 +344,14 @@ describe('migrate --yes', () => {
     // Schedules land disabled.
     expect(tgt.posted[2].body).toMatchObject({
       name: 'nightly',
-      actorId: 'scraper',
+      actorId: 'new-scraper',
       isEnabled: false,
       cronExpression: '0 3 * * *',
       input: { q: 1 },
     });
     // Webhook condition (mapped to the target's Actor name) and payload template are kept.
     expect(tgt.posted[3].body).toMatchObject({
-      condition: { actorId: 'scraper' },
+      condition: { actorId: 'new-scraper' },
       payloadTemplate: '{"run": {{resource}}}',
       requestUrl: 'https://hooks.example.com/p?secret=ZZZ',
     });
@@ -402,7 +428,10 @@ describe('migrate --yes', () => {
       version: 1,
       source: src.url,
       target: tgt.url,
+      sourceUser: null,
+      targetUser: null,
       completed: {},
+      created: { 'datasets:ds': 'n-ds' },
       datasetOffsets: { ds: 0 },
       storeCursors: {},
     });
@@ -434,7 +463,7 @@ describe('migrate --yes', () => {
     expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
       0
     );
-    expect(tgt.posted.map((p) => p.path)).toEqual(['/v2/acts', '/v2/acts/fresh/versions']);
+    expect(tgt.posted.map((p) => p.path)).toEqual(['/v2/acts', '/v2/acts/new-fresh/versions']);
     expect(tgt.datasets[0].items).toEqual([{ keep: true }]);
     expect(tgt.stores[0].records.get('r').data.toString()).toBe('tgt');
     expect(tgt.requests.filter((r) => r.method === 'PUT')).toHaveLength(0);
@@ -531,7 +560,10 @@ describe('migrate --yes', () => {
       version: 1,
       source: 'http://elsewhere',
       target: tgt.url,
+      sourceUser: null,
+      targetUser: null,
       completed: {},
+      created: {},
       datasetOffsets: {},
       storeCursors: {},
     });
@@ -583,5 +615,344 @@ describe('client retry', () => {
     await expect(client.get('/v2/acts')).rejects.toThrow(/HTTP 503 after 2 retries/);
     expect(waits).toEqual([50, 50]);
     expect(srv.requests).toHaveLength(3);
+  });
+});
+
+const writeState = (file: string, over: Record<string, unknown>, src: string, tgt: string) =>
+  fs.writeJson(file, {
+    version: 1,
+    source: src,
+    target: tgt,
+    sourceUser: null,
+    targetUser: null,
+    completed: {},
+    created: {},
+    datasetOffsets: {},
+    storeCursors: {},
+    ...over,
+  });
+const nonGet = (f: Fake) => f.requests.filter((r) => r.method !== 'GET');
+
+describe('migrate --yes: state identity and ownership', () => {
+  it('refuses a state file written for another account on the same hosts', async () => {
+    const src = await fake({ userId: 'u-src', acts: [{ id: 'a', name: 'x' }] });
+    const tgt = await fake({ userId: 'u-tgt' });
+    const { mod, state } = await setup(src.url);
+    await writeState(state, { sourceUser: 'someone-else', targetUser: 'u-tgt' }, src.url, tgt.url);
+    const before = await fs.readFile(state, 'utf8');
+    const c = capture();
+    expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
+      1
+    );
+    expect(everything(c)).toContain('different source account');
+    expect(nonGet(tgt)).toHaveLength(0);
+    expect(await fs.readFile(state, 'utf8')).toBe(before);
+
+    await writeState(state, { sourceUser: 'u-src', targetUser: 'other' }, src.url, tgt.url);
+    const c2 = capture();
+    expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c2.io)).toBe(
+      1
+    );
+    expect(everything(c2)).toContain('different target account');
+    expect(nonGet(tgt)).toHaveLength(0);
+  });
+
+  it('stores the account ids, and accepts them on the next run', async () => {
+    const src = await fake({ userId: 'u-src', acts: [{ id: 'a', name: 'x' }] });
+    const tgt = await fake({ userId: 'u-tgt' });
+    const { mod, state } = await setup(src.url);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    const saved = await fs.readJson(state);
+    expect([saved.sourceUser, saved.targetUser]).toEqual(['u-src', 'u-tgt']);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+  });
+
+  it('treats constructor, toString and __proto__ as ordinary names', async () => {
+    const names = ['constructor', 'toString', '__proto__'];
+    const src = await fake({
+      datasets: names.map((n, i) => ({ id: `d${i}`, name: n, items: items(2) })),
+      stores: names.map((n, i) => ({
+        id: `k${i}`,
+        name: n,
+        records: { r: [Buffer.from('s'), 'text/plain'] as [Buffer, string] },
+      })),
+    });
+    const tgt = await fake({
+      datasets: names.map((n, i) => ({ id: `td${i}`, name: n, items: [{ keep: i }] })),
+      stores: names.map((n, i) => ({ id: `tk${i}`, name: n })),
+    });
+    const { mod, state } = await setup(src.url);
+    const c = capture();
+    expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
+      0
+    );
+    expect(nonGet(tgt)).toHaveLength(0);
+    expect(everything(c)).not.toContain('already-copied');
+  });
+
+  it('copies a dataset called __proto__ and remembers it across runs', async () => {
+    const src = await fake({ datasets: [{ id: 'd', name: '__proto__', items: items(3) }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    expect(tgt.datasets[0].items).toHaveLength(3);
+    const writes = nonGet(tgt).length;
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    expect(nonGet(tgt)).toHaveLength(writes);
+  });
+
+  it.each([
+    ['string offset', { datasetOffsets: { ds: '5' } }],
+    ['negative offset', { datasetOffsets: { ds: -1 } }],
+    ['NaN offset (null in JSON)', { datasetOffsets: { ds: null } }],
+    ['fractional offset', { datasetOffsets: { ds: 1.5 } }],
+    ['array completed', { completed: [] }],
+    ['completed false', { completed: { 'actors:x': false } }],
+    ['numeric cursor', { storeCursors: { kv: 7 } }],
+    ['empty created id', { created: { 'actors:x': '' } }],
+  ])('refuses a malformed state file: %s', async (_name, over) => {
+    const src = await fake({ acts: [{ id: 'a', name: 'x' }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    await writeState(state, over, src.url, tgt.url);
+    const c = capture();
+    expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
+      1
+    );
+    expect(everything(c)).toContain('malformed');
+    expect(nonGet(tgt)).toHaveLength(0);
+  });
+
+  it('does not touch an Actor whose create failed but landed (name now present)', async () => {
+    const src = await fake({
+      acts: [{ id: 'a', name: 'x' }],
+      versions: { a: [{ versionNumber: '1' }] },
+    });
+    const tgt = await fake();
+    tgt.intercept = ({ method, path: p }) => {
+      if (method === 'POST' && p === '/v2/acts') {
+        tgt.acts.push({ id: 'landed', name: 'x' });
+        return { status: 500 };
+      }
+      return undefined;
+    };
+    const { mod, state } = await setup(src.url);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(1);
+    tgt.intercept = undefined;
+    tgt.requests.length = 0;
+    const c = capture();
+    expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
+      0
+    );
+    expect(nonGet(tgt)).toHaveLength(0);
+    expect(everything(c)).toContain('not created by this migration');
+  });
+
+  it('resumes into its own dataset by id after a crash before the first page', async () => {
+    const all = items(5);
+    const src = await fake({ datasets: [{ id: 'd', name: 'big', items: all }] });
+    const tgt = await fake();
+    let n = 0;
+    tgt.intercept = ({ method, path: p }) =>
+      method === 'POST' && p.endsWith('/items') && (n += 1) === 1 ? { status: 500 } : undefined;
+    const { mod, state } = await setup(src.url);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(1);
+    expect((await fs.readJson(state)).created['datasets:big']).toBe('n-big');
+    expect(tgt.datasets[0].items).toHaveLength(0);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+    expect(
+      tgt.requests
+        .filter((r) => r.method === 'POST' && r.path.endsWith('/items'))
+        .every((r) => r.path === '/v2/datasets/n-big/items')
+    ).toBe(true);
+  });
+
+  it('gives an Actor that was created but not marked done its versions on resume', async () => {
+    const src = await fake({
+      acts: [{ id: 'a', name: 'x' }],
+      versions: { a: [{ versionNumber: '1', sourceType: 'GIT_REPO' }] },
+    });
+    const tgt = await fake({ acts: [{ id: 'new-x', name: 'x' }] });
+    const { mod, state } = await setup(src.url);
+    await writeState(state, { created: { 'actors:x': 'new-x' } }, src.url, tgt.url);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    expect(tgt.posted.map((p) => p.path)).toEqual(['/v2/acts/new-x/versions']);
+  });
+
+  it('skips with a note when the resource it recorded is gone from the target', async () => {
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: items(2) }] });
+    const tgt = await fake({ datasets: [{ id: 'other', name: 'ds', items: [] }] });
+    const { mod, state } = await setup(src.url);
+    await writeState(
+      state,
+      { created: { 'datasets:ds': 'vanished' }, datasetOffsets: { ds: 0 } },
+      src.url,
+      tgt.url
+    );
+    const c = capture();
+    expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
+      0
+    );
+    expect(nonGet(tgt)).toHaveLength(0);
+    expect(everything(c)).toContain('is gone');
+  });
+});
+
+describe('migrate --yes: output and robustness', () => {
+  it('--json: stdout is exactly one JSON document', async () => {
+    const src = await fake({
+      acts: [{ id: 'a', name: 'x' }],
+      datasets: [{ id: 'd', name: 'ds', items: items(2) }],
+    });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    const c = capture();
+    expect(
+      await mod.runMigrate({ yes: true, json: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)
+    ).toBe(0);
+    const doc = JSON.parse(c.out.join('\n')) as { dryRun: boolean; results: unknown[] };
+    expect(doc.dryRun).toBe(false);
+    expect(doc.results.length).toBeGreaterThan(0);
+    expect(c.out).toHaveLength(1);
+  });
+
+  it('--json without --yes: stdout is one JSON document and exit is 2', async () => {
+    const src = await fake({ acts: [{ id: 'a', name: 'x' }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    const c = capture();
+    expect(await mod.runMigrate({ json: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
+      2
+    );
+    expect(() => JSON.parse(c.out.join('\n'))).not.toThrow();
+  });
+
+  it('leaks no secret from a failing webhook POST or a token-like source URL', async () => {
+    const SECRET = 'echoed-SECRET-zzzz9999';
+    const src = await fake({
+      acts: [{ id: 'a', name: 'x' }],
+      webhooks: [
+        { id: 'w', requestUrl: 'https://h.example.com/p', eventTypes: ['ACTOR.RUN.FAILED'] },
+      ],
+    });
+    const tgt = await fake();
+    tgt.intercept = ({ method, path: p }) =>
+      method === 'POST' && p === '/v2/webhooks' ? { status: 400 } : undefined;
+    const { mod, state } = await setup(src.url);
+    for (const json of [false, true]) {
+      const c = capture();
+      await mod.runMigrate({ yes: true, json, to: tgt.url, toToken: TGT_TOKEN, state }, c.io);
+      for (const t of [SRC_TOKEN, TGT_TOKEN, SECRET]) expect(everything(c)).not.toContain(t);
+    }
+    expect(await fs.readFile(state, 'utf8')).not.toContain(SECRET);
+
+    const { mod: mod2, state: state2 } = await setup(`${src.url}/?token=${SECRET}`);
+    const c = capture();
+    expect(
+      await mod2.runMigrate(
+        { yes: true, json: true, to: tgt.url, toToken: TGT_TOKEN, state: state2 },
+        c.io
+      )
+    ).toBe(1);
+    expect(everything(c)).not.toContain(SECRET);
+    expect(await fs.pathExists(state2)).toBe(false);
+  });
+
+  it('M1: does not resend a page that landed before a 503', async () => {
+    const all = items(20);
+    const src = await fake({ datasets: [{ id: 'd', name: 'ds', items: all }], maxPage: 10 });
+    const tgt = await fake();
+    let late = 0;
+    tgt.failAfterWrite = () => ((late += 1) === 1 ? 503 : undefined);
+    const { mod, state } = await setup(src.url);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    expect(tgt.datasets[0].items).toEqual(all);
+  });
+
+  it('M2: removes the temp file when the state cannot be written', async () => {
+    const { StateStore, emptyState } = await import('../src/utils/migrate/state.js');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crc-migrate-tmp-'));
+    scratch.push(dir);
+    const file = path.join(dir, 'state.json');
+    await fs.ensureDir(file); // rename onto a directory fails
+    const store = new StateStore(file, emptyState({ source: 'a', target: 'b' }));
+    await expect(store.save()).rejects.toThrow();
+    expect(await fs.readdir(dir)).toEqual(['state.json']);
+  });
+
+  it('M3: record transfers share one budget of 4 across stores', async () => {
+    const recs = Object.fromEntries(
+      Array.from({ length: 8 }, (_, i) => [
+        `r${i}`,
+        [Buffer.from('x'), 'text/plain'] as [Buffer, string],
+      ])
+    );
+    const src = await fake({
+      stores: [
+        { id: 'k1', name: 'a', records: recs },
+        { id: 'k2', name: 'b', records: recs },
+        { id: 'k3', name: 'c', records: recs },
+      ],
+      recordDelay: 30,
+    });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    expect(
+      await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io)
+    ).toBe(0);
+    expect(src.maxRecordsInFlight).toBeGreaterThan(1);
+    expect(src.maxRecordsInFlight).toBeLessThanOrEqual(4);
+    expect(tgt.stores.map((s) => s.records.size)).toEqual([8, 8, 8]);
+  });
+
+  it('notes: extra schedule actions and Actor envVars', async () => {
+    const src = await fake({
+      acts: [{ id: 'a', name: 'x', defaultRunOptions: { envVars: { K: 'v' } } }],
+      schedules: [
+        {
+          id: 's',
+          name: 'sch',
+          cronExpression: '* * * * *',
+          actions: [{ actorId: 'a' }, { actorId: 'a' }],
+        },
+      ],
+    });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    const c = capture();
+    expect(await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io)).toBe(
+      0
+    );
+    expect(everything(c)).toContain('only the first of 2 actions');
+    expect(everything(c)).toContain('environment variables are copied as they are');
+  });
+
+  it('resuming prints that recorded progress is trusted', async () => {
+    const src = await fake({ acts: [{ id: 'a', name: 'x' }] });
+    const tgt = await fake();
+    const { mod, state } = await setup(src.url);
+    await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, capture().io);
+    const c = capture();
+    await mod.runMigrate({ yes: true, to: tgt.url, toToken: TGT_TOKEN, state }, c.io);
+    expect(everything(c)).toContain('is trusted');
   });
 });
