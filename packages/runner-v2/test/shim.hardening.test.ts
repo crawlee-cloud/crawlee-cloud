@@ -29,15 +29,20 @@ interface Api {
   seen: Seen[];
   hang: boolean;
   aborted: number;
+  /** Body bytes received, finished or not. */
+  bytes: number;
   setCookie: boolean;
   location?: string;
 }
 async function api(): Promise<Api> {
-  const a: Api = { url: '', seen: [], hang: false, aborted: 0, setCookie: true };
+  const a: Api = { url: '', seen: [], hang: false, aborted: 0, bytes: 0, setCookie: true };
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('aborted', () => a.aborted++);
-    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('data', (c: Buffer) => {
+      a.bytes += c.length;
+      chunks.push(c);
+    });
     req.on('end', () => {
       a.seen.push({
         method: req.method ?? '',
@@ -310,6 +315,44 @@ describe('shim: a cap hit while the body still streams', () => {
       expect(status(out), `round ${round}`).toBe(413);
     }
     expect(a.seen).toEqual([]);
+    // the upstream request is never fed past the cap (and a request that was opened is aborted, not finished)
+    expect(a.bytes).toBeLessThanOrEqual(3 * ((1 << 20) + 65536));
+  });
+
+  it('cuts the connection when the drain window ends, even if the client keeps streaming', async () => {
+    const a = await api();
+    const { port } = await shim(a, { maxDecodedBytes: 1 << 20 });
+    const bomb = brotliCompressSync(Buffer.alloc(8 << 20));
+    const c = net.connect(port, '127.0.0.1');
+    socks.push(c);
+    let out = '';
+    let at413 = 0;
+    let closedAt = 0;
+    let sent = 0;
+    c.on('data', (d: Buffer) => {
+      out += d.toString();
+      if (!at413 && status(out) === 413) at413 = Date.now();
+    });
+    c.on('error', () => (closedAt ||= Date.now()));
+    c.on('close', () => (closedAt ||= Date.now()));
+    c.write(
+      'POST /v2/a?token=T HTTP/1.1\r\nHost: x\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n'
+    );
+    c.write(`${bomb.length.toString(16)}\r\n`);
+    c.write(bomb);
+    c.write('\r\n');
+    const iv = setInterval(() => {
+      if (c.destroyed) return;
+      sent += 65536;
+      c.write(`10000\r\n${'x'.repeat(65536)}\r\n`);
+    }, 2);
+    await new Promise((r) => setTimeout(r, 2200));
+    clearInterval(iv);
+    expect(at413).toBeGreaterThan(0);
+    expect(closedAt).toBeGreaterThan(0);
+    expect(closedAt - at413).toBeLessThan(300 + 500);
+    expect(a.bytes).toBeLessThanOrEqual((1 << 20) + 65536);
+    expect(sent).toBeGreaterThan(0);
   });
 });
 
@@ -588,6 +631,57 @@ describe('shim: fix round', () => {
       'GET /v2/key-value-stores/s/records/a%2Fb?token=T',
       'PUT /v2/key-value-stores/s/records/a%5Cb%2fc',
     ]);
+  });
+
+  it('a record path with an encoded key is judged on its resolved path and forwarded from it', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    for (const t of [
+      '/v2/key-value-stores/../records/a%2Fb',
+      '/%2E%2E/records/a%2Fb',
+      '/./records/a%2Fb',
+      '/v2/key-value-stores/%2e%2e/records/a%2Fb',
+      '/v2/actor-runs/../key-value-store/records/a%2Fb',
+    ]) {
+      const out = await raw(port, `GET ${t} HTTP/1.1\r\nHost: x\r\n\r\n`);
+      expect([400, 404], t).toContain(status(out));
+    }
+    expect(a.seen).toEqual([]);
+    const ok = await raw(
+      port,
+      'GET /v2/key-value-stores/s/records/a%2Fb%22x HTTP/1.1\r\nHost: x\r\n\r\n'
+    );
+    expect(status(ok)).toBe(200);
+    const ok2 = await raw(
+      port,
+      'GET /v2/key-value-stores/s/records/a%2Fb"x HTTP/1.1\r\nHost: x\r\n\r\n'
+    );
+    expect(status(ok2)).toBe(200);
+    expect(a.seen.map((x) => x.url)).toEqual([
+      '/v2/key-value-stores/s/records/a%2Fb%22x',
+      '/v2/key-value-stores/s/records/a%2Fb%22x',
+    ]);
+  });
+
+  it('the run-scoped record path takes an encoded key too, with the same refusals', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    const base = '/v2/actor-runs/r1/key-value-store/records';
+    for (const t of [
+      `${base}/%2E%2E`,
+      `${base}/a%00b`,
+      `${base}/%2F..%2F`,
+      `${base}/a%2Fb/extra`,
+      '/v2/actor-runs/r%2F1/key-value-store/records/a',
+      '/v2/actor-runs/r1/other/records/a%2Fb',
+    ]) {
+      const out = await raw(port, `GET ${t} HTTP/1.1\r\nHost: x\r\n\r\n`);
+      expect(status(out), t).toBe(400);
+    }
+    expect(a.seen).toEqual([]);
+    const g = await raw(port, `GET ${base}/a%2Fb?token=T HTTP/1.1\r\nHost: x\r\n\r\n`);
+    expect(status(g)).toBe(200);
+    expect(a.seen.map((x) => x.url)).toEqual([`${base}/a%2Fb?token=T`]);
   });
 
   it('still refuses encoded separators outside the key, and dot or NUL keys', async () => {

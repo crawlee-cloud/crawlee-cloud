@@ -345,20 +345,24 @@ export class RunProxies {
     } catch (e) {
       first = e;
     }
-    // a full pool may be full because of the leftover itself (it holds the only free /24's range)
-    if (NAME_TAKEN.test(why(first)) || first instanceof NetworkPoolsError) {
-      this.o.log('a run network with the same name was left behind; removing it');
+    // a full pool may be full because of the leftover itself (it holds the only free /24's range): then there is a
+    // same-name network to look for, and only one that exists is cleaned up and retried
+    const named = NAME_TAKEN.test(why(first));
+    if (named || first instanceof NetworkPoolsError) {
       const selfId = await this.selfId().catch(() => null);
       const stale = await this.docker.inspectNetwork(name).catch(() => null);
-      // only a network nothing but this runner is on: a container on it means it is still in use
-      if (stale && Object.keys(stale.containers).every((id) => id === selfId)) {
-        if (selfId) await this.docker.disconnectNetwork(name, selfId).catch(() => {});
-        await this.docker.removeNetwork(name).catch(() => {});
-      }
-      try {
-        return await this.createInPool(name, labels);
-      } catch (e) {
-        first = e;
+      if (named || stale) {
+        this.o.log('a run network with the same name was left behind; removing it');
+        // only a network nothing but this runner is on: a container on it means it is still in use
+        if (stale && Object.keys(stale.containers).every((id) => id === selfId)) {
+          if (selfId) await this.docker.disconnectNetwork(name, selfId).catch(() => {});
+          await this.docker.removeNetwork(name).catch(() => {});
+        }
+        try {
+          return await this.createInPool(name, labels);
+        } catch (e) {
+          first = e;
+        }
       }
     }
     if (first instanceof NetworkPoolsError) {

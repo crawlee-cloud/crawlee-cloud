@@ -193,17 +193,13 @@ export class ApiShim {
       }
     }
     // an encoded separator could be decoded and normalised by an origin or CDN further on, leaving /v2/. The one
-    // place it is allowed is the final key segment of a record URL (keys such as `a/b` are legal), and that path
-    // is forwarded exactly as received.
-    const rawPath = raw.split('?')[0] ?? '';
-    let rawTarget: string | undefined;
-    if (parsed) {
-      const rec = RECORD_PATH.exec(rawPath);
-      if (rec) {
-        if (!safeKeySegment(rec[2] ?? '') || /%(2f|5c)/i.test(rec[1] ?? '')) parsed = null;
-        else if (/%(2f|5c)/i.test(rec[2] ?? '')) rawTarget = rawPath;
-      } else if (/%(2f|5c)/i.test(rawPath)) parsed = null;
-    }
+    // place it is allowed is the final key segment of a record URL (keys such as `a/b` are legal). Everything is
+    // judged on the parsed path (dot segments resolved), and that same path is what is forwarded: WHATWG keeps
+    // %2F and %5C encoded, so a key arrives byte for byte.
+    // (the target as sent is judged too: a `%2E%2E` key is a dot segment to the parser, so it would vanish from the
+    // parsed path)
+    if (parsed && !(allowedPath(raw.split('?')[0] ?? '') && allowedPath(parsed.pathname)))
+      parsed = null;
     if (!parsed) {
       res.statusCode = 400;
       res.setHeader('content-type', 'application/json');
@@ -221,7 +217,7 @@ export class ApiShim {
       req.resume();
       return;
     }
-    const target = `${rawTarget ?? parsed.pathname}${parsed.search}`;
+    const target = `${parsed.pathname}${parsed.search}`;
     for (const i of this.o.interceptors ?? []) {
       const answer = await i.beforeForward({
         method: req.method ?? 'GET',
@@ -272,8 +268,32 @@ async function sendResponse(res: http.ServerResponse, r: Response): Promise<void
   res.end();
 }
 
-/** `/v2/key-value-stores/<id>/records/<key>`: group 1 is the store id, group 2 the key segment, both still encoded. */
-const RECORD_PATH = /^\/v2\/key-value-stores\/([^/]+)\/records\/([^/]+)$/;
+/**
+ * The record URLs whose final key segment may hold an encoded separator: group 1 is the store's or run's id, group
+ * 2 the key, both still encoded.
+ */
+const RECORD_PATHS = [
+  /^\/v2\/key-value-stores\/([^/]+)\/records\/([^/]+)$/,
+  /^\/v2\/actor-runs\/([^/]+)\/key-value-store\/records\/([^/]+)$/,
+];
+
+/** Whether `path` carries an encoded separator only where a record key may, and then only a safe key and id. */
+function allowedPath(path: string): boolean {
+  const rec = RECORD_PATHS.map((r) => r.exec(path)).find(Boolean);
+  if (rec) return safeKeySegment(rec[2] ?? '') && safeIdSegment(rec[1] ?? '');
+  return !/%(2f|5c)/i.test(path);
+}
+
+/** An id that is a dot segment once decoded, or holds an encoded separator, is refused. */
+function safeIdSegment(seg: string): boolean {
+  let d: string;
+  try {
+    d = decodeURIComponent(seg);
+  } catch {
+    return false;
+  }
+  return d !== '.' && d !== '..' && !/%(2f|5c)/i.test(seg);
+}
 
 /** A key segment that decodes to, or holds between separators, a dot segment, or holds a NUL (or is not valid percent-encoding) is refused. */
 function safeKeySegment(seg: string): boolean {
