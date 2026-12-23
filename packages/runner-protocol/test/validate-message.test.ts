@@ -89,7 +89,7 @@ const EXPECTED_REQUIRED: Record<string, string[]> = {
   'timer.fired': ['timer'],
 };
 const EXPECTED_ID_FIELDS: Record<string, string[]> = {
-  'api.create_run': ['runId', 'retryOf'],
+  'api.create_run': ['runId', 'retryOf', 'lineageId'],
   'api.abort': ['runId'],
   'api.metamorph': ['runId'],
   'api.reboot': ['runId'],
@@ -101,7 +101,7 @@ const EXPECTED_ID_FIELDS: Record<string, string[]> = {
   'host.mark_unrecoverable': ['runId'],
   'host.prune_runs': [],
   'host.runner_removed': ['runnerId'],
-  'api.resurrect_run': ['runId', 'retryOf'],
+  'api.resurrect_run': ['runId', 'retryOf', 'lineageId'],
   'runner.hello': [...CONN, 'instanceId'],
   'runner.ping': CONN,
   'runner.metrics': CONN,
