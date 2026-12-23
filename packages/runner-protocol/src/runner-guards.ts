@@ -7,6 +7,7 @@ import { UPDATE_HEALTH_DEADLINE_MS } from './constants.js';
 import type { SealedJobSpec, ServerMessage } from './types.js';
 import { ipKind, isRefusedAddress, normalizeHost } from './addresses.js';
 import { MAX_ID_LENGTH } from './validate.js';
+import { parseWelcomeFeatures } from './reports.js';
 
 // ── Job spec hard refusals ─────────────────────────────────────────────────
 //
@@ -296,6 +297,11 @@ function parseJobSpecEnvelope(v: unknown): SealedJobSpec | null {
   return { v: 1, epk: o.epk as string, iv: o.iv as string, ct: o.ct as string };
 }
 
+/** A machine-readable refusal code: 1 to 64 characters. */
+const shortCode: FieldCheck = (v) => typeof v === 'string' && v.length > 0 && v.length <= 64;
+/** A human-readable message: at most 4096 characters. */
+const longText: FieldCheck = (v) => typeof v === 'string' && v.length <= 4096;
+
 const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, FieldCheck>> = {
   offer: { runId: id, epoch: positive, leaseTtlMs: positive },
   lease_revoked: { runId: id, epoch: nonNegative, reason: text },
@@ -304,8 +310,10 @@ const SERVER_MESSAGE_FIELDS: Record<ServerMessage['type'], Record<string, FieldC
   reboot: { runId: id, epoch: positive, n: positive },
   ack: { runId: id, seq: positive },
   queue_opened: { runId: id, queueName: id },
+  queue_refused: { runId: id, queueName: id, code: shortCode, message: longText },
   drain: {},
   resume: {},
+  welcome: {},
 };
 
 /**
@@ -348,6 +356,24 @@ export function parseServerMessage(
   // A metamorph without its new spec is meaningless: the runner has nothing to run.
   if (type === 'metamorph' && out.jobSpec === undefined) {
     return { ok: false, error: 'metamorph: missing field "jobSpec"' };
+  }
+  if (type === 'queue_opened' && o.hosted !== undefined && o.hosted !== null) {
+    // hosted absent, false or null is a local open. A host that keeps the
+    // queue itself says hosted:true and names the storage to use.
+    if (o.hosted === true) {
+      if (!id(o.queueId)) {
+        return { ok: false, error: 'queue_opened: hosted needs hosted:true and a queueId' };
+      }
+      out.hosted = true;
+      out.queueId = o.queueId;
+    } else if (o.hosted !== false) {
+      return { ok: false, error: 'queue_opened: hosted must be true, false or absent' };
+    }
+  }
+  if (type === 'welcome') {
+    // optional; a malformed list is dropped, never fatal
+    const features = parseWelcomeFeatures(o.features);
+    if (features) out.features = features;
   }
   // Only the known fields are copied: extra fields never reach the runner.
   return { ok: true, message: out as unknown as ServerMessage };

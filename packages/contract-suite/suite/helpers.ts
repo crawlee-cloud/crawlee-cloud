@@ -224,6 +224,38 @@ export async function settledQueue<T extends QueueCounters | undefined>(
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Read the page out of a raw `GET .../requests` response, failing with the
+ * status and body when the target did not answer 200 with a `data.items` list.
+ */
+export function rawRequestsPage(raw: { status: number; body: unknown }): {
+  items: { id: string }[];
+  limit: number;
+} {
+  expect(raw.status, `raw exclusiveStartId page: ${JSON.stringify(raw.body)}`).toBe(200);
+  const data = (raw.body as { data?: { items?: { id: string }[]; limit: number } } | null)?.data;
+  expect(Array.isArray(data?.items), 'raw page has no data.items').toBe(true);
+  return data as { items: { id: string }[]; limit: number };
+}
+
+/**
+ * The cursor from a first page must be a non-empty string, and the page read
+ * with it must be the same page the raw `exclusiveStartId` form returned.
+ */
+export function expectCursorPage(
+  page1: { items: { id: string }[]; nextCursor?: string | null },
+  cursorPage: { items: { id: string }[] },
+  exclusiveStartPage: { items: { id: string }[] }
+): void {
+  expect(
+    typeof page1.nextCursor === 'string' && page1.nextCursor.length > 0,
+    `page 1 returned no usable nextCursor (${JSON.stringify(page1.nextCursor)})`
+  ).toBe(true);
+  const ids = cursorPage.items.map((i) => i.id);
+  for (const seen of page1.items) expect(ids).not.toContain(seen.id);
+  expect(ids).toEqual(exclusiveStartPage.items.map((i) => i.id));
+}
+
 /** Assert a captured call succeeded; the failure message carries the status and error type. */
 export function expectOk(c: Captured<unknown>): void {
   expect(c.ok, c.ok ? '' : `expected success, got ${JSON.stringify(c.error)}`).toBe(true);

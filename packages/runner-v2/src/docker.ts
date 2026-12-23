@@ -10,6 +10,7 @@ import http from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { JobSpecMount } from '@crawlee-cloud/runner-protocol';
+import { scrubSecrets } from './pullReport.js';
 
 export interface ContainerRequest {
   name: string;
@@ -90,12 +91,18 @@ export interface DockerEngine {
   ): Promise<void>;
   /** Containers (running or exited) carrying every given label. */
   listContainers(labels: Record<string, string>): Promise<ContainerInfo[]>;
-  /** An internal bridge network (no route out, no published ports). Returns its id. */
-  createNetwork(name: string, labels: Record<string, string>): Promise<string>;
+  /**
+   * An internal bridge network (no route out, no published ports). Returns its id. `subnet` (IPv4 CIDR): the
+   * network's own subnet; only a network made with one lets a container ask for its address on it.
+   */
+  createNetwork(name: string, labels: Record<string, string>, subnet?: string): Promise<string>;
+  /** The IPv4 subnets of every network on the daemon, whoever made them. */
+  listSubnets(): Promise<string[]>;
   inspectNetwork(idOrName: string): Promise<NetworkInfo | null>;
   /** Ids of the networks carrying every given label. */
   listNetworks(labels: Record<string, string>): Promise<string[]>;
-  connectNetwork(network: string, container: string): Promise<void>;
+  /** `ipv4`: the address to take on the network (the call fails when it is not free). */
+  connectNetwork(network: string, container: string, ipv4?: string): Promise<void>;
   /** Forced; a container or network that is gone, or not connected, is not an error. */
   disconnectNetwork(network: string, container: string): Promise<void>;
   /** A network that is gone is not an error. */
@@ -222,7 +229,17 @@ export class SocketDocker implements DockerEngine {
   }
 
   async pullImage(ref: string): Promise<void> {
-    const auth = await this.registryAuth(ref);
+    const login = await this.registryAuth(ref);
+    try {
+      await this.pull(ref, login?.header ?? null);
+    } catch (e) {
+      // a registry may echo the login back in its error: it never leaves this function
+      if (!login || !(e instanceof DockerError)) throw e;
+      throw new DockerError(scrubSecrets(e.message, login.secrets), e.status);
+    }
+  }
+
+  private async pull(ref: string, auth: string | null): Promise<void> {
     const r = await this.request(
       'POST',
       `/images/create?fromImage=${encodeURIComponent(ref)}`,
@@ -247,7 +264,7 @@ export class SocketDocker implements DockerEngine {
    * The login this machine already has (`docker login` writes `config.json`): only inline `auths` entries are read,
    * not credential helpers. The credential goes to the Docker daemon in the pull request and nowhere else.
    */
-  private async registryAuth(ref: string): Promise<string | null> {
+  private async registryAuth(ref: string): Promise<{ header: string; secrets: string[] } | null> {
     let cfg: { auths?: Record<string, { auth?: string }> };
     try {
       cfg = JSON.parse(
@@ -268,10 +285,12 @@ export class SocketDocker implements DockerEngine {
     if (!username || !rest.length) return null;
     // base64url WITH its `=` padding, as the Docker CLI sends it: the daemon decodes with Go's padded URL decoder,
     // which drops an unpadded last group, so the JSON breaks and the pull silently goes out without credentials
-    return Buffer.from(JSON.stringify({ username, password: rest.join(':') }))
+    const password = rest.join(':');
+    const header = Buffer.from(JSON.stringify({ username, password }))
       .toString('base64')
       .replace(/\+/g, '-')
       .replace(/\//g, '_');
+    return { header, secrets: [password, entry.auth, header, `${username}:${password}`] };
   }
 
   async volumeExists(name: string): Promise<boolean> {
@@ -445,7 +464,11 @@ export class SocketDocker implements DockerEngine {
     return out;
   }
 
-  async createNetwork(name: string, labels: Record<string, string>): Promise<string> {
+  async createNetwork(
+    name: string,
+    labels: Record<string, string>,
+    subnet?: string
+  ): Promise<string> {
     const r = await this.ok('POST', '/networks/create', {
       Name: name,
       Driver: 'bridge',
@@ -456,6 +479,7 @@ export class SocketDocker implements DockerEngine {
       CheckDuplicate: true,
       Labels: labels,
       Options: { 'com.docker.network.bridge.enable_icc': 'true' },
+      ...(subnet ? { IPAM: { Driver: 'default', Config: [{ Subnet: subnet }] } } : {}),
     });
     return (JSON.parse(r.body.toString()) as { Id: string }).Id;
   }
@@ -483,15 +507,24 @@ export class SocketDocker implements DockerEngine {
     };
   }
 
+  async listSubnets(): Promise<string[]> {
+    const r = await this.ok('GET', '/networks');
+    const rows = JSON.parse(r.body.toString()) as NetworkJson[];
+    return rows.flatMap((n) =>
+      (n.IPAM?.Config ?? []).map((c) => c.Subnet ?? '').filter((s) => s && !s.includes(':'))
+    );
+  }
+
   async listNetworks(labels: Record<string, string>): Promise<string[]> {
     const filters = JSON.stringify({ label: Object.entries(labels).map(([k, v]) => `${k}=${v}`) });
     const r = await this.ok('GET', `/networks?filters=${encodeURIComponent(filters)}`);
     return (JSON.parse(r.body.toString()) as Array<{ Id: string }>).map((n) => n.Id);
   }
 
-  async connectNetwork(network: string, container: string): Promise<void> {
+  async connectNetwork(network: string, container: string, ipv4?: string): Promise<void> {
     await this.ok('POST', `/networks/${encodeURIComponent(network)}/connect`, {
       Container: container,
+      ...(ipv4 ? { EndpointConfig: { IPAMConfig: { IPv4Address: ipv4 } } } : {}),
     });
   }
 

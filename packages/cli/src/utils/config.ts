@@ -55,7 +55,7 @@ async function readProfileFile(): Promise<ProfileFile> {
 
   // Already in profile shape: it has a `profiles` object.
   if (raw && typeof raw === 'object' && 'profiles' in raw) {
-    return raw as ProfileFile;
+    return raw;
   }
 
   // Legacy flat shape: { apiBaseUrl, token, registryUrl }. Wrap it as the
@@ -126,7 +126,7 @@ export async function saveConfig(
   const profiles = file.profiles ?? {};
   const existing = profiles[name] ?? { apiBaseUrl: '', token: '' };
 
-  profiles[name] = { ...existing, ...config } as CLIConfig;
+  profiles[name] = { ...existing, ...config };
 
   const next: ProfileFile = {
     activeProfile: options.setActive ? name : (file.activeProfile ?? name),
@@ -200,4 +200,36 @@ export async function removeProfile(name: string): Promise<void> {
 export async function getActiveProfileName(): Promise<string> {
   const file = await readProfileFile();
   return activeProfileName(file);
+}
+
+/**
+ * Full config (token included) of one saved profile, without env-var
+ * overrides. Returns undefined if the profile doesn't exist. Callers must
+ * never print the token.
+ */
+export async function getProfileConfig(name: string): Promise<CLIConfig | undefined> {
+  const file = await readProfileFile();
+  return file.profiles?.[name];
+}
+
+/** Compare API base URLs ignoring a trailing slash; only the origin is case-insensitive. */
+function sameApiUrl(a: string, b: string): boolean {
+  // Only the origin is case-insensitive; the path is not.
+  const norm = (u: string) => {
+    try {
+      const x = new URL(u.trim());
+      return `${x.origin}${x.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      return u.trim().replace(/\/+$/, '');
+    }
+  };
+  return norm(a) === norm(b);
+}
+
+/** The saved profile whose apiBaseUrl equals `url`, if any (token included). */
+export async function findProfileByApiUrl(url: string): Promise<CLIConfig | undefined> {
+  const file = await readProfileFile();
+  return Object.values(file.profiles ?? {}).find(
+    (p) => p.apiBaseUrl && sameApiUrl(p.apiBaseUrl, url)
+  );
 }
