@@ -338,6 +338,13 @@ class Tx {
     this.changed = true;
   }
 
+  deleteRunner(id: string): void {
+    if (this.runners === this.base.runners) this.runners = { ...this.base.runners };
+    delete this.runners[id];
+    this.ownRunners.delete(id);
+    this.changed = true;
+  }
+
   takeOrder(): number {
     this.changed = true;
     return this.nextOrder++;
@@ -913,6 +920,22 @@ function withdrawOffersTo(tx: Tx, runnerId: string, reason: string): void {
   }
 }
 
+/**
+ * A hello on the same connection can change labels or exclusive labels. Offers
+ * (LEASED) that the new values no longer fit go back to the queue, not counted
+ * as a decline. Leases already past accept (STARTING, RUNNING, ...) are left alone.
+ */
+function withdrawUnfitOffers(tx: Tx, r: RunnerRecord): void {
+  for (const id of [...tx.activeIds()]) {
+    const run = tx.run(id)!;
+    if (run.status !== 'LEASED' || run.runnerId !== r.id) continue;
+    const fits =
+      run.labels.every((l) => r.labels.includes(l)) &&
+      (r.exclusiveLabels ?? []).every((l) => run.labels.includes(l));
+    if (!fits) withdrawOffer(tx, tx.mutRun(run.id), 'labels_changed', false);
+  }
+}
+
 function onDrain(tx: Tx, runnerId: string): Outcome {
   if (!tx.runner(runnerId))
     return reject('unknown_runner', `runner ${runnerId} is not enrolled`, { runnerId });
@@ -946,6 +969,7 @@ function onEnrolled(tx: Tx, runnerId: string): Outcome {
       instanceId: null,
       capacity: { slots: 0, memoryMb: 0 },
       labels: [],
+      exclusiveLabels: [],
       lastSeenAt: null,
       offline: false,
       offlineCheckAt: null,
@@ -967,6 +991,32 @@ function onEnrolled(tx: Tx, runnerId: string): Outcome {
   }
   m.revoked = false;
   m.swaps = [];
+  return {};
+}
+
+function onRemoved(tx: Tx, runnerId: string): Outcome {
+  const r = tx.runner(runnerId);
+  if (!r) return {};
+  // A LOST run doesn't count: its machine has stopped answering. It keeps its
+  // runnerId (lease accounting and the lost message need it).
+  const busy = tx.activeIds().some((id) => {
+    const run = tx.run(id)!;
+    return run.runnerId === runnerId && run.status !== 'LOST';
+  });
+  if (busy) {
+    return reject('runner_busy', `runner ${runnerId} is offered or holds a run`, { runnerId });
+  }
+  // The only timer that belongs to a runner; run timers stay with their runs.
+  tx.cancel({ kind: 'offline', runnerId });
+  if (r.connectionId !== null) {
+    tx.emit({
+      type: 'close_socket',
+      runnerId,
+      connectionId: r.connectionId,
+      reason: 'runner_removed',
+    });
+  }
+  tx.deleteRunner(runnerId);
   return {};
 }
 
@@ -1060,6 +1110,7 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   r.instanceId = m.instanceId;
   r.capacity = { ...m.capacity };
   r.labels = [...m.labels];
+  r.exclusiveLabels = [...(m.exclusiveLabels ?? [])];
   r.lastSeenAt = tx.now;
   r.offline = false;
   if (wasAway) tx.emit({ type: 'runner_status_changed', runnerId: r.id, status: 'online' });
@@ -1068,6 +1119,7 @@ function onHello(tx: Tx, m: Extract<Message, { type: 'runner.hello' }>): Outcome
   // ignored as stale, so withdraw them here (to the new socket) rather than
   // let each wait out its timeout and count as a decline.
   if (replaced) withdrawOffersTo(tx, r.id, 'replaced');
+  else withdrawUnfitOffers(tx, r);
   // The current mode, every time: a drain or resume sent while the runner had
   // no socket was dropped, and a runner may keep its mode across reconnects.
   tx.sendToRunner(r.id, { type: r.mode === 'active' ? 'resume' : 'drain' });
@@ -1367,6 +1419,8 @@ function handle(tx: Tx, m: Message): Outcome {
       return {};
     case 'host.runner_enrolled':
       return onEnrolled(tx, m.runnerId);
+    case 'host.runner_removed':
+      return onRemoved(tx, m.runnerId);
     case 'host.mark_unrecoverable':
       return onMarkUnrecoverable(tx, m.runId, m.reason);
     case 'host.prune_runs':
@@ -1478,7 +1532,8 @@ function dispatch(tx: Tx): void {
       return (
         u.slots < r.capacity.slots &&
         u.memoryMb + q.memoryMb <= r.capacity.memoryMb &&
-        q.labels.every((l) => r.labels.includes(l))
+        q.labels.every((l) => r.labels.includes(l)) &&
+        (r.exclusiveLabels ?? []).every((l) => q.labels.includes(l))
       );
     });
 
@@ -1518,7 +1573,14 @@ function dispatch(tx: Tx): void {
       continue;
     }
     const free = (r: RunnerRecord) => r.capacity.slots - (usage.get(r.id)?.slots ?? 0);
-    candidates.sort((a, b) => free(b) - free(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    // Reserved runners first, packed (fewest free) so idle ones show up; then the others, most free first.
+    const reserved = (r: RunnerRecord) => ((r.exclusiveLabels ?? []).length > 0 ? 1 : 0);
+    candidates.sort(
+      (a, b) =>
+        reserved(b) - reserved(a) ||
+        (reserved(a) ? free(a) - free(b) : free(b) - free(a)) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    );
     const chosen = candidates[0]!;
     run.epoch += 1;
     run.runnerId = chosen.id;
