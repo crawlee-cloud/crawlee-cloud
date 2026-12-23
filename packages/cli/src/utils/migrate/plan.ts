@@ -54,6 +54,8 @@ export interface EndpointInfo {
   url: string;
   version?: string;
   user?: string;
+  /** Account id the API reports for the token (state-file identity). */
+  userId?: string;
 }
 
 export interface MigrationPlan {
@@ -83,7 +85,7 @@ async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo & { us
     }
     throw err;
   }
-  const meData = ((me as { data?: Obj } | null)?.data ?? {}) as Obj;
+  const meData = (me as { data?: Obj } | null)?.data ?? {};
   const user = str(meData.username);
   const userId = str(meData.id);
   let version: string | undefined;
@@ -194,8 +196,9 @@ const NOT_MOVED: Array<[ResourceKey, string, string]> = [
 
 export async function plan(source: ApifyApiClient, target: ApifyApiClient): Promise<MigrationPlan> {
   const [sourceMe, targetMe] = [await endpointInfo(source), await endpointInfo(target)];
-  const { userId: sourceUserId, ...sourceInfo } = sourceMe;
-  const { userId: _targetUserId, ...targetInfo } = targetMe;
+  const sourceInfo = sourceMe;
+  const targetInfo = targetMe;
+  const sourceUserId = sourceMe.userId;
   const rows: PlanRow[] = [];
   let estimatedBytes = 0;
   let unknownSizes = 0;
