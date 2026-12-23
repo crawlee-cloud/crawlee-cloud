@@ -117,8 +117,17 @@ export interface RunRecord {
   /** Completed reboots. Missing means 0. */
   restartCount?: number;
   /**
-   * A metamorph or reboot the runner has been asked for and has not answered. `n` is the count the request will
-   * reach once answered (the stored count + 1). At most one at a time; cleared when the run finishes.
+   * The highest metamorph / reboot number issued in the current epoch. Missing means the completed count, so a
+   * record stored before this field behaves as before. It is kept when a pending request is cleared, so an issued
+   * `n` is never issued again within an epoch (the sealed spec's AAD names `n`); a new epoch starts it afresh,
+   * which is safe because the AAD names the epoch too.
+   */
+  lastMetamorphN?: number;
+  lastRebootN?: number;
+  /**
+   * A metamorph or reboot the runner has been asked for and has not answered. `n` is the number issued
+   * (the highest issued so far in this epoch + 1). At most one at a time; cleared when the run finishes or the
+   * runner reconnects without the capability.
    */
   pendingTransform?: { kind: 'metamorph' | 'reboot'; n: number };
 }

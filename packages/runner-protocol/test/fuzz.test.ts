@@ -140,6 +140,8 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
   // Highest restartCount / transformCount per run: they never go down while the record lives.
   const highRestart = new Map<string, number>();
   const highTransform = new Map<string, number>();
+  // Highest issued n per run, epoch and kind: it only grows, so an issued number is never issued twice.
+  const highIssued = new Map<string, number>();
 
   const epochFor = (runId: string): number => {
     const e = getRun(state, runId)?.epoch ?? 0;
@@ -508,6 +510,8 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
       if (!getRun(prev, run.id)) {
         highRestart.delete(run.id);
         highTransform.delete(run.id);
+        for (const k of [...highIssued.keys()])
+          if (k.startsWith(`${run.id}:`)) highIssued.delete(k);
       }
       check(
         (run.restartCount ?? 0) >= (highRestart.get(run.id) ?? 0) &&
@@ -553,10 +557,25 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           run.pendingTransform.kind === 'metamorph'
             ? (run.transformCount ?? 0)
             : (run.restartCount ?? 0);
+        const t = run.pendingTransform;
+        const lastIssued = (t.kind === 'metamorph' ? run.lastMetamorphN : run.lastRebootN) ?? count;
         check(
-          run.pendingTransform.n === count + 1,
-          () => `${where()}: pending ${run.pendingTransform?.kind} n is not count + 1`
+          t.n === lastIssued && lastIssued >= count + 1,
+          () => `${where()}: pending ${t.kind} n ${t.n} is not the last issued ${lastIssued}`
         );
+        const key = `${run.id}:${run.epoch}:${t.kind}`;
+        const isNew =
+          !prevRun?.pendingTransform ||
+          prevRun.pendingTransform.kind !== t.kind ||
+          prevRun.pendingTransform.n !== t.n ||
+          prevRun.epoch !== run.epoch;
+        if (isNew) {
+          check(
+            t.n > (highIssued.get(key) ?? 0),
+            () => `${where()}: ${t.kind} n ${t.n} of ${run.id} was issued before`
+          );
+        }
+        highIssued.set(key, Math.max(highIssued.get(key) ?? 0, t.n));
       }
       check(
         run.pendingTransform === undefined ||

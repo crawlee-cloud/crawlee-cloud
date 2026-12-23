@@ -91,7 +91,7 @@ export class Sim {
       instanceId: opts.instance ?? `${runnerId}-i1`,
       capacity: { slots: opts.slots ?? 2, memoryMb: opts.memoryMb ?? 8192 },
       labels: opts.labels ?? [],
-      capabilities: (opts.capabilities ?? { metamorph: true, reboot: true }),
+      capabilities: opts.capabilities ?? { metamorph: true, reboot: true },
       leases: opts.leases ?? [],
     });
   }

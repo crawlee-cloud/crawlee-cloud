@@ -940,6 +940,8 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
   // Never back: ids and epochs only grow, whatever the host knows.
   run.life = Math.max((run.life ?? 0) + 1, m.minLife ?? 0);
   run.epoch = Math.max(run.epoch, (m.minEpoch ?? 0) - 1) + 1;
+  delete run.lastMetamorphN;
+  delete run.lastRebootN;
   run.order = tx.takeOrder();
   run.lastSeq = 0;
   run.runnerId = null;
@@ -992,7 +994,13 @@ function onTransform(tx: Tx, runId: string, kind: 'metamorph' | 'reboot'): Outco
     );
   }
   const run = tx.mutRun(runId);
-  const n = ((kind === 'metamorph' ? run.transformCount : run.restartCount) ?? 0) + 1;
+  const issued =
+    kind === 'metamorph'
+      ? Math.max(run.lastMetamorphN ?? 0, run.transformCount ?? 0)
+      : Math.max(run.lastRebootN ?? 0, run.restartCount ?? 0);
+  const n = issued + 1;
+  if (kind === 'metamorph') run.lastMetamorphN = n;
+  else run.lastRebootN = n;
   run.pendingTransform = { kind, n };
   tx.sendToRunner(run.runnerId, { type: kind, runId, epoch: run.epoch, n });
   return {};
@@ -1024,10 +1032,11 @@ function onTransformed(
         runId: m.runId,
       });
     }
-    run[field] = m.n;
+    // The completed count goes up by one whatever `n` was: a cleared request leaves a gap in the issued numbers.
+    run[field] = (run[field] ?? 0) + 1;
     delete run.pendingTransform;
     if (kind === 'reboot') {
-      tx.emit({ type: 'run_restarted', runId: run.id, restartCount: m.n });
+      tx.emit({ type: 'run_restarted', runId: run.id, restartCount: run[field] });
     }
     return {};
   }
@@ -1779,6 +1788,8 @@ function dispatch(tx: Tx): void {
     );
     const chosen = candidates[0]!;
     run.epoch += 1;
+    delete run.lastMetamorphN;
+    delete run.lastRebootN;
     run.runnerId = chosen.id;
     run.offerExpiresAt = tx.now + tx.config.offerTimeoutMs;
     tx.setStatus(run, 'LEASED');

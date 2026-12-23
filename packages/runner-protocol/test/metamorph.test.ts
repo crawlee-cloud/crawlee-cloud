@@ -608,3 +608,31 @@ describe('fix round 1', () => {
     expect(metamorphAad('run1', 3, 2)).toBe('run1\n3\nmetamorph:2');
   });
 });
+
+describe('fix round 2: an issued n is never reused', () => {
+  describe.each(KINDS)('%s', (kind) => {
+    it('clear then re-request gets n + 1; the cleared n answers stale_transform', () => {
+      const { sim, epoch } = running();
+      expect(request(sim, kind).rejection).toBeUndefined();
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 1 });
+      sim.hello('r1', { conn: 'r1-c2', leases: [{ runId: 'run1', epoch }], capabilities: {} });
+      expect(sim.run('run1').pendingTransform).toBeUndefined();
+      expect(sim.run('run1').transformCount ?? 0).toBe(0);
+      expect(sim.run('run1').restartCount ?? 0).toBe(0);
+      sim.hello('r1', { conn: 'r1-c3', leases: [{ runId: 'run1', epoch }] });
+      const mark = sim.mark();
+      expect(request(sim, kind).rejection).toBeUndefined();
+      expect(sim.sent('r1', kind, mark)).toEqual([{ type: kind, runId: 'run1', epoch, n: 2 }]);
+      // The cleared request's late answer is not the pending one.
+      expect(answer(sim, kind, { epoch, n: 1 }).rejection?.code).toBe('stale_transform');
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 2 });
+      // The new one completes, bumping the completed count by one only.
+      expect(answer(sim, kind, { epoch, n: 2 }).rejection).toBeUndefined();
+      const run = sim.run('run1');
+      expect(kind === 'metamorph' ? run.transformCount : run.restartCount).toBe(1);
+      expect(run.pendingTransform).toBeUndefined();
+      expect(request(sim, kind).rejection).toBeUndefined();
+      expect(sim.run('run1').pendingTransform).toEqual({ kind, n: 3 });
+    });
+  });
+});
