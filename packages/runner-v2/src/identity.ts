@@ -43,6 +43,8 @@ interface Stored {
   signingKeyPem: string;
   encryptionKeyPem: string;
   jobSpecSigningKey?: string;
+  /** The machine id sent at enrollment, if one was set. A record only: never read back or sent again. */
+  machineId?: string;
   enrolledAt: string;
 }
 
@@ -138,6 +140,7 @@ export async function loadOrEnroll(
     signingKey: rawPublicKey(createPublicKey(ed)),
     encryptionKey: rawPublicKey(createPublicKey(x)),
     name: cfg.name,
+    ...(cfg.machineId ? { machineId: cfg.machineId } : {}),
   });
   let res: Response;
   try {
@@ -189,6 +192,7 @@ export async function loadOrEnroll(
     ...(isRawKey(out.data.jobSpecSigningKey)
       ? { jobSpecSigningKey: out.data.jobSpecSigningKey }
       : {}),
+    ...(cfg.machineId ? { machineId: cfg.machineId } : {}),
     enrolledAt: new Date().toISOString(),
   };
   await writeSecret(path, JSON.stringify(s));
