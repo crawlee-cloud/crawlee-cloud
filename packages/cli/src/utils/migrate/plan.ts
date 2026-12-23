@@ -1,0 +1,298 @@
+/**
+ * Migration plan: what would move from a source API to a target API.
+ *
+ * `plan()` only reads (GET). The result is plain data so that a later copy
+ * step can reuse it: it lists every item that would be created (`items`) and
+ * every name that already exists on the target (`conflicts`).
+ */
+
+import type { ApifyApiClient } from './client.js';
+import { MigrateApiError } from './client.js';
+
+export type ResourceKey =
+  | 'actors'
+  | 'versions'
+  | 'builds'
+  | 'tasks'
+  | 'schedules'
+  | 'webhooks'
+  | 'datasets'
+  | 'keyValueStores'
+  | 'requestQueues'
+  | 'runs'
+  | 'unnamedStorages'
+  | 'apiKeys'
+  | 'users';
+
+export type RowStatus = 'planned' | 'skipped' | 'not-moved';
+
+export interface PlanRow {
+  resource: ResourceKey;
+  label: string;
+  status: RowStatus;
+  /** Items found on the source (0 for rows that are not moved). */
+  count: number;
+  /** Names (or identifying keys) that already exist on the target. */
+  conflicts: string[];
+  /** Estimated bytes to copy, when the source reports storage stats. */
+  estimatedBytes?: number;
+  note?: string;
+  /** Source items that would be created; input for a later copy step. */
+  items: PlanItem[];
+}
+
+export interface PlanItem {
+  id: string;
+  /** Name, or a derived key for resources without one (webhooks). */
+  key: string;
+  conflict: boolean;
+}
+
+export interface EndpointInfo {
+  url: string;
+  version?: string;
+  user?: string;
+}
+
+export interface MigrationPlan {
+  source: EndpointInfo;
+  target: EndpointInfo;
+  rows: PlanRow[];
+  estimatedBytes: number;
+  /** True when some storages reported no size, so the byte total is a lower bound. */
+  bytesIncomplete: boolean;
+}
+
+type Obj = Record<string, unknown>;
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
+
+async function endpointInfo(client: ApifyApiClient): Promise<EndpointInfo> {
+  // Authenticated call first: it proves both reachability and the token.
+  let me: unknown;
+  try {
+    me = await client.get('/v2/users/me');
+  } catch (err) {
+    if (err instanceof MigrateApiError && (err.status === 401 || err.status === 403)) {
+      throw new MigrateApiError(
+        `${client.baseUrl} rejected the token (HTTP ${err.status})`,
+        err.status
+      );
+    }
+    throw err;
+  }
+  const user = str(((me as { data?: Obj } | null)?.data ?? {}).username);
+  let version: string | undefined;
+  try {
+    const health = (await client.get('/health', false)) as Obj | null;
+    version = str(health?.version);
+  } catch {
+    // /health is not part of the Apify API; the version is informational.
+  }
+  return { url: client.baseUrl, version, user };
+}
+
+/** GET a list; a 404 means the API doesn't serve it. */
+async function listOrMissing(client: ApifyApiClient, path: string): Promise<Obj[] | null> {
+  try {
+    return await client.listAll<Obj>(path);
+  } catch (err) {
+    if (err instanceof MigrateApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+function webhookKey(w: Obj): string {
+  const events = Array.isArray(w.eventTypes) ? [...(w.eventTypes as string[])].sort() : [];
+  return `${str(w.requestUrl) ?? '(no url)'} [${events.join(',')}]`;
+}
+
+function buildRow(
+  resource: ResourceKey,
+  label: string,
+  sourceItems: Obj[],
+  targetKeys: Set<string>,
+  keyOf: (o: Obj) => string,
+  note?: string
+): PlanRow {
+  const items: PlanItem[] = sourceItems.map((o) => {
+    const key = keyOf(o);
+    return { id: String(o.id ?? ''), key, conflict: targetKeys.has(key) };
+  });
+  return {
+    resource,
+    label,
+    status: 'planned',
+    count: items.length,
+    conflicts: items.filter((i) => i.conflict).map((i) => i.key),
+    note,
+    items,
+  };
+}
+
+function sumBytes(items: Obj[]): { bytes: number; unknown: number } {
+  let bytes = 0;
+  let unknown = 0;
+  for (const it of items) {
+    const stats = (it.stats ?? {}) as Obj;
+    const n = [stats.storageBytes, stats.s3StorageBytes].find(
+      (v): v is number => typeof v === 'number' && v > 0
+    );
+    if (n === undefined) unknown += 1;
+    else bytes += n;
+  }
+  return { bytes, unknown };
+}
+
+const NOT_MOVED: Array<[ResourceKey, string, string]> = [
+  ['requestQueues', 'Request queues', 'not moved: queue state belongs to a run'],
+  ['runs', 'Run history', 'not moved'],
+  ['unnamedStorages', 'Unnamed storages', 'not moved: they expire on their own'],
+  ['apiKeys', 'API keys', 'not moved: create new keys on the target'],
+  ['users', 'Users', 'not moved: accounts are created on the target'],
+];
+
+export async function plan(source: ApifyApiClient, target: ApifyApiClient): Promise<MigrationPlan> {
+  const [sourceInfo, targetInfo] = [await endpointInfo(source), await endpointInfo(target)];
+  const rows: PlanRow[] = [];
+  let estimatedBytes = 0;
+  let unknownSizes = 0;
+
+  // Actors, versions and builds.
+  const srcActors = await source.listAll<Obj>('/v2/acts');
+  const tgtActors = await target.listAll<Obj>('/v2/acts');
+  rows.push(
+    buildRow(
+      'actors',
+      'Actors',
+      srcActors,
+      new Set(tgtActors.map((a) => str(a.name) ?? '')),
+      (a) => str(a.name) ?? String(a.id)
+    )
+  );
+
+  const versionItems: Obj[] = [];
+  const buildItems: Obj[] = [];
+  for (const a of srcActors) {
+    const id = encodeURIComponent(String(a.id));
+    const name = str(a.name) ?? String(a.id);
+    for (const v of await source.listAll<Obj>(`/v2/acts/${id}/versions`)) {
+      versionItems.push({ id: v.id, name: `${name}@${str(v.versionNumber) ?? '?'}` });
+    }
+    for (const b of await source.listAll<Obj>(`/v2/acts/${id}/builds`)) {
+      buildItems.push({ id: b.id, name: `${name}#${str(b.buildNumber) ?? String(b.id)}` });
+    }
+  }
+  // Versions of an actor that already exists on the target are conflicts too.
+  const tgtVersionKeys = new Set<string>();
+  for (const a of tgtActors) {
+    const id = encodeURIComponent(String(a.id));
+    const name = str(a.name) ?? String(a.id);
+    for (const v of await target.listAll<Obj>(`/v2/acts/${id}/versions`)) {
+      tgtVersionKeys.add(`${name}@${str(v.versionNumber) ?? '?'}`);
+    }
+  }
+  rows.push(
+    buildRow('versions', 'Actor versions', versionItems, tgtVersionKeys, (o) => String(o.name))
+  );
+  const buildRowValue = buildRow(
+    'builds',
+    'Builds',
+    buildItems,
+    new Set(),
+    (o) => String(o.name),
+    'needs a build on the target (images are not copied)'
+  );
+  rows.push(buildRowValue);
+
+  // Tasks: only when both APIs serve them.
+  const [srcTasks, tgtTasks] = [
+    await listOrMissing(source, '/v2/actor-tasks'),
+    await listOrMissing(target, '/v2/actor-tasks'),
+  ];
+  if (srcTasks === null || tgtTasks === null) {
+    const which =
+      srcTasks === null && tgtTasks === null
+        ? 'source and target'
+        : srcTasks === null
+          ? 'source'
+          : 'target';
+    rows.push({
+      resource: 'tasks',
+      label: 'Tasks',
+      status: 'skipped',
+      count: 0,
+      conflicts: [],
+      note: `skipped: /v2/actor-tasks is not served by the ${which}`,
+      items: [],
+    });
+  } else {
+    rows.push(
+      buildRow(
+        'tasks',
+        'Tasks',
+        srcTasks,
+        new Set(tgtTasks.map((t) => str(t.name) ?? '')),
+        (t) => str(t.name) ?? String(t.id)
+      )
+    );
+  }
+
+  // Schedules (would be created disabled).
+  const [srcSchedules, tgtSchedules] = [
+    await source.listAll<Obj>('/v2/schedules'),
+    await target.listAll<Obj>('/v2/schedules'),
+  ];
+  rows.push(
+    buildRow(
+      'schedules',
+      'Schedules',
+      srcSchedules,
+      new Set(tgtSchedules.map((s) => str(s.name) ?? '')),
+      (s) => str(s.name) ?? String(s.id),
+      'would be created disabled'
+    )
+  );
+
+  // Webhooks have no name: compare by request URL and event types.
+  const [srcHooks, tgtHooks] = [
+    await source.listAll<Obj>('/v2/webhooks'),
+    await target.listAll<Obj>('/v2/webhooks'),
+  ];
+  rows.push(
+    buildRow('webhooks', 'Webhooks', srcHooks, new Set(tgtHooks.map(webhookKey)), webhookKey)
+  );
+
+  // Named storages, with sizes from their stats.
+  for (const [resource, label, path] of [
+    ['datasets', 'Datasets (named)', '/v2/datasets'],
+    ['keyValueStores', 'Key-value stores (named)', '/v2/key-value-stores'],
+  ] as const) {
+    const [src, tgt] = [await source.listAll<Obj>(path), await target.listAll<Obj>(path)];
+    const named = src.filter((s) => str(s.name));
+    const row = buildRow(
+      resource,
+      label,
+      named,
+      new Set(tgt.map((t) => str(t.name) ?? '').filter(Boolean)),
+      (s) => String(s.name)
+    );
+    const { bytes, unknown } = sumBytes(named);
+    row.estimatedBytes = bytes;
+    estimatedBytes += bytes;
+    unknownSizes += unknown;
+    rows.push(row);
+  }
+
+  for (const [resource, label, note] of NOT_MOVED) {
+    rows.push({ resource, label, status: 'not-moved', count: 0, conflicts: [], note, items: [] });
+  }
+
+  return {
+    source: sourceInfo,
+    target: targetInfo,
+    rows,
+    estimatedBytes,
+    bytesIncomplete: unknownSizes > 0,
+  };
+}

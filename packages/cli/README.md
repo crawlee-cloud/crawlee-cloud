@@ -37,6 +37,7 @@ crc <command> [options]
 - `logs` - Stream logs from a running Actor
 - `status` - Check the status of a run
 - `dev` - Run an Actor locally with hot reload
+- `migrate` - Plan a migration of your resources to another API (`--dry-run` only for now)
 
 ## Example
 
@@ -98,16 +99,32 @@ CRAWLEE_CLOUD_PROFILE=prod crc push    # one-off push to prod, no `profile use` 
 crc info --json >/dev/null && crc push
 ```
 
+### Migrating to another API (`migrate --dry-run`)
+
+`crc migrate --dry-run --to <url>` reads your resources from one Apify-compatible API (the source: the active profile, or `--profile <name>`) and the API at `--to`, and prints what a migration would do. It only sends GET requests and writes nothing.
+
+```bash
+crc migrate --dry-run --to https://api.example.com
+crc migrate --dry-run --profile prod --to https://api.example.com --json
+```
+
+- **Target token**: the saved profile whose API URL equals `--to`, else `--to-token`, else `CRAWLEE_CLOUD_TO_TOKEN`. Tokens are never printed.
+- **Planned**: Actors and their versions, schedules (they would be created disabled), webhooks, named datasets and named key-value stores. Tasks are included only when both APIs serve `/v2/actor-tasks`; otherwise the row is skipped with a note. Builds are listed as needing a build on the target.
+- **Not moved**: request queues, run history, unnamed storages, API keys and users.
+- Names that already exist on the target are reported as conflicts; the size estimate comes from the storages' stats, and is a lower bound when some report none.
+- Exit codes: `0` plan printed, `1` an API is unreachable or rejects its token, `2` copying was requested without `--dry-run` (not available yet).
+
 ### Environment Variables
 
-| Variable                     | Description                                                        |
-| ---------------------------- | ------------------------------------------------------------------ |
-| `CRAWLEE_CLOUD_API_URL`      | Override the active profile's API base URL                         |
-| `CRAWLEE_CLOUD_TOKEN`        | Override the active profile's API token                            |
-| `CRAWLEE_CLOUD_PROFILE`      | Override the active profile name for this invocation               |
-| `CRAWLEE_CLOUD_REGISTRY_URL` | Docker registry URL used by `crc push` for image push, optional    |
-| `GHCR_TOKEN`                 | GitHub Container Registry token used by the `crc push --ghcr` path |
-| `GHCR_USER`                  | GHCR username for `crc push --ghcr` (default: `github`)            |
+| Variable                     | Description                                                            |
+| ---------------------------- | ---------------------------------------------------------------------- |
+| `CRAWLEE_CLOUD_API_URL`      | Override the active profile's API base URL                             |
+| `CRAWLEE_CLOUD_TOKEN`        | Override the active profile's API token                                |
+| `CRAWLEE_CLOUD_PROFILE`      | Override the active profile name for this invocation                   |
+| `CRAWLEE_CLOUD_TO_TOKEN`     | Target token for `crc migrate` when no profile or `--to-token` applies |
+| `CRAWLEE_CLOUD_REGISTRY_URL` | Docker registry URL used by `crc push` for image push, optional        |
+| `GHCR_TOKEN`                 | GitHub Container Registry token used by the `crc push --ghcr` path     |
+| `GHCR_USER`                  | GHCR username for `crc push --ghcr` (default: `github`)                |
 
 ## Documentation
 
