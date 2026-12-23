@@ -75,7 +75,7 @@ Limits on every container: `json-file` logs capped at 10 MB x 2 files, and a CPU
 
 ### Lease deadline
 
-The API takes a lease away from a runner it has not heard from. The runner does the same on its side: it remembers when a `hello` was accepted or a `metrics` frame went out on an open socket, and a run with no such moment for its lease TTL plus `RUNNER_LEASE_GRACE_SECS` (default 15 minutes) is killed and removed without a report, so a machine that lost the API for a long time stops running work the API has already given to someone else. Set the grace above the longest outage you want to ride out.
+The API takes a lease away from a runner it has not heard from. The runner does the same on its side: it remembers when a `hello` was accepted or a `metrics` frame went out on an open socket, and a run with no such moment for its lease TTL plus `RUNNER_LEASE_GRACE_SECS` (default 15 minutes) is killed and removed without a report, so a machine that lost the API for a long time stops running work the API has already given to someone else. Set the grace above the longest outage you want to ride out. The API side must be told the same value (`runnerLeaseGraceMs` in the protocol config, at least this grace): after the API ends a run on its own it refuses `api.resurrect_run` until the lease end plus that grace plus a stop have passed, so a cut-off container can't still be running when the run starts again.
 
 ### Security model
 

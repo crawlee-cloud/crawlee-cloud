@@ -726,3 +726,30 @@ describe('fix round 3: duplicate check after a numbering gap', () => {
     });
   });
 });
+
+describe.each(KINDS)(
+  'fix round 2: %s answered in LOST after the timeout fell inside the grace',
+  (kind) => {
+    it('recovers into TIMING_OUT and does not count the answer', () => {
+      const { sim, epoch } = running({ timeoutMs: 300_000 });
+      request(sim, kind);
+      sim.advance(LEASE_TTL_MS + 1);
+      expect(sim.run('run1').status).toBe('LOST');
+      sim.advance(130_000);
+      expect(sim.run('run1').status).toBe('LOST');
+      const mark = sim.mark();
+      const r = answer(sim, kind, { epoch, n: 1 });
+      expect(r.rejection).toBeUndefined();
+      const run = sim.run('run1');
+      expect(run.status).toBe('TIMING_OUT');
+      expect(run.pendingTransform).toBeUndefined();
+      expect(run.restartCount ?? 0).toBe(0);
+      expect(run.transformCount ?? 0).toBe(0);
+      expect(run.lastRebootDone).toBeUndefined();
+      expect(run.lastMetamorphDone).toBeUndefined();
+      expect(sim.of('run_restarted', mark)).toHaveLength(0);
+      // a repeat of the same answer stays harmless
+      expect(answer(sim, kind, { epoch, n: 1 }).rejection?.code).toBe('stale_transform');
+    });
+  }
+);
