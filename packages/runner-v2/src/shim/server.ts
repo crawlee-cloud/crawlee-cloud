@@ -187,6 +187,8 @@ export class ApiShim {
         parsed = null;
       }
     }
+    // an encoded separator could be decoded and normalised by an origin or CDN further on, leaving /v2/
+    if (parsed && /%(2f|5c)/i.test(raw.split('?')[0] ?? '')) parsed = null;
     if (!parsed) {
       res.statusCode = 400;
       res.setHeader('content-type', 'application/json');

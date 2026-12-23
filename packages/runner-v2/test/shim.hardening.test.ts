@@ -458,6 +458,12 @@ describe('shim: fix round', () => {
         'X-Forwarded-For: 1.2.3.4',
         'Forwarded: for=1.2.3.4',
         'X-Real-IP: 1.2.3.4',
+        'True-Client-IP: 1.2.3.4',
+        'X-Original-URL: /admin',
+        'X-Rewrite-URL: /admin',
+        'X-Client-IP: 1.2.3.4',
+        'X-Cluster-Client-IP: 1.2.3.4',
+        'Via: 1.1 proxy',
         'X-Forwarded-Host: evil.example',
         'X-Forwarded-Proto: https',
         'CF-Connecting-IP: 1.2.3.4',
@@ -481,11 +487,34 @@ describe('shim: fix round', () => {
       'cf-connecting-ip',
       'cf-ray',
       'cf-access-jwt-assertion',
+      'true-client-ip',
+      'x-original-url',
+      'x-rewrite-url',
+      'x-client-ip',
+      'x-cluster-client-ip',
     ])
       expect(h[name], name).toBeUndefined();
     expect(h['cf-access-client-id']).toBe('runner-id');
     expect(h['cf-access-client-secret']).toBe('runner-secret');
     expect(h['user-agent']).toBe('actor/1');
     expect(h['x-custom']).toBe('kept');
+    expect(h['via']).toBe('1.1 proxy');
+  });
+
+  it('refuses an encoded path separator before forwarding', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    for (const t of ['/v2/..%2fadmin', '/v2/a%5C..%5Cb', '/v2/%2F', '/v2/x%5c']) {
+      const out = await raw(port, `GET ${t} HTTP/1.1\r\nHost: x\r\n\r\n`);
+      expect(status(out), t).toBe(400);
+      expect(out).toContain('bad_request');
+    }
+    expect(a.seen).toEqual([]);
+    const ok = await raw(
+      port,
+      'GET /v2/key-value-stores/x/records/a%20b HTTP/1.1\r\nHost: x\r\n\r\n'
+    );
+    expect(status(ok)).toBe(200);
+    expect(a.seen.map((x) => x.url)).toEqual(['/v2/key-value-stores/x/records/a%20b']);
   });
 });

@@ -49,7 +49,15 @@ const NO_BODY = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE', 'DELETE']);
 const PROTECTED = new Set(['content-length', 'transfer-encoding', 'authorization', 'host']);
 const COOKIES = new Set(['cookie', 'cookie2', 'set-cookie', 'set-cookie2']);
 /** Headers that describe the container's side of a proxy or an edge: the API must not take them for the runner's. */
-const FORWARDING = new Set(['forwarded', 'x-real-ip']);
+const FORWARDING = new Set([
+  'forwarded',
+  'x-real-ip',
+  'true-client-ip',
+  'x-original-url',
+  'x-rewrite-url',
+  'x-client-ip',
+  'x-cluster-client-ip',
+]);
 const isForwarding = (k: string) =>
   FORWARDING.has(k) || k.startsWith('x-forwarded-') || k.startsWith('cf-');
 
