@@ -320,16 +320,16 @@ describe('API shim: the upstream', () => {
     const api = await fakeApi();
     api.handler = (req, _b, res) => {
       res.statusCode = 307;
-      res.setHeader('location', req.url === '/a' ? '/b' : `${api.url}/b`);
+      res.setHeader('location', req.url === '/v2/a' ? '/v2/b' : `${api.url}/v2/b`);
       res.end();
     };
     const { base } = await startShim(api);
-    for (const p of ['/a', '/c']) {
+    for (const p of ['/v2/a', '/v2/c']) {
       const r = await fetch(`${base}${p}`, { headers: auth, redirect: 'manual' });
       expect(r.status).toBe(307);
-      expect(r.headers.get('location')).toBe(p === '/a' ? '/b' : `${base}/b`);
+      expect(r.headers.get('location')).toBe(p === '/v2/a' ? '/v2/b' : `${base}/v2/b`);
     }
-    expect(api.seen.map((s) => s.url)).toEqual(['/a', '/c']);
+    expect(api.seen.map((s) => s.url)).toEqual(['/v2/a', '/v2/c']);
   });
 
   it("access headers reach the enrolled origin, replace the container's own, and never come back", async () => {

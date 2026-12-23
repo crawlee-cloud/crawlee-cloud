@@ -146,6 +146,17 @@ describe('config: apify proxy upstream override', () => {
 });
 
 describe('config: API shim', () => {
+  it('RUNNER_NETWORK_POOL defaults to 10.213.0.0/16 and is validated', () => {
+    expect(loadConfig(base).networkPool).toBe('10.213.0.0/16');
+    expect(loadConfig({ ...base, RUNNER_NETWORK_POOL: ' 10.40.0.0/20 ' }).networkPool).toBe(
+      '10.40.0.0/20'
+    );
+    for (const bad of ['10.40.0.0/8', '10.40.0.0/28', '10.40.1.0/16', 'x'])
+      expect(() => loadConfig({ ...base, RUNNER_NETWORK_POOL: bad }), bad).toThrow(
+        /RUNNER_NETWORK_POOL/
+      );
+  });
+
   it('is off unless RUNNER_API_SHIM is 1', () => {
     expect(loadConfig(base).apiShim).toBe(false);
     expect(loadConfig({ ...base, RUNNER_API_SHIM: '' }).apiShim).toBe(false);

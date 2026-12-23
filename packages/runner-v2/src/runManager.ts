@@ -176,6 +176,7 @@ export class RunManager {
       selfContainer: cfg.selfContainer,
       controlPlaneHost: new URL(cfg.apiUrl).hostname,
       apifyUpstream: cfg.apifyProxyUpstream ?? null,
+      networkPool: cfg.networkPool,
       ...(deps.proxyGateway ? { factory: deps.proxyGateway } : {}),
       ...(deps.inContainer ? { inContainer: deps.inContainer } : {}),
       log: (m) => this.log(m),

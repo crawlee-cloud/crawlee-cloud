@@ -13,6 +13,8 @@
  *    (400), `Connection` tokens never remove framing or credentials, and the connections to the API belong to this
  *    shim alone (`agent`), so nothing of one run can be read by another.
  *  - Cookies are neither sent nor returned: the API's access cookies are the runner's, not the Actor's.
+ *  - `X-Forwarded-*`, `Forwarded`, `X-Real-IP` and every `Cf-*` request header of the container are dropped: every
+ *    request carries the runner's own access headers, so nothing the container says about itself may sit beside them.
  */
 import http from 'node:http';
 import https from 'node:https';
@@ -46,6 +48,10 @@ const NO_BODY = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE', 'DELETE']);
 /** Never removable through `Connection`. */
 const PROTECTED = new Set(['content-length', 'transfer-encoding', 'authorization', 'host']);
 const COOKIES = new Set(['cookie', 'cookie2', 'set-cookie', 'set-cookie2']);
+/** Headers that describe the container's side of a proxy or an edge: the API must not take them for the runner's. */
+const FORWARDING = new Set(['forwarded', 'x-real-ip']);
+const isForwarding = (k: string) =>
+  FORWARDING.has(k) || k.startsWith('x-forwarded-') || k.startsWith('cf-');
 
 /** RFC 9110 section 7.6.1, plus `host` and the proxy headers. */
 const HOP_BY_HOP = new Set([
@@ -84,7 +90,8 @@ export function requestHeaders(
   const out: http.OutgoingHttpHeaders = {};
   for (const [k, v] of Object.entries(incoming)) {
     if (v === undefined) continue;
-    if (HOP_BY_HOP.has(k) || drop.has(k) || mine.has(k) || COOKIES.has(k)) continue;
+    if (HOP_BY_HOP.has(k) || drop.has(k) || mine.has(k) || COOKIES.has(k) || isForwarding(k))
+      continue;
     // the Host of the upstream is set by the request itself; Expect is answered by this server, not the API
     if (k === 'host' || k === 'expect') continue;
     // the decoded body has another length and no encoding
@@ -216,7 +223,8 @@ export function forward(
     // set when the decompress or limit stage was the first to fail: that is the container's error, not the API's
     let stageFailed = false;
     up.on('error', () => {
-      if (stageFailed) return end();
+      // the stage's error, or the container's own request stream failing, is not the API's
+      if (stageFailed || first === 'source') return end();
       o.onFailure?.();
       fail(res, 502, 'bad_gateway', 'the API could not be reached');
       end();
@@ -271,7 +279,11 @@ export function forward(
       if (!e) return;
       // any failure of the decode or limit stage is the container's (a body that cannot be decoded, or is too
       // large); a failure of the container's own stream or of the API leg is the leg's
-      if (first === 'stage' && !res.headersSent) {
+      if (first === 'source') {
+        // the container's own request stream failed (it went away): nobody is left to answer, and the API is not at fault
+        up.destroy();
+        res.destroy();
+      } else if (first === 'stage' && !res.headersSent) {
         up.destroy();
         res.setHeader('connection', 'close');
         if (e.code === 'ERR_DECODED_TOO_LARGE')

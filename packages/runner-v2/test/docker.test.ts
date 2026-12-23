@@ -252,6 +252,18 @@ it('creates an internal network, reads its subnet and members, and tolerates a r
           Containers: { c1: { IPv4Address: '172.22.0.3/16' } },
         })
       );
+    if (q.url === '/networks')
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify([
+          { Id: 'a', Name: 'bridge', IPAM: { Config: [{ Subnet: '172.17.0.0/16' }] } },
+          {
+            Id: 'b',
+            Name: 'v6',
+            IPAM: { Config: [{ Subnet: 'fd00::/64' }, { Subnet: '10.5.0.0/24' }] },
+          },
+          { Id: 'c', Name: 'host', IPAM: { Config: null } },
+        ])
+      );
     if (q.url === '/networks/gone') return res.writeHead(404).end('{"message":"no such network"}');
     if (q.url === '/networks/net1/disconnect')
       return res
@@ -269,6 +281,12 @@ it('creates an internal network, reads its subnet and members, and tolerates a r
     Internal: true,
     Labels: { a: 'b' },
   });
+  expect(JSON.parse(seen[0].body)).not.toHaveProperty('IPAM');
+  expect(await d.createNetwork('ccrun-r-2-px', {}, '10.213.4.0/24')).toBe('net1');
+  expect(JSON.parse(seen.at(-1)?.body ?? '{}').IPAM).toEqual({
+    Driver: 'default',
+    Config: [{ Subnet: '10.213.4.0/24' }],
+  });
   expect(await d.inspectNetwork('net1')).toEqual({
     id: 'net1',
     name: 'ccrun-r-1-px',
@@ -277,6 +295,7 @@ it('creates an internal network, reads its subnet and members, and tolerates a r
     gateway: '172.22.0.1',
     containers: { c1: '172.22.0.3' },
   });
+  expect(await d.listSubnets()).toEqual(['172.17.0.0/16', '10.5.0.0/24']);
   expect(await d.inspectNetwork('gone')).toBeNull();
   await d.connectNetwork('net1', 'c1', '172.22.0.9');
   expect(JSON.parse(seen.at(-1)?.body ?? '{}')).toEqual({

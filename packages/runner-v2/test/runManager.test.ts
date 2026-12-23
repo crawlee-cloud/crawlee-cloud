@@ -1553,6 +1553,84 @@ describe('RunManager: the proxy gateway', () => {
     expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
   });
 
+  describe('the run network has an explicit subnet from RUNNER_NETWORK_POOL', () => {
+    it('the first /24 of the default pool, and the next one for the next run', async () => {
+      const rm = makeP(cfg({ RUNNER_SLOTS: '4', RUNNER_MEMORY_MB: '4096' }));
+      await startRun(rm, spec({ runId: 'run1', proxy: { mode: 'direct' } }));
+      rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+      rm.onAck('run2', 1);
+      await until(() => docker.networks.size === 2);
+      expect([...docker.networks.values()].map((n) => n.subnet)).toEqual([
+        '10.213.0.0/24',
+        '10.213.1.0/24',
+      ]);
+      expect(docker.calls.filter((c) => c.startsWith('createNetwork'))[0]).toContain(
+        '10.213.0.0/24'
+      );
+    });
+
+    it('skips subnets other networks use, wherever they came from', async () => {
+      await docker.createNetwork('theirs', {}, '10.213.0.0/24');
+      await docker.createNetwork('bridge', {}, '10.213.1.0/24');
+      const rm = makeP();
+      await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+      const mine = [...docker.networks.values()].find((n) => n.name.startsWith('ccrun-'));
+      expect(mine?.subnet).toBe('10.213.2.0/24');
+    });
+
+    it('a subnet taken between the look and the create moves on to the next one', async () => {
+      const create = docker.createNetwork.bind(docker);
+      let refused = 0;
+      docker.createNetwork = (n, l, subnet) => {
+        if (n.startsWith('ccrun-') && refused++ < 2)
+          return Promise.reject(
+            new Error('(HTTP code 403) Pool overlaps with other one on this address space')
+          );
+        return create(n, l, subnet);
+      };
+      const rm = makeP();
+      await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+      const mine = [...docker.networks.values()].find((n) => n.name.startsWith('ccrun-'));
+      expect(mine?.subnet).toBe('10.213.2.0/24');
+      expect(statuses()).not.toContain('FAILED');
+    });
+
+    it('RUNNER_NETWORK_POOL names another pool', async () => {
+      const rm = makeP(cfg({ RUNNER_NETWORK_POOL: '10.77.8.0/22' }));
+      await startRun(rm, spec({ proxy: { mode: 'direct' } }));
+      expect([...docker.networks.values()][0]?.subnet).toBe('10.77.8.0/24');
+    });
+
+    it('a full pool fails the run with a safe text and declines proxied offers (no_network)', async () => {
+      const logs: string[] = [];
+      await docker.createNetwork('theirs', {}, '10.9.8.0/24');
+      const rm = makeP(cfg({ RUNNER_NETWORK_POOL: '10.9.8.0/24' }), false, undefined, (m) =>
+        logs.push(m)
+      );
+      rm.onOffer(offer(spec({ runId: 'run1', proxy: { mode: 'direct' } })));
+      await until(() => statuses().includes('RUNNING'));
+      rm.onAck('run1', 1);
+      await until(() => statuses().includes('FAILED'));
+      const m = sent.find((x) => x.status === 'FAILED')?.statusMessage as string;
+      expect(m).toContain("could not create the run's network");
+      expect(m).not.toContain('10.9.8');
+      expect(logs.join('\n')).toContain('RUNNER_NETWORK_POOL');
+      rm.onOffer(offer(spec({ runId: 'run2', proxy: { mode: 'direct' } })));
+      expect(declined()).toBe('no_network');
+    });
+
+    it('the daemon refuses a requested address on a network without a configured subnet (as moby does)', async () => {
+      docker.external.set('self1', { name: 'runner' });
+      const id1 = await docker.createNetwork('plain', {});
+      await expect(docker.connectNetwork(id1, 'self1', '172.30.1.9')).rejects.toThrow(
+        /user configured subnets/
+      );
+      const id2 = await docker.createNetwork('mine', {}, '10.213.7.0/24');
+      await docker.connectNetwork(id2, 'self1', '10.213.7.9');
+      expect(docker.networks.get(id2)?.members.get('self1')).toBe('10.213.7.9');
+    });
+  });
+
   it('after a network create fails: logs the fix, declines proxied offers with no_network, takes the rest', async () => {
     const logs: string[] = [];
     const rm = makeP(cfg({ RUNNER_SLOTS: '6', RUNNER_MEMORY_MB: '4096' }), false, undefined, (m) =>
@@ -1749,7 +1827,7 @@ describe('RunManager: the proxy gateway', () => {
     await startRun(rm, spec({ proxy: { mode: 'direct' } }));
     const [net] = [...docker.networks.values()];
     const selfIp = net?.members.get('self1');
-    expect(selfIp).toMatch(/^172\.30\./);
+    expect(selfIp).toMatch(/^10\.213\./);
     expect(selfIp).not.toBe(net?.gateway);
     expect(made[0].o.host).toBe(selfIp);
     expect(envOf(docker.first).APIFY_PROXY_HOSTNAME).toBe(selfIp);

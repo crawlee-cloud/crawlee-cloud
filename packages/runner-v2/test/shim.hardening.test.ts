@@ -397,4 +397,95 @@ describe('shim: fix round', () => {
     expect(status(out)).toBe(200);
     expect(got).toEqual([total]);
   }, 20_000);
+
+  // M-1: the container's own request stream failing is the container's problem
+  it('a container that drops its connection mid-body is not an API failure and gets no 502 attempt', async () => {
+    const a = await api();
+    const { s, port } = await shim(a);
+    const answers: string[] = [];
+    await new Promise<void>((resolve) => {
+      const c = net.connect(port, '127.0.0.1');
+      socks.push(c);
+      c.on('data', (d: Buffer) => answers.push(d.toString()));
+      c.on('close', () => resolve());
+      c.write('POST /v2/a HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc');
+      setTimeout(() => c.destroy(), 50);
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(s.stats.failed).toBe(0);
+    expect(answers.join('')).not.toContain('502');
+    expect(a.seen).toEqual([]);
+  });
+
+  // M-2: only the API's own prefix is forwarded
+  it('forwards paths under /v2/ and answers 404 not_found to every other path, without asking the API', async () => {
+    const a = await api();
+    const { port } = await shim(a);
+    for (const target of [
+      '/',
+      '/v2',
+      '/admin',
+      '/cdn-cgi/access/logout',
+      '/v2/../admin',
+      '/V2/a',
+      '/v3/a',
+      '/%2e%2e/x',
+    ]) {
+      const out = await raw(port, `GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n`);
+      expect(status(out), target).toBe(404);
+      expect(out, target).toContain('not_found');
+    }
+    expect(a.seen).toEqual([]);
+    const ok = await raw(port, 'GET /v2/acts?x=1 HTTP/1.1\r\nHost: x\r\n\r\n');
+    expect(status(ok)).toBe(200);
+    expect(a.seen.map((x) => x.url)).toEqual(['/v2/acts?x=1']);
+  });
+
+  // M-3: nothing that names the container's side of a proxy or an edge is passed on
+  it('strips forwarding and Cf-* request headers from the container; the runner adds its own', async () => {
+    const a = await api();
+    const { port } = await shim(a, {
+      extraHeaders: {
+        'CF-Access-Client-Id': 'runner-id',
+        'CF-Access-Client-Secret': 'runner-secret',
+      },
+    });
+    const out = await raw(
+      port,
+      [
+        'GET /v2/a HTTP/1.1',
+        'Host: x',
+        'X-Forwarded-For: 1.2.3.4',
+        'Forwarded: for=1.2.3.4',
+        'X-Real-IP: 1.2.3.4',
+        'X-Forwarded-Host: evil.example',
+        'X-Forwarded-Proto: https',
+        'CF-Connecting-IP: 1.2.3.4',
+        'Cf-Ray: abc',
+        'cf-access-jwt-assertion: forged',
+        'CF-Access-Client-Id: container-id',
+        'User-Agent: actor/1',
+        'X-Custom: kept',
+        '',
+        '',
+      ].join('\r\n')
+    );
+    expect(status(out)).toBe(200);
+    const h = a.seen[0].headers;
+    for (const name of [
+      'x-forwarded-for',
+      'forwarded',
+      'x-real-ip',
+      'x-forwarded-host',
+      'x-forwarded-proto',
+      'cf-connecting-ip',
+      'cf-ray',
+      'cf-access-jwt-assertion',
+    ])
+      expect(h[name], name).toBeUndefined();
+    expect(h['cf-access-client-id']).toBe('runner-id');
+    expect(h['cf-access-client-secret']).toBe('runner-secret');
+    expect(h['user-agent']).toBe('actor/1');
+    expect(h['x-custom']).toBe('kept');
+  });
 });

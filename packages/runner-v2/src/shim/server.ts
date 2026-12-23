@@ -195,6 +195,15 @@ export class ApiShim {
       req.resume();
       return;
     }
+    // only the API's own prefix goes through (the pathname is the parsed one: dot segments are resolved)
+    if (!parsed.pathname.startsWith('/v2/')) {
+      res.statusCode = 404;
+      res.setHeader('content-type', 'application/json');
+      res.setHeader('connection', 'close');
+      res.end(errorBody('not_found', 'only /v2/ is served'));
+      req.resume();
+      return;
+    }
     const target = `${parsed.pathname}${parsed.search}`;
     for (const i of this.o.interceptors ?? []) {
       const answer = await i.beforeForward({

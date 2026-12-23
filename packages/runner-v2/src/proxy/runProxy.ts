@@ -24,6 +24,7 @@ import {
 } from '@crawlee-cloud/runner-protocol';
 import type { ContainerInfo, DockerEngine } from '../docker.js';
 import { ProxyGateway, STATUS_HOST, type GatewayOptions } from './gateway.js';
+import { DEFAULT_NETWORK_POOL, freeSubnets, parseNetworkPool, type Pool } from './networkPool.js';
 
 /** On the Actor container: `direct`, `upstream` or `apify`. Absent when the run has no gateway. */
 export const LABEL_PROXY = 'crawlee-cloud.proxy';
@@ -49,6 +50,8 @@ const POOLS_EXHAUSTED =
   /could not find an available, non-overlapping IPv4 address pool|all predefined address pools have been fully subnetted/i;
 /** Docker's text for a network name that is taken (409). */
 const NAME_TAKEN = /already exists/i;
+/** Docker's text for a subnet another network already holds. */
+const SUBNET_TAKEN = /overlaps with other one|overlap/i;
 
 /** How long the list of this machine's own addresses is reused. */
 const OWN_ADDRESSES_MS = 30_000;
@@ -107,6 +110,8 @@ export interface RunProxiesOptions {
   controlPlaneHost: string;
   /** `RUNNER_APIFY_PROXY_HOST`: the only Apify upstream that may be a local address. Null or absent: none may. */
   apifyUpstream?: { hostname: string; port: number } | null;
+  /** `RUNNER_NETWORK_POOL`: where each run network's /24 comes from. Default 10.213.0.0/16. */
+  networkPool?: string;
   factory?: GatewayFactory;
   /** This machine's interface addresses. Default: `os.networkInterfaces()`. */
   interfaceAddresses?: () => string[];
@@ -119,12 +124,14 @@ export class RunProxies {
   private self: Promise<string | null> | null = null;
   private readonly factory: GatewayFactory;
   private own: { at: number; ips: string[] } | null = null;
+  private readonly pool: Pool;
 
   constructor(
     private readonly docker: DockerEngine,
     private readonly o: RunProxiesOptions
   ) {
     this.factory = o.factory ?? ((g) => new ProxyGateway(g));
+    this.pool = parseNetworkPool(o.networkPool ?? DEFAULT_NETWORK_POOL);
   }
 
   /** The runner's own container id, or null when it runs on the host. Cached once found. */
@@ -310,6 +317,23 @@ export class RunProxies {
   }
 
   /**
+   * Makes the network on the first /24 of the pool that no other network overlaps. The subnet is explicit because
+   * Docker takes a requested address (a restarted runner asking for its old one) only on a network with one. A
+   * subnet taken between the look and the create (another runner, a concurrent run) moves on to the next /24.
+   */
+  private async createInPool(name: string, labels: Record<string, string>): Promise<string> {
+    const taken = await this.docker.listSubnets();
+    for (const subnet of freeSubnets(this.pool, taken)) {
+      try {
+        return await this.docker.createNetwork(name, labels, subnet);
+      } catch (e) {
+        if (!SUBNET_TAKEN.test(e instanceof Error ? e.message : String(e))) throw e;
+      }
+    }
+    throw new NetworkPoolsError("could not create the run's network: its address pool is full");
+  }
+
+  /**
    * The run's network. A network left with the same name (a crash between create and record) is removed and the
    * create tried once more. Only "no address pool left" is a NetworkPoolsError; anything else fails this run only.
    */
@@ -317,7 +341,7 @@ export class RunProxies {
     const why = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 300);
     let first: unknown;
     try {
-      return await this.docker.createNetwork(name, labels);
+      return await this.createInPool(name, labels);
     } catch (e) {
       first = e;
     }
@@ -331,10 +355,16 @@ export class RunProxies {
         await this.docker.removeNetwork(name).catch(() => {});
       }
       try {
-        return await this.docker.createNetwork(name, labels);
+        return await this.createInPool(name, labels);
       } catch (e) {
         first = e;
       }
+    }
+    if (first instanceof NetworkPoolsError) {
+      this.o.log(
+        'every /24 of RUNNER_NETWORK_POOL is taken: free some networks or give it a bigger range (see the README, Proxy gateway)'
+      );
+      throw first;
     }
     // Docker's own text names the problem; it holds no credential
     const text = why(first);
