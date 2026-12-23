@@ -54,7 +54,8 @@ const reportedStatus: Check = (v) =>
 
 const conn = { runnerId: str, connectionId: str };
 
-const SHAPES: Record<Message['type'], Record<string, Check>> = {
+/** Exported from this module only (not the package index) so tests can generate their tables from every type. */
+export const SHAPES: Record<Message['type'], Record<string, Check>> = {
   'api.create_run': {
     runId: str,
     memoryMb: opt(int),
