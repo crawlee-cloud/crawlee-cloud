@@ -297,6 +297,8 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           ...(chance(0.2) ? { memoryMb: pick([0, 512, 2048]) } : {}),
           ...(chance(0.2) ? { labels: chance(0.5) ? ['browser'] : [] } : {}),
           ...(chance(0.2) ? { timeoutMs: pick([null, 10_000]) } : {}),
+          ...(chance(0.2) ? { attempt: pick([0, 1, 2]), retryOf: pick(RUNS) } : {}),
+          ...(chance(0.4) ? { clearUnrecoverable: chance(0.5) } : {}),
         };
       case 'abort':
         return { type: 'api.abort', runId };
@@ -487,6 +489,20 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           (after.life ?? 0) >= (before.life ?? 0) + 1 && after.finishedAt === null,
           () => `${where()}: resurrect of ${id} life ${after.life}`
         );
+        const clear = (message as { clearUnrecoverable?: unknown }).clearUnrecoverable === true;
+        check(
+          before.unrecoverable === null || clear,
+          () => `${where()}: resurrect of ${id} dropped unrecoverable without clearUnrecoverable`
+        );
+        check(
+          before.unconfirmedUntil == null || before.unconfirmedUntil <= now,
+          () => `${where()}: resurrect of ${id} inside the unconfirmed window`
+        );
+        const retry = before.retryRunId === null ? undefined : getRun(next, before.retryRunId);
+        check(
+          retry === undefined || TERMINAL.has(retry.status),
+          () => `${where()}: resurrect of ${id} with a live retry ${before.retryRunId}`
+        );
         seen.add('resurrect');
       } else if (resurrect && result.rejection !== undefined && TERMINAL.has(before.status)) {
         check(after === before, () => `${where()}: refused resurrect changed ${id}`);
@@ -541,6 +557,22 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
               run.pendingTransform === undefined &&
               run.epoch === prevRun.epoch,
             () => `${where()}: ${run.id} counter moved without a matching answer`
+          );
+          // An answer counts only on a run that is RUNNING after the step (recovery into a stop does not count).
+          check(
+            run.status === 'RUNNING',
+            () => `${where()}: ${run.id} counted a transform answer in ${run.status}`
+          );
+        }
+        // A new epoch (offer or resurrect) starts the transform bookkeeping afresh.
+        if (run.epoch > prevRun.epoch) {
+          check(
+            run.pendingTransform === undefined &&
+              run.lastMetamorphN === undefined &&
+              run.lastRebootN === undefined &&
+              run.lastMetamorphDone === undefined &&
+              run.lastRebootDone === undefined,
+            () => `${where()}: ${run.id} kept transform state across an epoch change`
           );
         }
         // Exactly one run_restarted per restartCount increment.
