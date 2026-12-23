@@ -1,5 +1,11 @@
 /** The per-run API shim, driven over loopback against a fake API. */
-import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { brotliCompressSync } from 'node:zlib';
 import { ApifyClient } from 'apify-client';
@@ -18,7 +24,7 @@ interface Fake {
   url: string;
   seen: Seen[];
   /** Replace the answer: default is `{ok:true}` JSON. */
-  handler: (req: IncomingMessage, body: Buffer, res: import('node:http').ServerResponse) => void;
+  handler: (req: IncomingMessage, body: Buffer, res: ServerResponse) => void;
   server: Server;
 }
 

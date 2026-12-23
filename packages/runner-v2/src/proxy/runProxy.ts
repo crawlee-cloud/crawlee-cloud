@@ -265,7 +265,13 @@ export class RunProxies {
     p: JobSpecProxy,
     keep: (h: ProxyHandle) => void
   ): Promise<ProxyHandle> {
-    const { networkId, selfId, host, subnet, gateway: netGateway } = await this.network(name, labels);
+    const {
+      networkId,
+      selfId,
+      host,
+      subnet,
+      gateway: netGateway,
+    } = await this.network(name, labels);
     const password = randomBytes(32).toString('hex');
     const gateway = this.factory(this.gatewayOptions(host, password, p, 0, netGateway));
     const h: ProxyHandle = {

@@ -164,11 +164,7 @@ export function forward(
     pipeline(stages as [Readable, ...Transform[], http.ClientRequest], (e) => {
       if (!e) return;
       // a body that cannot be decoded is the container's error; any other is the leg's
-      if (
-        !res.headersSent &&
-        decoding &&
-        (e as NodeJS.ErrnoException).code?.startsWith('ERR_BROTLI')
-      ) {
+      if (!res.headersSent && decoding && e.code?.startsWith('ERR_BROTLI')) {
         up.destroy();
         fail(res, 400, 'bad_request', 'the request body is not valid brotli');
       } else if (!res.headersSent) {

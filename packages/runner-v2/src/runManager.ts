@@ -35,6 +35,7 @@ import {
   type GatewayFactory,
   type ProxyHandle,
 } from './proxy/runProxy.js';
+import { LABEL_SHIM, RunShims, type ShimFactory, type ShimHandle } from './shim/runShim.js';
 
 export type Send = (m: Record<string, unknown>) => void;
 
@@ -130,6 +131,8 @@ interface Run {
   ackWaiters: Array<{ seq: number; resolve: (ok: boolean) => void }>;
   /** The run's proxy gateway and network, when the spec asked for one. */
   proxy: ProxyHandle | null;
+  /** The run's API shim, when the container reaches the API through one. */
+  shim: ShimHandle | null;
 }
 
 export class RunManager {
@@ -148,6 +151,7 @@ export class RunManager {
   private tokensAt = Date.now();
   private watchdog: NodeJS.Timeout | null = null;
   private readonly proxies: RunProxies;
+  private readonly shims: RunShims;
 
   constructor(
     private readonly cfg: RunnerConfig,
@@ -161,6 +165,8 @@ export class RunManager {
       timing?: Partial<RunTiming>;
       /** Makes the proxy gateway (tests bind it elsewhere). */
       proxyGateway?: GatewayFactory;
+      /** Makes the API shim (tests bind it elsewhere). */
+      apiShim?: ShimFactory;
       /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
       inContainer?: () => boolean;
     } = {}
@@ -172,6 +178,12 @@ export class RunManager {
       apifyUpstream: cfg.apifyProxyUpstream ?? null,
       ...(deps.proxyGateway ? { factory: deps.proxyGateway } : {}),
       ...(deps.inContainer ? { inContainer: deps.inContainer } : {}),
+      log: (m) => this.log(m),
+    });
+    this.shims = new RunShims(this.proxies, {
+      upstream: cfg.apiUrl,
+      extraHeaders: cfg.accessHeaders,
+      ...(deps.apiShim ? { factory: deps.apiShim } : {}),
       log: (m) => this.log(m),
     });
     this.timing = {
@@ -359,6 +371,7 @@ export class RunManager {
       dropped: false,
       ackWaiters: [],
       proxy: null,
+      shim: null,
     };
     this.runs.set(runId, run);
     this.ensureWatchdog();
@@ -429,6 +442,8 @@ export class RunManager {
     for (const run of this.runs.values()) {
       if (run.timeout) clearTimeout(run.timeout);
       if (run.logTimer) clearTimeout(run.logTimer);
+      // the process is ending: a container left running gets its shim back from the next process (`recover`)
+      if (run.shim) void run.shim.shim.close().catch(() => {});
     }
   }
 
@@ -510,6 +525,7 @@ export class RunManager {
         dropped: false,
         ackWaiters: [],
         proxy: null,
+        shim: null,
       };
       this.runs.set(runId, run);
       this.ensureWatchdog();
@@ -542,6 +558,23 @@ export class RunManager {
         continue;
       }
       void (async () => {
+        if (c.running && c.labels[LABEL_SHIM] === '1') {
+          try {
+            run.shim = await this.shims.restore(this.runLabels(run), c);
+          } catch (e) {
+            const why = e instanceof ProxySetupError ? e.message : 'unexpected error';
+            this.log(`run ${runId}: could not restore the API shim: ${why}`);
+            return this.finishFailed(
+              run,
+              `the runner restarted and could not restore the run's API shim (${why})`
+            );
+          }
+          if (run.revoked || !run.active) {
+            await run.shim.shim.close().catch(() => {});
+            return;
+          }
+          this.log(`run ${runId}: API shim restored`);
+        }
         if (c.running && proxyMode) {
           try {
             run.proxy = await this.proxies.restore(this.runLabels(run), c);
@@ -720,16 +753,41 @@ export class RunManager {
           });
         if (await gone()) return;
       }
+      // the container's API calls go through the run's shim, on the proxy's network when it has one
+      const token = spec.env.APIFY_TOKEN;
+      const wantShim = this.cfg.apiShim && vetted.networkMode !== 'none';
+      if (wantShim && !token)
+        this.log(
+          `run ${runId}: the spec has no APIFY_TOKEN; the container reaches the API directly`
+        );
+      else if (wantShim) {
+        await this.shims
+          .open(
+            `ccrun-${runId}-${epoch}-api`,
+            this.runLabels(run),
+            token as string,
+            spec.env.APIFY_API_BASE_URL,
+            run.proxy?.networkId ?? null,
+            (h) => (run.shim = h)
+          )
+          .catch((e: unknown) => {
+            if (e instanceof NetworkPoolsError) this.noNetworkUntil = Date.now() + NO_NETWORK_MS;
+            throw e;
+          });
+        if (await gone()) return;
+      }
       const px = run.proxy;
+      const sh = run.shim;
       const req: ContainerRequest = {
         name: `ccrun-${runId}-${epoch}`,
         image,
         // the runner's own APIFY_PROXY_* win over the spec's
-        env: px ? { ...spec.env, ...px.env } : spec.env,
+        env: { ...spec.env, ...(px?.env ?? {}), ...(sh?.env ?? {}) },
         labels: {
           ...this.labels(run),
           ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
           ...(px ? { [LABEL_PROXY]: px.mode } : {}),
+          ...(sh ? { [LABEL_SHIM]: '1' } : {}),
         },
         memoryMb: spec.memoryMb,
         cpus: Math.max(0.05, (this.cfg.cpus * spec.memoryMb) / this.cfg.memoryMb),
@@ -746,9 +804,14 @@ export class RunManager {
         await this.proxies.attach(px, run.containerId);
         if (await gone()) return;
       }
+      if (sh) {
+        await this.shims.attach(sh, run.containerId, px?.networkId === sh.networkId);
+        if (await gone()) return;
+      }
       await this.docker.startContainer(run.containerId);
       // Docker gives the container its address at the start: from now on serve that address only
       if (px && !run.revoked) await this.proxies.pin(px, run.containerId);
+      if (sh && !run.revoked) await this.shims.pin(sh, run.containerId);
       // revoked while it started: remove it. Stopped while it started: the stop found a container that was not
       // running yet and did nothing, so stop it now.
       if (run.revoked && (await gone())) return;
@@ -964,6 +1027,9 @@ export class RunManager {
     // the gateway goes with the container, then the network (found by its labels too: a create may have timed out)
     const px = run.proxy;
     run.proxy = null;
+    const sh = run.shim;
+    run.shim = null;
+    if (sh) await sh.shim.close().catch(() => {});
     if (await this.proxies.release(px, this.runLabels(run))) this.noNetworkUntil = 0;
   }
 
@@ -1003,8 +1069,9 @@ export class RunManager {
     run.starting = false;
     run.active = false;
     run.terminal = TERMINAL.has(status);
-    // the container is kept for the final ack, its gateway is not: nothing may use it any more
+    // the container is kept for the final ack, its gateway and shim are not: nothing may use them any more
     if (run.proxy) void run.proxy.gateway.close().catch(() => {});
+    if (run.shim) void run.shim.shim.close().catch(() => {});
     this.report(run, status, message);
     if (run.terminal && !run.keepTimer) {
       // the container waits for the final ack, but not for ever: a status the API never answers must not pin disk
@@ -1029,6 +1096,7 @@ export class RunManager {
   private forget(run: Run): void {
     // a safety net: every path that ends a run has closed it by now (cleanup, finish)
     if (run.proxy) void run.proxy.gateway.close().catch(() => {});
+    if (run.shim) void run.shim.shim.close().catch(() => {});
     if (run.timeout) clearTimeout(run.timeout);
     if (run.logTimer) clearTimeout(run.logTimer);
     if (run.keepTimer) clearTimeout(run.keepTimer);
