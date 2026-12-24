@@ -159,3 +159,179 @@ export async function startFakeApi(): Promise<FakeApi> {
   };
   return api;
 }
+
+// ---- a fake of a host's segment upload rules (control plane frames plus the data host's PUT) ----
+
+interface FakeGrant {
+  seq: number;
+  key: string;
+  bytes: number;
+  sha256: string;
+  expiresAt: number;
+  stored: boolean;
+  reported: boolean;
+}
+
+export interface FakePutHit {
+  path: string;
+  /** rawHeaders as received: name, value, name, value... */
+  rawHeaders: string[];
+  status: number;
+}
+
+/** One answer to force on the next PUT instead of the real rules. */
+export interface PutOverride {
+  status?: number;
+  headers?: Record<string, string>;
+  /** Destroy the socket. */
+  reset?: boolean;
+}
+
+export interface FakeUploadHost {
+  url: string;
+  /** What the control plane sends back for one runner frame; wire it to the uploader's `onFrame`. */
+  handle(frame: Record<string, unknown>): void;
+  reply: (frame: Record<string, unknown>) => void;
+  mark: number;
+  leaseEpoch: number;
+  datasetId: string;
+  storageLimit: boolean;
+  /** Drop the answer to the next N frames (the host acts on them). */
+  dropAnswers: number;
+  /** Refuse the next frame with this code instead. */
+  refuseNext: string[];
+  putOverrides: PutOverride[];
+  hits: FakePutHit[];
+  received: Array<Record<string, unknown>>;
+  grants: Map<number, FakeGrant>;
+  stored: Map<string, Buffer>;
+  now: () => number;
+  close(): Promise<void>;
+}
+
+export async function startFakeUploadHost(now: () => number): Promise<FakeUploadHost> {
+  const { createHash } = await import('node:crypto');
+  const MAX_OPEN = 8;
+  const host: FakeUploadHost = {
+    url: '',
+    reply: () => {},
+    mark: 0,
+    leaseEpoch: 1,
+    datasetId: 'ds1',
+    storageLimit: false,
+    dropAnswers: 0,
+    refuseNext: [],
+    putOverrides: [],
+    hits: [],
+    received: [],
+    grants: new Map(),
+    stored: new Map(),
+    now,
+    close: async () => {},
+    handle(f) {
+      host.received.push(f);
+      const out = (m: Record<string, unknown>): void => {
+        if (host.dropAnswers > 0) {
+          host.dropAnswers--;
+          return;
+        }
+        queueMicrotask(() => host.reply(m));
+      };
+      const err = (code: string): void =>
+        out({ type: 'error', code, runId: f.runId, seq: f.seq, message: code });
+      const forced = host.refuseNext.shift();
+      if (f.type === 'segment_upload') {
+        if (f.epoch !== host.leaseEpoch) return err('not_lease_holder');
+        if (forced) return err(forced);
+        if (f.datasetId !== host.datasetId) return err('wrong_dataset');
+        if (host.storageLimit) return err('storage_limit');
+        const seq = f.seq as number;
+        if (seq <= host.mark) return err('stale_seq');
+        const open = [...host.grants.values()].filter(
+          (g) => !g.reported && g.expiresAt > host.now()
+        ).length;
+        if (open >= MAX_OPEN) return err('too_many_uploads');
+        host.mark = seq;
+        const key = `segments/${String(f.runId)}/${seq}.gz`;
+        const g: FakeGrant = {
+          seq,
+          key,
+          bytes: f.bytes as number,
+          sha256: f.sha256 as string,
+          expiresAt: host.now() + 300_000,
+          stored: false,
+          reported: false,
+        };
+        host.grants.set(seq, g);
+        return out({
+          type: 'segment_upload_url',
+          runId: f.runId,
+          epoch: f.epoch,
+          datasetId: f.datasetId,
+          seq,
+          key,
+          url: `${host.url}/put/${seq}`,
+          headers: { 'content-length': String(g.bytes) },
+          expiresAt: g.expiresAt,
+        });
+      }
+      if (f.type === 'segment_report') {
+        if (f.epoch !== host.leaseEpoch) return err('not_lease_holder');
+        if (forced) return err(forced);
+        const g = host.grants.get(f.seq as number);
+        if (!g || g.key !== f.key || host.now() > g.expiresAt + 600_000) return err('grant_expired');
+        if (!g.stored) return err('segment_conflict');
+        const created = !g.reported;
+        g.reported = true;
+        return out({
+          type: 'segment_reported',
+          runId: f.runId,
+          epoch: f.epoch,
+          seq: f.seq,
+          key: f.key,
+          firstItem: 0,
+          itemCount: f.itemCount,
+          created,
+        });
+      }
+    },
+  };
+  const server = createServer((req, res) => {
+    const seq = Number((req.url ?? '').split('/').pop());
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const hit: FakePutHit = { path: req.url ?? '', rawHeaders: req.rawHeaders, status: 0 };
+      host.hits.push(hit);
+      const o = host.putOverrides.shift();
+      if (o?.reset) {
+        hit.status = -1;
+        req.socket.destroy();
+        return;
+      }
+      const send = (status: number, headers: Record<string, string> = {}): void => {
+        hit.status = status;
+        res.writeHead(status, headers);
+        res.end();
+      };
+      if (o?.status) return send(o.status, o.headers);
+      const g = host.grants.get(seq);
+      if (!g || host.now() > g.expiresAt) return send(403);
+      if (req.headers['content-length'] === undefined) return send(411);
+      const body = Buffer.concat(chunks);
+      if (body.length !== g.bytes || createHash('sha256').update(body).digest('hex') !== g.sha256)
+        return send(400);
+      if (g.stored) return send(409);
+      g.stored = true;
+      host.stored.set(g.key, body);
+      send(201);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  host.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  host.close = async () => {
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  };
+  return host;
+}

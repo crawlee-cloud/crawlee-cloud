@@ -1,0 +1,121 @@
+/**
+ * The write-ahead seq counter of one run and epoch. A host refuses any seq at or below the highest it granted, and a
+ * refusal never says what that mark is, so a runner must never send a seq twice, not even after a restart: the
+ * counter is on disk (written, fsynced and renamed) before the frame that carries it goes out.
+ */
+import { open, mkdir, readFile, rename, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { MAX_SEGMENT_SEQ } from '@crawlee-cloud/runner-protocol';
+
+export interface SeqStoreOps {
+  mkdir(dir: string): Promise<void>;
+  readFile(file: string): Promise<string | null>;
+  writeFile(file: string, data: string): Promise<void>;
+  fsync(file: string): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  rm(file: string): Promise<void>;
+}
+
+export const nodeSeqOps: SeqStoreOps = {
+  mkdir: async (dir) => {
+    await mkdir(dir, { recursive: true });
+  },
+  readFile: async (file) => {
+    try {
+      return await readFile(file, 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw e;
+    }
+  },
+  writeFile: async (file, data) => {
+    const fh = await open(file, 'w', 0o600);
+    try {
+      await fh.writeFile(data);
+    } finally {
+      await fh.close();
+    }
+  },
+  fsync: async (file) => {
+    const fh = await open(file, 'r+');
+    try {
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+  },
+  rename: (from, to) => rename(from, to),
+  rm: (file) => rm(file, { force: true }),
+};
+
+export class SeqExhausted extends Error {}
+
+export class SeqStore {
+  private last: number | null = null;
+  private step = 1;
+  private doubleNext = false;
+  private loaded = false;
+  private readonly file: string;
+
+  constructor(
+    dataDir: string,
+    runId: string,
+    epoch: number,
+    private readonly ops: SeqStoreOps = nodeSeqOps,
+    private readonly now: () => number = Date.now
+  ) {
+    this.file = path.join(dataDir, 'uploads', `${runId}-${epoch}.json`);
+  }
+
+  private async load(): Promise<void> {
+    if (this.loaded) return;
+    try {
+      const raw = await this.ops.readFile(this.file);
+      if (raw !== null) {
+        const v = (JSON.parse(raw) as { seq?: unknown }).seq;
+        if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) this.last = v;
+      }
+    } catch {
+      // unreadable: the same as missing; the seed is far above anything this run sent before
+    }
+    this.loaded = true;
+  }
+
+  /**
+   * A seq strictly above every one this store ever returned. The first without a file is the clock in seconds. After a
+   * `stale_seq` the step doubles (1, 2, 4, ...), so a lost high mark is passed in about 34 refusals at most; a grant
+   * resets it. Throws `SeqExhausted` past `MAX_SEGMENT_SEQ`.
+   */
+  async next(): Promise<number> {
+    await this.load();
+    const seq = this.last === null ? Math.floor(this.now() / 1000) : this.last + this.step;
+    if (seq > MAX_SEGMENT_SEQ) throw new SeqExhausted('seq space exhausted');
+    // write-ahead: durable before the caller sends it
+    const tmp = `${this.file}.tmp`;
+    await this.ops.mkdir(path.dirname(this.file));
+    await this.ops.writeFile(tmp, JSON.stringify({ seq }));
+    await this.ops.fsync(tmp);
+    await this.ops.rename(tmp, this.file);
+    this.last = seq;
+    if (this.doubleNext) this.step = Math.min(this.step * 2, 2 ** 34);
+    this.doubleNext = false;
+    return seq;
+  }
+
+  /** A `stale_seq` came back: the next step is twice as long. */
+  escalate(): void {
+    this.doubleNext = true;
+  }
+
+  /** A grant came back: the mark is below us again. */
+  settle(): void {
+    this.step = 1;
+    this.doubleNext = false;
+  }
+
+  /** The run is forgotten. */
+  async remove(): Promise<void> {
+    await this.ops.rm(this.file);
+    await this.ops.rm(`${this.file}.tmp`);
+  }
+}
