@@ -1243,7 +1243,9 @@ export async function listRuns(userId: string, q: ListRunsQuery, urls: PublicUrl
     params.push(q.startedAfter);
   }
   if (q.startedBefore !== undefined) {
-    where.push(`COALESCE(r.started_at, r.created_at) <= $${p++}`);
+    // The API serializes startedAt in milliseconds, Postgres stores microseconds:
+    // compare at the exposed precision so a returned value includes its own run.
+    where.push(`date_trunc('milliseconds', COALESCE(r.started_at, r.created_at)) <= $${p++}`);
     params.push(q.startedBefore);
   }
   const whereSql = where.join(' AND ');

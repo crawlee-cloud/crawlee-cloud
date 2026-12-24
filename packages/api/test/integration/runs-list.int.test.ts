@@ -268,6 +268,26 @@ describe('Runs list / filter / pagination (integration)', () => {
     expect(await listIds(`/v2/actor-runs?desc=0&until=${t2}`)).toEqual([]);
   });
 
+  it('startedBefore includes the run whose startedAt is passed back as returned', async () => {
+    ({ token } = await createTestUser('runs-precision@test.local', 'pw-runs-precision-1'));
+    const id = await startRun(await makeActor('precision-actor'));
+    const { pool } = await import('../../src/db/index.js');
+    await pool.query("UPDATE runs SET status = 'RUNNING', started_at = $2 WHERE id = $1", [
+      id,
+      '2026-01-01T00:00:00.123456Z',
+    ]);
+
+    const run = await app.inject({
+      method: 'GET',
+      url: `/v2/actor-runs/${id}`,
+      headers: authHeaders(),
+    });
+    const { startedAt } = run.json().data;
+    expect(
+      await listIds(`/v2/actor-runs?startedAfter=${startedAt}&startedBefore=${startedAt}`)
+    ).toEqual([id]);
+  });
+
   it('GET /v2/acts/:actorId/runs lists only that actor, by id or name; 404 for a foreign actor', async () => {
     ({ token } = await createTestUser('runs-peractor@test.local', 'pw-runs-peractor-1'));
     const actorA = await makeActor('per-actor-a');
