@@ -62,7 +62,7 @@ describe('encodeSegment', () => {
     const items = [{ k: 1 }, { big: pad(300 * 1024) }, { k: 2 }];
     const seg = encodeSegment(items);
     expect(seg.blocks.map((b) => b.itemCount)).toEqual([1, 1, 1]);
-    expect(seg.blocks[1]!.uncompressedLength).toBeGreaterThan(BLOCK_TARGET_UNCOMPRESSED_BYTES);
+    expect(seg.blocks[1].uncompressedLength).toBeGreaterThan(BLOCK_TARGET_UNCOMPRESSED_BYTES);
     check(seg);
   });
 
@@ -109,7 +109,7 @@ describe('encodeSegments', () => {
     for (const s of segs) {
       expect(s.blocks.length).toBeLessThanOrEqual(MAX_REPORT_BLOCKS);
       expect(s.bytes.length).toBeLessThanOrEqual(MAX_SEGMENT_BYTES);
-      expect(s.blocks[0]!.firstItem).toBe(0);
+      expect(s.blocks[0].firstItem).toBe(0);
       check(s);
       const text = gunzipSync(s.bytes).toString();
       expect(text).toBe(jsonl(items.slice(n, n + s.itemCount)));
@@ -127,7 +127,7 @@ describe('encodeSegments', () => {
       i,
       s: randomBytes(100 * 1024).toString('hex'),
     }));
-    const one = encodeSegment([items[0]!]).bytes.length;
+    const one = encodeSegment([items[0]]).bytes.length;
     const segs = encodeSegments(items, { maxBytes: one * 2 + 10 });
     expect(segs.length).toBeGreaterThan(1);
     for (const s of segs) expect(s.bytes.length).toBeLessThanOrEqual(one * 2 + 10);
