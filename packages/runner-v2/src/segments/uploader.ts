@@ -499,7 +499,6 @@ export class SegmentUploader {
     for (;;) {
       await this.connected();
       if (!sentOnce && d.now() >= reportBy) throw new Restart();
-      const resend = sentOnce;
       const ans = await this.exchange(report.value as unknown as Record<string, unknown>, {
         phase: 'report',
         seq,
@@ -528,20 +527,10 @@ export class SegmentUploader {
         };
       }
       if (ans.kind === 'error') {
-        // The host answers segment_conflict only for a key it already holds with other content than the PUT of this
-        // very report could have left; after a report of ours went out unanswered, that content is ours, stored by
-        // that report. Treat it as stored (the first item is not known).
-        if (resend && ans.code === 'segment_conflict') {
-          this.openGrants.delete(seq);
-          return {
-            ok: true,
-            seq,
-            key: grant.key,
-            firstItem: 0,
-            itemCount: seg.itemCount,
-            created: false,
-          };
-        }
+        // A segment counts as stored only on a segment_reported receipt. The host is expected to answer a re-report
+        // of a key it already holds with segment_reported created:false; segment_conflict means it holds different
+        // content, so the upload ends for good and the seq is no longer open.
+        if (ans.code === 'segment_conflict') this.openGrants.delete(seq);
         return this.refusal(ans.code, h.retryLater);
       }
       throw new Restart();

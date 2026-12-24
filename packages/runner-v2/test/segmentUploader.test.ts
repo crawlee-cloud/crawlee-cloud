@@ -1,11 +1,24 @@
 import { createServer, type Server } from 'node:http';
 import { createServer as createTcp, type AddressInfo, type Server as TcpServer } from 'node:net';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encodeSegment, type EncodedSegment } from '../src/segments/format.js';
 import { putSegment, type PutRequest, type PutResult } from '../src/segments/put.js';
 import { SeqStore, type SeqStoreOps } from '../src/segments/seqStore.js';
 import { SegmentUploader } from '../src/segments/uploader.js';
 import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
+
+// A real report cannot exceed the protocol frame cap (its block count is bounded), so the clamp is exercised by
+// lowering the protocol constant for one test.
+const protoCap = vi.hoisted(() => ({ v: 0 }));
+vi.mock('@crawlee-cloud/runner-protocol', async (orig) => {
+  const m = await orig<typeof import('@crawlee-cloud/runner-protocol')>();
+  return {
+    ...m,
+    get RUNNER_FRAME_CAP_BYTES(): number {
+      return protoCap.v || m.RUNNER_FRAME_CAP_BYTES;
+    },
+  };
+});
 
 const T0 = 1_800_000_000_000;
 
@@ -936,7 +949,7 @@ describe('fix round 2', () => {
     expect(r.puts[1]!.timeoutMs!).toBeLessThan(30_000);
   });
 
-  it('a re-report answered segment_conflict after the first was sent counts as stored', async () => {
+  it('a resent report answered segment_conflict is a permanent segment_conflict, no second upload', async () => {
     const r = await rig();
     const orig = r.host.reply;
     let dropped = false;
@@ -948,13 +961,41 @@ describe('fix round 2', () => {
       }
       orig(m);
     };
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'segment_conflict' });
+    expect(seqsOf(r)).toHaveLength(1);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(2);
+    expect(r.puts).toHaveLength(1);
+  });
+
+  it('a resent report answered segment_reported created:false is stored, with the receipt firstItem', async () => {
+    const r = await rig();
+    r.putFn.fn = async (req) => {
+      const res = await putSegment(req, { allowLoopbackHttp: true });
+      r.host.dropAnswers = 1;
+      return res;
+    };
     const out = await r.up.upload(r.seg);
-    expect(out).toMatchObject({ ok: true, created: false });
+    expect(out).toMatchObject({ ok: true, created: false, firstItem: 0, itemCount: 2 });
     expect(seqsOf(r)).toHaveLength(1);
   });
 
+  it('a first report answered segment_conflict is the same permanent outcome', async () => {
+    const r = await rig();
+    r.host.refuseNext.push('', 'segment_conflict');
+    const out = await r.up.upload(r.seg);
+    expect(out).toEqual({ ok: false, code: 'segment_conflict' });
+    expect(seqsOf(r)).toHaveLength(1);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(1);
+  });
+
   it('frameCapBytes cannot raise the protocol cap', async () => {
-    const r = await rig({ deps: { frameCapBytes: 10_000_000 } });
-    expect((await r.up.upload(r.seg)).ok).toBe(true);
+    protoCap.v = 100;
+    try {
+      const r = await rig({ deps: { frameCapBytes: 10_000_000 } });
+      expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'frame_too_large' });
+      expect(r.sent).toHaveLength(0);
+    } finally {
+      protoCap.v = 0;
+    }
   });
 });
