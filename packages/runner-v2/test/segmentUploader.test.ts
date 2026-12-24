@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { encodeSegment, type EncodedSegment } from '../src/segments/format.js';
 import { putSegment, type PutRequest, type PutResult } from '../src/segments/put.js';
 import { SeqStore, type SeqStoreOps } from '../src/segments/seqStore.js';
-import { SegmentUploader, type UploadOutcome } from '../src/segments/uploader.js';
+import { SegmentUploader } from '../src/segments/uploader.js';
 import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
 
 const T0 = 1_800_000_000_000;
@@ -144,9 +144,9 @@ describe('happy path', () => {
     });
     expect(r.sent[1]).toMatchObject({ type: 'segment_report', itemCount: 2 });
     expect(r.host.hits).toHaveLength(1);
-    const names = r.host.hits[0].rawHeaders.filter((_, i) => i % 2 === 0).map((n) =>
-      n.toLowerCase()
-    );
+    const names = r.host.hits[0].rawHeaders
+      .filter((_, i) => i % 2 === 0)
+      .map((n) => n.toLowerCase());
     expect(names.sort()).toEqual(['connection', 'content-length', 'host']);
     expect(r.host.stored.get(`segments/run1/${seqsOf(r)[0]}.gz`)?.equals(r.seg.bytes)).toBe(true);
   });
@@ -289,7 +289,7 @@ describe('PUT failures', () => {
   it('411 is permanent', async () => {
     const r = await rig();
     r.host.putOverrides.push({ status: 411 });
-    expect((await r.up.upload(r.seg))).toMatchObject({
+    expect(await r.up.upload(r.seg)).toMatchObject({
       ok: false,
       code: 'length_required',
     });
