@@ -1,4 +1,4 @@
-import { normalizeHost } from './addresses.js';
+import { ipKind, normalizeHost } from './addresses.js';
 import { isProxyUpstreamHost } from './runner-guards.js';
 
 /**
@@ -160,6 +160,11 @@ function checkUploadUrl(url: unknown, allowLoopbackHttp: boolean): string | null
     }
   }
   if (hostPart.includes('%')) return 'invalid field "url"';
+  // brackets hold an IPv6 literal and nothing else; at most one trailing dot (normalizeHost strips them all)
+  if (hostPart.startsWith('[')) {
+    const inner = hostPart.slice(1, -1);
+    if (inner.endsWith('.') || ipKind(inner) !== 6) return 'invalid field "url"';
+  } else if (hostPart.endsWith('..')) return 'invalid field "url"';
   const host = normalizeHost(hostPart);
   if (host === '') return 'invalid field "url"';
   if (!https) {

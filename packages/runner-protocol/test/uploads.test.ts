@@ -139,6 +139,23 @@ describe('parseSegmentUploadUrl', () => {
         ).toBe(false);
     expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'https://8.8.8.8./x' }, exp).ok).toBe(true);
   });
+  it('refuses bracketed non-IPv6 hosts and repeated trailing dots', () => {
+    for (const h of [
+      '[foo.com]',
+      '[example.com]:443',
+      '[1.2.3.4]',
+      '[2606:4700::1111.]',
+      'ex.com..',
+      '8.8.8.8..',
+    ])
+      expect(parseSegmentUploadUrl({ ...urlFrame(), url: `https://${h}/x` }, exp).ok, h).toBe(
+        false
+      );
+    expect(
+      parseSegmentUploadUrl({ ...urlFrame(), url: 'https://[2606:4700::1111]:443/x' }, exp).ok
+    ).toBe(true);
+    expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'https://ex.com./x' }, exp).ok).toBe(true);
+  });
   it('refuses zone ids and ports over 65535', () => {
     expect(
       parseSegmentUploadUrl({ ...urlFrame(), url: 'https://[fe80::1%25eth0]/x' }, exp).ok
