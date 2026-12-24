@@ -51,7 +51,10 @@ function buildBlocks(items: readonly object[]): RawBlock[] {
     lines = [];
     size = 0;
   };
+  // JSON.stringify of a JS value gives the same bytes as the host's parse-then-stringify.
   for (const item of items) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item))
+      throw new Error('segment: each item must be a plain object');
     const json = JSON.stringify(item) as string | undefined;
     if (typeof json !== 'string') throw new Error('segment: item is not JSON serialisable');
     const line = Buffer.from(json + '\n', 'utf8');

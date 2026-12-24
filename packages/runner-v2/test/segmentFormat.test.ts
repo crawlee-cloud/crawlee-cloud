@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
-import { validateSegmentReport } from '@crawlee-cloud/runner-protocol';
+import { MAX_BLOCK_UNCOMPRESSED, validateSegmentReport } from '@crawlee-cloud/runner-protocol';
 import {
   BLOCK_TARGET_UNCOMPRESSED_BYTES,
   MAX_REPORT_BLOCKS,
@@ -94,6 +94,39 @@ describe('encodeSegment', () => {
     expect(() =>
       encodeSegment([{ s: randomBytes(5000).toString('hex') }], { maxBytes: 100 })
     ).toThrow();
+  });
+});
+
+describe('encodeSegment item rules', () => {
+  it('keeps one line per item for unicode, emoji, U+2028 and newlines', () => {
+    const items = [{ a: 'héllo 😀 \u2028 \u2029' }, { b: 'line1\nline2\r\n' }, { c: '\u0000' }];
+    const text = gunzipSync(encodeSegment(items).bytes).toString();
+    expect(text).toBe(jsonl(items));
+    expect(text.split('\n')).toHaveLength(4);
+    expect(
+      text
+        .split('\n')
+        .slice(0, 3)
+        .map((l) => JSON.parse(l))
+    ).toEqual(items);
+  });
+
+  it('throws on cycles, BigInt and undefined', () => {
+    const cyc: Record<string, unknown> = {};
+    cyc.self = cyc;
+    expect(() => encodeSegment([cyc])).toThrow();
+    expect(() => encodeSegment([{ n: 1n }])).toThrow();
+    expect(() => encodeSegment([undefined as unknown as object])).toThrow();
+  });
+
+  it('refuses arrays, primitives and null', () => {
+    for (const bad of [[1], 'x', 5, null, true]) {
+      expect(() => encodeSegment([bad as unknown as object])).toThrow(/plain object/);
+    }
+  });
+
+  it('throws when a line passes the per-block uncompressed cap', () => {
+    expect(() => encodeSegment([{ s: 'a'.repeat(MAX_BLOCK_UNCOMPRESSED) }])).toThrow(/too large/);
   });
 });
 
