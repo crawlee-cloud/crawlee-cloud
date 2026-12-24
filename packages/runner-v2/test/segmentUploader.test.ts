@@ -1,5 +1,11 @@
 import { createServer, type Server } from 'node:http';
-import { createServer as createTcp, type AddressInfo, type Server as TcpServer } from 'node:net';
+import {
+  createServer as createTcp,
+  type AddressInfo,
+  type Server as TcpServer,
+  type Socket,
+} from 'node:net';
+import type * as RunnerProtocol from '@crawlee-cloud/runner-protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encodeSegment, type EncodedSegment } from '../src/segments/format.js';
 import { putSegment, type PutRequest, type PutResult } from '../src/segments/put.js';
@@ -11,7 +17,7 @@ import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
 // lowering the protocol constant for one test.
 const protoCap = vi.hoisted(() => ({ v: 0 }));
 vi.mock('@crawlee-cloud/runner-protocol', async (orig) => {
-  const m = await orig<typeof import('@crawlee-cloud/runner-protocol')>();
+  const m = await orig<RunnerProtocol>();
   return {
     ...m,
     get RUNNER_FRAME_CAP_BYTES(): number {
@@ -178,7 +184,9 @@ describe('happy path', () => {
       .filter((_, i) => i % 2 === 0)
       .map((n) => n.toLowerCase());
     expect(names.sort()).toEqual(['connection', 'content-length', 'host']);
-    expect(r.host.stored.get(`ws1/datasets/ds1/run1/1/${seqsOf(r)[0]}.jsonl.gz`)?.equals(r.seg.bytes)).toBe(true);
+    expect(
+      r.host.stored.get(`ws1/datasets/ds1/run1/1/${seqsOf(r)[0]}.jsonl.gz`)?.equals(r.seg.bytes)
+    ).toBe(true);
   });
 
   it('never sends a token, access headers, cookies or content-encoding on a PUT', async () => {
@@ -645,7 +653,7 @@ describe('fix round: a refused send is not a spin', () => {
 describe('fix round: putSegment ends what a slow or odd server starts', () => {
   let tcp: TcpServer;
   let port: number;
-  let handler: (sock: import('node:net').Socket) => void;
+  let handler: (sock: Socket) => void;
   beforeEach(async () => {
     tcp = createTcp((sock) => {
       sock.on('error', () => {});
@@ -659,7 +667,11 @@ describe('fix round: putSegment ends what a slow or odd server starts', () => {
   });
   const put = (timeoutMs: number): Promise<PutResult> =>
     putSegment(
-      { url: `http://127.0.0.1:${port}/x`, headers: { 'content-length': '1' }, body: Buffer.from('x') },
+      {
+        url: `http://127.0.0.1:${port}/x`,
+        headers: { 'content-length': '1' },
+        body: Buffer.from('x'),
+      },
       { allowLoopbackHttp: true, timeoutMs }
     );
 
@@ -724,9 +736,9 @@ describe('fix round: the PUT gets the time the grant has left', () => {
       return real(req);
     };
     expect((await r.up.upload(r.seg)).ok).toBe(true);
-    expect(r.puts[0]!.timeoutMs).toBe(120_000);
-    expect(r.puts[1]!.timeoutMs!).toBeLessThan(85_000);
-    expect(r.puts[1]!.timeoutMs!).toBeGreaterThan(0);
+    expect(r.puts[0].timeoutMs).toBe(120_000);
+    expect(r.puts[1].timeoutMs).toBeLessThan(85_000);
+    expect(r.puts[1].timeoutMs).toBeGreaterThan(0);
   });
 });
 
@@ -946,7 +958,7 @@ describe('fix round 2', () => {
       return real(req);
     };
     expect((await r.up.upload(r.seg)).ok).toBe(true);
-    expect(r.puts[1]!.timeoutMs!).toBeLessThan(30_000);
+    expect(r.puts[1].timeoutMs).toBeLessThan(30_000);
   });
 
   it('a resent report answered segment_conflict is a permanent segment_conflict, no second upload', async () => {
