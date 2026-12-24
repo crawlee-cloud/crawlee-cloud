@@ -2,14 +2,19 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { brotliCompressSync, gzipSync } from 'node:zlib';
+import { brotliCompressSync, constants as zc, gzipSync } from 'node:zlib';
 import { ApifyClient } from 'apify-client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { putSegment } from '../src/segments/put.js';
 import { SeqStore, type SeqStoreOps } from '../src/segments/seqStore.js';
 import { SegmentUploader, type UploadOutcome } from '../src/segments/uploader.js';
-import { DatasetPushInterceptor, nestsTooDeep } from '../src/shim/datasetPush.js';
-import { ApiShim } from '../src/shim/server.js';
+import {
+  DatasetPushInterceptor,
+  HeldBytes,
+  nestsTooDeep,
+  processHeld,
+} from '../src/shim/datasetPush.js';
+import { ApiShim, sendResponse } from '../src/shim/server.js';
 import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
 
 const TOKEN = 'cpr_run_one';
@@ -107,6 +112,7 @@ async function rig(
   cleanup.push(async () => uploader.close());
   const push = new DatasetPushInterceptor({
     datasetId: DS,
+    token: TOKEN,
     uploader: o.uploader ?? uploader,
     canSend: () => canSend.v,
     ...o.push,
@@ -158,6 +164,7 @@ describe('dataset push interception', () => {
     expect(reports(r)[0]).toMatchObject({ itemCount: 1 });
     const none = await post(r, '[]');
     expect(none.status).toBe(201);
+    expect(none.headers.get('cache-control')).toBeNull();
     expect(r.sent).toHaveLength(2);
   });
 
@@ -216,7 +223,7 @@ describe('dataset push interception', () => {
   });
 
   it('an 8.9 MiB push of incompressible strings is split in order, all reported before the 201', async () => {
-    const r = await rig({ push: { encodeLimits: { maxBlocks: 10 } } });
+    const r = await rig({ push: { testing: { encodeLimits: { maxBlocks: 10 } } } });
     const items = Array.from({ length: 92 }, (_, i) => ({
       i,
       s: randomBytes(75_000).toString('base64'),
@@ -281,17 +288,20 @@ describe('dataset push interception', () => {
   });
 
   it('feature lost mid-run: waits, then 503 retry-after 5; never forwarded', async () => {
-    const r = await rig({ push: { featureWaitMs: 60 } });
+    const r = await rig({ push: { testing: { featureWaitMs: 60 } } });
     r.canSend.v = false;
     const res = await post(r, '[{"a":1}]');
     expect(res.status).toBe(503);
     expect(res.headers.get('retry-after')).toBe('5');
+    expect(((await res.json()) as { error: { type: string } }).error.type).toBe(
+      'service-unavailable'
+    );
     expect(r.sent).toHaveLength(0);
     expect(posts(r)).toHaveLength(0);
   });
 
   it('a connection that returns within the wait lets the push through', async () => {
-    const r = await rig({ push: { featureWaitMs: 5_000 } });
+    const r = await rig({ push: { testing: { featureWaitMs: 5_000 } } });
     r.canSend.v = false;
     const p = post(r, '[{"a":1}]');
     setTimeout(() => (r.canSend.v = true), 150);
@@ -335,18 +345,15 @@ describe('dataset push interception', () => {
     expect(rest.every((x) => x.status === 201)).toBe(true);
   });
 
-  it('storage_limit: 403 naming the code, not the key or URL', async () => {
+  it('storage_limit: 402 plan-limit-reached, not the key or URL', async () => {
     const r = await rig();
     r.host.storageLimit = true;
     const res = await post(r, '[{"a":1}]');
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(402);
     const text = await res.text();
-    expect(JSON.parse(text)).toEqual({
-      error: {
-        type: 'storage-refused',
-        message: 'dataset items could not be stored (storage_limit)',
-      },
-    });
+    const body = JSON.parse(text) as { error: { type: string; message: string } };
+    expect(body.error.type).toBe('plan-limit-reached');
+    expect(body.error.message).toMatch(/storage/i);
     expect(text).not.toContain(r.host.url);
     expect(posts(r)).toHaveLength(0);
   });
@@ -368,5 +375,383 @@ describe('dataset push interception', () => {
     expect(r.host.hits.length).toBeGreaterThan(0);
     for (const h of r.host.hits)
       expect(h.rawHeaders.map((x) => x.toLowerCase())).not.toContain('content-encoding');
+  });
+});
+
+const okOutcome = (): UploadOutcome => ({
+  ok: true,
+  seq: 1,
+  key: 'k',
+  firstItem: 0,
+  itemCount: 1,
+  created: true,
+});
+
+/** An uploader whose calls wait for `release()`; counts calls and the most that ran at once. */
+function gated() {
+  let open: () => void = () => {};
+  let gate = new Promise<void>((r) => (open = r));
+  const st = { calls: 0, running: 0, maxRunning: 0, finished: 0 };
+  const stub = {
+    upload: async (): Promise<UploadOutcome> => {
+      st.calls++;
+      st.running++;
+      st.maxRunning = Math.max(st.maxRunning, st.running);
+      await gate;
+      st.running--;
+      st.finished++;
+      return okOutcome();
+    },
+  };
+  return {
+    stub,
+    st,
+    release: () => open(),
+    rearm: () => (gate = new Promise<void>((r) => (open = r))),
+  };
+}
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe('dataset push: whose request', () => {
+  it('a request without the run token, or with another, is forwarded', async () => {
+    const r = await rig();
+    const none = await fetch(`${r.base}/v2/datasets/${DS}/items`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '[{"a":1}]',
+    });
+    expect(none.status).toBe(200);
+    const other = await post(r, '[{"a":1}]', { authorization: 'Bearer cpr_other' });
+    expect(other.status).toBe(200);
+    const otherQ = await fetch(`${r.base}/v2/datasets/${DS}/items?token=cpr_other`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '[{"a":1}]',
+    });
+    expect(otherQ.status).toBe(200);
+    expect(r.sent).toHaveLength(0);
+    expect(posts(r)).toHaveLength(3);
+  });
+
+  it('the run token in the header or in ?token= is taken', async () => {
+    const r = await rig();
+    expect((await post(r, '[{"a":1}]')).status).toBe(201);
+    const q = await fetch(`${r.base}/v2/datasets/${DS}/items?token=${TOKEN}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '[{"a":1}]',
+    });
+    expect(q.status).toBe(201);
+    expect(reports(r)).toHaveLength(2);
+    expect(posts(r)).toHaveLength(0);
+  });
+
+  it('a header with another token wins over ?token= for the run', async () => {
+    const r = await rig();
+    const res = await post(
+      r,
+      '[{"a":1}]',
+      { authorization: 'Bearer cpr_other' },
+      DS,
+      `?token=${TOKEN}`
+    );
+    expect(res.status).toBe(200);
+    expect(r.sent).toHaveLength(0);
+  });
+});
+
+describe('dataset push: order, deadline, close', () => {
+  it('a push that fails early does not let the one behind it overtake the one ahead', async () => {
+    const g = gated();
+    const r = await rig({ uploader: g.stub });
+    const z = post(r, '[{"z":1}]');
+    await wait(60);
+    const a = await post(r, '[{"a":1}]', { 'content-encoding': 'zstd' });
+    expect(a.status).toBe(415);
+    const b = post(r, '[{"b":1}]');
+    await wait(120);
+    expect(g.st.calls).toBe(1);
+    g.release();
+    expect((await z).status).toBe(201);
+    expect((await b).status).toBe(201);
+    expect(g.st.calls).toBe(2);
+    expect(g.st.maxRunning).toBe(1);
+  });
+
+  it('a client that went away while queued is never uploaded', async () => {
+    const g = gated();
+    const r = await rig({ uploader: g.stub });
+    const z = post(r, '[{"z":1}]');
+    await wait(60);
+    const ac = new AbortController();
+    const a = fetch(`${r.base}/v2/datasets/${DS}/items`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: '[{"a":1}]',
+      signal: ac.signal,
+    }).catch(() => null);
+    await wait(80);
+    ac.abort();
+    await wait(80);
+    g.release();
+    expect((await z).status).toBe(201);
+    await a;
+    await r.push.idle();
+    expect(g.st.calls).toBe(1);
+  });
+
+  it('a push past its deadline in the queue is 503 retry-after 5 and never uploaded', async () => {
+    const g = gated();
+    const r = await rig({ uploader: g.stub, push: { testing: { deadlineMs: 150 } } });
+    const z = post(r, '[{"z":1}]');
+    await wait(60);
+    const a = await post(r, '[{"a":1}]');
+    expect(a.status).toBe(503);
+    expect(a.headers.get('retry-after')).toBe('5');
+    g.release();
+    await z;
+    await r.push.idle();
+    expect(g.st.calls).toBe(1);
+  });
+
+  it('idle() resolves only when nothing is queued or in flight', async () => {
+    const g = gated();
+    const r = await rig({ uploader: g.stub });
+    await r.push.idle();
+    const z = post(r, '[{"z":1}]');
+    await wait(60);
+    let idle = false;
+    void r.push.idle().then(() => (idle = true));
+    await wait(80);
+    expect(idle).toBe(false);
+    g.release();
+    await z;
+    await r.push.idle();
+    expect(idle).toBe(true);
+  });
+
+  it('close() answers the queued 503 without uploading, and wakes a feature wait', async () => {
+    const g = gated();
+    const r = await rig({ uploader: g.stub });
+    const z = post(r, '[{"z":1}]');
+    await wait(60);
+    const a = post(r, '[{"a":1}]');
+    await wait(60);
+    r.push.close();
+    const ares = await a;
+    expect(ares.status).toBe(503);
+    g.release();
+    await z;
+    expect(g.st.calls).toBe(1);
+    expect((await post(r, '[{"c":1}]')).status).toBe(503);
+
+    const r2 = await rig({ push: { testing: { featureWaitMs: 60_000 } } });
+    r2.canSend.v = false;
+    const w = post(r2, '[{"a":1}]');
+    await wait(80);
+    r2.push.close();
+    const t0 = Date.now();
+    expect((await w).status).toBe(503);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(r2.sent).toHaveLength(0);
+  });
+
+  it('onLeaseLost is called when the uploader reports the lease gone', async () => {
+    const onLeaseLost = vi.fn();
+    const r = await rig({
+      uploader: { upload: async () => ({ ok: false, leaseLost: true }) },
+      push: { onLeaseLost },
+    });
+    const res = await post(r, '[{"a":1}]');
+    expect(res.status).toBe(503);
+    expect(onLeaseLost).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('dataset push: refusals', () => {
+  const refuse = (code: string) => ({
+    upload: async (): Promise<UploadOutcome> => ({ ok: false, code }),
+  });
+
+  it('runner-side faults are 503 retry-after 30 and reported to onFault', async () => {
+    for (const code of ['seq_exhausted', 'refused_address', 'invalid_grant', 'seq_store']) {
+      const onFault = vi.fn();
+      const r = await rig({ uploader: refuse(code), push: { onFault } });
+      const res = await post(r, '[{"a":1}]');
+      expect(res.status, code).toBe(503);
+      expect(res.headers.get('retry-after'), code).toBe('30');
+      expect(onFault).toHaveBeenCalledWith(code);
+    }
+  });
+
+  it('invalid_upload and frame_too_large are 500 internal-error', async () => {
+    for (const code of ['invalid_upload', 'frame_too_large']) {
+      const r = await rig({ uploader: refuse(code) });
+      const res = await post(r, '[{"a":1}]');
+      expect(res.status, code).toBe(500);
+      expect(((await res.json()) as { error: { type: string } }).error.type).toBe('internal-error');
+    }
+  });
+});
+
+describe('dataset push: memory', () => {
+  it('queued bodies never hold more than the cap; the rest are 503 retry-after 1', async () => {
+    const g = gated();
+    const held = new HeldBytes(2_500_000);
+    const r = await rig({ uploader: g.stub, push: { testing: { held } } });
+    const body = JSON.stringify([{ s: 'a'.repeat(1_000_000) }]);
+    const ps: Array<Promise<Response>> = [];
+    for (let i = 0; i < 6; i++) {
+      ps.push(post(r, bytesOf(body)));
+      await wait(40);
+    }
+    await wait(150);
+    const early = [];
+    for (const p of ps) early.push(await Promise.race([p, wait(1).then(() => null)]));
+    const refused = early.filter((x) => x && x.status === 503);
+    expect(refused.length).toBeGreaterThan(0);
+    for (const x of refused) expect(x?.headers.get('retry-after')).toBe('1');
+    g.release();
+    await Promise.all(ps);
+    expect(held.peak).toBeLessThanOrEqual(2_500_000);
+    expect(held.used).toBe(0);
+  });
+
+  it('the held count is shared by every interceptor in the process', async () => {
+    const g1 = gated();
+    const g2 = gated();
+    const r1 = await rig({ uploader: g1.stub });
+    const r2 = await rig({ uploader: g2.stub });
+    const before = processHeld.used;
+    const body = bytesOf(JSON.stringify([{ s: 'a'.repeat(1_000_000) }]));
+    const p1 = post(r1, body);
+    const p2 = post(r2, body);
+    await wait(250);
+    expect(processHeld.used - before).toBeGreaterThanOrEqual(2_000_000);
+    g1.release();
+    g2.release();
+    await Promise.all([p1, p2]);
+    expect(processHeld.used).toBe(before);
+  });
+
+  it('a body over the item cap is refused before JSON.parse sees it', async () => {
+    const r = await rig();
+    const spy = vi.spyOn(JSON, 'parse');
+    try {
+      const many = '[' + Array.from({ length: 100_001 }, () => '{"z":1}').join(',') + ']';
+      const res = await post(r, bytesOf(many));
+      expect(res.status).toBe(400);
+      expect(
+        spy.mock.calls.some((c) => typeof c[0] === 'string' && c[0].startsWith('[{"z":1}'))
+      ).toBe(false);
+      const ok = '[' + Array.from({ length: 100_000 }, () => '{"z":1}').join(',') + ']';
+      expect((await post(r, bytesOf(ok))).status).toBe(201);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('dataset push: the hosted route', () => {
+  it('a compressed body over 9 MiB is 413, even when it decodes to less', async () => {
+    const r = await rig();
+    const raw = randomBytes(9 * 1024 * 1024 - 100);
+    const gz = new Uint8Array(gzipSync(raw, { level: 0 }));
+    expect(gz.length).toBeGreaterThan(9 * 1024 * 1024);
+    const res = await post(r, gz, { 'content-encoding': 'gzip' });
+    expect(res.status).toBe(413);
+    expect(r.sent).toHaveLength(0);
+  });
+
+  it('a brotli window over 2^22 is 413; the default window is taken', async () => {
+    const r = await rig();
+    const plain = Buffer.from(JSON.stringify([{ a: 'x'.repeat(2000) }]));
+    const big = brotliCompressSync(plain, { params: { [zc.BROTLI_PARAM_LGWIN]: 24 } });
+    const res = await post(r, new Uint8Array(big), { 'content-encoding': 'br' });
+    expect(res.status).toBe(413);
+    const small = brotliCompressSync(plain, { params: { [zc.BROTLI_PARAM_LGWIN]: 22 } });
+    expect((await post(r, new Uint8Array(small), { 'content-encoding': 'br' })).status).toBe(201);
+  });
+
+  it('a UTF-8 byte order mark is stripped', async () => {
+    const r = await rig();
+    const res = await post(r, new Uint8Array(Buffer.from('﻿[{"a":1}]')));
+    expect(res.status).toBe(201);
+    expect(reports(r)).toHaveLength(1);
+  });
+
+  it('a worst-case 9 MiB push is one segment under the default limits', async () => {
+    const r = await rig();
+    const strings = Array.from({ length: 118 }, (_, i) => ({
+      i,
+      s: randomBytes(57_000).toString('base64'),
+    }));
+    const body = JSON.stringify(strings);
+    expect(body.length).toBeGreaterThan(8.5 * 1024 * 1024);
+    expect(body.length).toBeLessThanOrEqual(9 * 1024 * 1024);
+    expect((await post(r, bytesOf(body))).status).toBe(201);
+    expect(reports(r)).toHaveLength(1);
+    const nums = Array.from({ length: 300 }, () => ({
+      n: Array.from({ length: 1400 }, () => Math.random() * 1e20),
+    }));
+    const nbody = JSON.stringify(nums);
+    expect(nbody.length).toBeLessThanOrEqual(9 * 1024 * 1024);
+    expect((await post(r, bytesOf(nbody))).status).toBe(201);
+    expect(reports(r)).toHaveLength(2);
+  });
+});
+
+describe('dataset push: which paths', () => {
+  it('other spellings of the path are forwarded; an unreserved escape is taken', async () => {
+    const r = await rig();
+    for (const p of [
+      `/v2/datasets/${DS}/items/`,
+      `/v2/datasets//${DS}/items`,
+      `/v2/datasets/DS1/items`,
+      `/v2/datasets/${DS};x/items`,
+    ]) {
+      const res = await fetch(`${r.base}${p}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+        body: '[{"a":1}]',
+      });
+      expect(res.status, p).toBe(200);
+    }
+    expect(r.sent).toHaveLength(0);
+    expect((await post(r, '[{"a":1}]', {}, 'ds%31')).status).toBe(201);
+    expect((await post(r, '[{"a":1}]', {}, DS, '?x=1')).status).toBe(201);
+    expect((await post(r, '[{"a":1}]', {}, 'ds1%2Fitems')).status).toBe(400);
+    expect(reports(r)).toHaveLength(2);
+  });
+});
+
+describe('sendResponse', () => {
+  it('stops at once when the client is gone mid-body', async () => {
+    let cancelled = false;
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        pulls++;
+        c.enqueue(new Uint8Array(1_000_000));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const intercept = { beforeForward: () => new Response(body, { status: 200 }) };
+    const api = await fakeApi();
+    const shim = new ApiShim({ host: '127.0.0.1', upstream: api.url, interceptors: [intercept] });
+    const a = await shim.start();
+    shim.allowSubnet('127.0.0.0/8', []);
+    cleanup.push(() => shim.close());
+    const ac = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${a.port}/v2/x`, { signal: ac.signal });
+    const reader = res.body.getReader();
+    await reader.read();
+    ac.abort();
+    await wait(300);
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeGreaterThan(0);
+    expect(typeof sendResponse).toBe('function');
   });
 });

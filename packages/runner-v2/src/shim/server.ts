@@ -255,15 +255,32 @@ export class ApiShim {
   }
 }
 
-async function sendResponse(res: http.ServerResponse, r: Response): Promise<void> {
+/** Writes an interceptor's answer; stops (and releases the body) as soon as the client is gone. */
+export async function sendResponse(res: http.ServerResponse, r: Response): Promise<void> {
+  if (res.destroyed) return void (await r.body?.cancel().catch(() => {}));
   res.statusCode = r.status;
   for (const [k, v] of r.headers) res.setHeader(k, v);
   if (!r.body) return void res.end();
   const reader = r.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!res.write(value)) await new Promise((ok) => res.once('drain', ok));
+  try {
+    for (;;) {
+      if (res.destroyed) return;
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (res.destroyed) return;
+      if (!res.write(value))
+        await new Promise<void>((ok) => {
+          const wake = () => {
+            res.off('drain', wake);
+            res.off('close', wake);
+            ok();
+          };
+          res.once('drain', wake);
+          res.once('close', wake);
+        });
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
   }
   res.end();
 }

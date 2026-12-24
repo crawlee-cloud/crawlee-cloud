@@ -2,18 +2,25 @@
  * Takes over the Actor's item pushes to its run's default dataset while the run uploads segments: each push becomes
  * one or more segments, stored and reported before the Actor is answered 201.
  *
- *  - Only `POST /v2/datasets/<defaultDatasetId>/items` (the query is ignored) is taken, and only while segment mode
- *    is on. Anything else returns `undefined` before a byte of the body is read, so it is forwarded untouched.
+ *  - Only `POST /v2/datasets/<defaultDatasetId>/items` (the query is ignored) carrying THIS run's own token is
+ *    taken, and only while segment mode is on. Anything else returns `undefined` before a byte of the body is read,
+ *    so it is forwarded untouched (the API decides about a request with no or another token).
  *  - One push, one grant, one PUT, one report, then the answer: nothing is acknowledged that is not stored, and
  *    nothing is left to flush at the end. The uploader holds one grant at a time, so pushes queue in arrival order
- *    (at most `MAX_QUEUED` of them, and `MAX_HELD_BYTES` of decoded bodies; past that, 503).
+ *    (at most `MAX_QUEUED` of them, and `MAX_HELD_BYTES` of bodies for the whole process; past that, 503). A push
+ *    that fails early still keeps its place until the push ahead of it has finished.
+ *  - A push waits for its turn and for the host connection for at most `DEADLINE_MS` from its arrival; one whose
+ *    client went away, or whose deadline passed, is dropped at its turn without being uploaded. Once an upload has
+ *    started it is not cancelled: delivery is at-least-once, so a client that retries after a timeout (or a push
+ *    of several segments that failed part-way) can store items twice.
  *  - A push is never forwarded once the run is in segment mode: the API and segment paths must not interleave.
  *  - The body rules are the host's push route's: at most 9 MiB decoded, 100 000 items, 64 levels of nesting, a
  *    JSON object or an array of objects.
  *  - Answers carry fixed texts, never the host's address, key or headers.
  */
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import { PassThrough, pipeline, type Readable, type Transform, Writable } from 'node:stream';
+import { PassThrough, pipeline, type Readable, Transform, Writable } from 'node:stream';
 import { MAX_ITEMS, classifyUploadError } from '@crawlee-cloud/runner-protocol';
 import { encodeSegments, type EncodeLimits } from '../segments/format.js';
 import type { UploadOutcome } from '../segments/uploader.js';
@@ -26,42 +33,84 @@ export const MAX_PUSH_BYTES = 9 * 1024 * 1024;
 export const MAX_PUSH_ITEMS = 100_000;
 /** Nesting levels of a pushed body. */
 export const MAX_JSON_DEPTH = 64;
-/** Requests waiting or being uploaded at once. */
+/** Requests waiting or being uploaded at once, per run. */
 export const MAX_QUEUED = 32;
-/** Decoded bodies held at once, waiting for their turn. */
+/** Bytes of bodies held at once by the whole process, waiting for their turn or being sent. */
 export const MAX_HELD_BYTES = 64 * 1024 * 1024;
-/** How long a push waits for the host connection to be usable again. */
+/** How long a push waits for the host connection to be usable again (within its deadline). */
 export const FEATURE_WAIT_MS = 30_000;
+/** From a push's arrival: its wait in the queue and for the connection. */
+export const DEADLINE_MS = 25_000;
 const FEATURE_POLL_MS = 500;
+/** Charged per chunk held, on top of its bytes. */
+const CHUNK_OVERHEAD = 64;
+/** The largest brotli window the host's route takes: 2^22 bytes. */
+const MAX_BROTLI_WINDOW_BITS = 22;
 const BODY_IDLE_MS = 60_000;
-/** An encoded body may be a little larger than what it decodes to (incompressible data). */
-const RAW_SLACK_BYTES = 1024 * 1024;
 const DRAIN_MS = 2_000;
 const DRAIN_BYTES = 16 * 1024 * 1024;
+
+/** Bytes held by pushes waiting or being sent; one counter is shared by every interceptor of the process. */
+export class HeldBytes {
+  used = 0;
+  /** The most `used` ever was (tests). */
+  peak = 0;
+  constructor(readonly cap: number = MAX_HELD_BYTES) {}
+  /** Takes `n` more bytes; false (and nothing taken) when that would pass the cap. */
+  tryAdd(n: number): boolean {
+    if (this.used + n > this.cap) return false;
+    this.used += n;
+    if (this.used > this.peak) this.peak = this.used;
+    return true;
+  }
+  sub(n: number): void {
+    this.used -= n;
+  }
+}
+export const processHeld = new HeldBytes();
 
 export interface DatasetPushOptions {
   /** The run's default dataset: the only one taken over. */
   datasetId: string;
+  /** The run's own API token: only a request carrying it (header or `?token=`) is taken. */
+  token: string;
   /** The run's uploader. */
   uploader: { upload(segment: ReturnType<typeof encodeSegments>[number]): Promise<UploadOutcome> };
   /** Whether the host connection can send a segment now (connected, feature listed). */
   canSend(): boolean;
   /** Whether the run is in segment mode; default always. Checked before the body is read. */
   active?: () => boolean;
-  /** Tests only. */
-  encodeLimits?: EncodeLimits;
-  featureWaitMs?: number;
-  maxPushBytes?: number;
-  maxQueued?: number;
-  maxHeldBytes?: number;
-  bodyIdleMs?: number;
+  /** An upload found the lease gone: the run is no longer this runner's. */
+  onLeaseLost?: () => void;
+  /** An upload failed for a reason on this side (not the Actor's input, not the host's answer): for logging. */
+  onFault?: (code: string) => void;
+  /** @internal Tests only. */
+  testing?: {
+    encodeLimits?: EncodeLimits;
+    featureWaitMs?: number;
+    maxPushBytes?: number;
+    maxQueued?: number;
+    bodyIdleMs?: number;
+    deadlineMs?: number;
+    held?: HeldBytes;
+  };
 }
 
-/** Whether `body` nests deeper than `max` levels or closes a level it never opened. Strings are skipped. */
-export function nestsTooDeep(body: Buffer, max = MAX_JSON_DEPTH): boolean {
+/** What a scan of a body found before it is parsed. */
+export interface BodyScan {
+  /** Nesting past the limit, or a closer that never had an opener. */
+  tooDeep: boolean;
+  /** Items at the top level when the body is an array (commas + 1), else 1. */
+  items: number;
+}
+
+/** Scans `body` once, skipping strings: its depth against `max`, and how many items its top-level array holds. */
+export function scanBody(body: Buffer, max = MAX_JSON_DEPTH): BodyScan {
   let depth = 0;
   let inString = false;
   let escaped = false;
+  let root = 0;
+  let commas = 0;
   for (let i = 0; i < body.length; i++) {
     const c = body[i];
     if (inString) {
@@ -70,14 +119,49 @@ export function nestsTooDeep(body: Buffer, max = MAX_JSON_DEPTH): boolean {
       else if (c === 0x22) inString = false;
       continue;
     }
+    if (root === 0 && c !== 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) root = c ?? 0;
     if (c === 0x22) inString = true;
     else if (c === 0x7b || c === 0x5b) {
-      if (++depth > max) return true;
+      if (++depth > max) return { tooDeep: true, items: 1 };
     } else if (c === 0x7d || c === 0x5d) {
-      if (--depth < 0) return true;
-    }
+      if (--depth < 0) return { tooDeep: true, items: 1 };
+    } else if (c === 0x2c && depth === 1 && root === 0x5b) commas++;
   }
-  return false;
+  return { tooDeep: false, items: root === 0x5b ? commas + 1 : 1 };
+}
+
+/** Whether `body` nests deeper than `max` levels or closes a level it never opened. Strings are skipped. */
+export function nestsTooDeep(body: Buffer, max = MAX_JSON_DEPTH): boolean {
+  return scanBody(body, max).tooDeep;
+}
+
+/** The window of a brotli stream in bits (RFC 7932, section 9.1), or `large` for the large-window extension. */
+function brotliWindowBits(first: number): number | 'large' {
+  if ((first & 1) === 0) return 16;
+  const n = (first >> 1) & 7;
+  if (n !== 0) return 17 + n;
+  const m = (first >> 4) & 7;
+  if (m === 1) return 'large';
+  return m === 0 ? 17 : 8 + m;
+}
+
+/** Fails a brotli stream whose first byte asks for a window past the limit, before any of it is decoded. */
+function brotliWindowGuard(): Transform {
+  let checked = false;
+  return new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      if (!checked && chunk.length > 0) {
+        checked = true;
+        const bits = brotliWindowBits(chunk[0] ?? 0);
+        if (bits === 'large' || bits > MAX_BROTLI_WINDOW_BITS) {
+          const e: NodeJS.ErrnoException = new Error('brotli window too large');
+          e.code = 'ERR_BROTLI_WINDOW';
+          return cb(e);
+        }
+      }
+      cb(null, chunk);
+    },
+  });
 }
 
 const json = (
@@ -92,93 +176,170 @@ const json = (
   });
 const invalid = (message: string) => json(400, 'invalid-input', message);
 const unavailable = (retryAfter: number, message: string) =>
-  json(503, 'unavailable', message, { 'retry-after': String(retryAfter) });
+  json(503, 'service-unavailable', message, { 'retry-after': String(retryAfter) });
+const stopping = () => unavailable(5, 'the run is being stopped');
 
+/** Failures on this side: the Actor is told to try later, and the owner of the interceptor hears of them. */
+const FAULTS = new Set(['seq_exhausted', 'refused_address', 'invalid_grant', 'seq_store']);
 /** Local failures and the host's retry-later codes: the Actor is told to try again. */
-const TRY_AGAIN = new Set([
-  'gave_up',
-  'put_failed',
-  'seq_store',
-  'seq_exhausted',
-  'bad_body',
-  'invalid_grant',
-  'refused_address',
-  'length_required',
-]);
-/** The segment could not be made valid: the push is at fault. */
-const BAD_PUSH = new Set(['invalid_report', 'frame_too_large', 'invalid_upload']);
+const TRY_AGAIN = new Set(['gave_up', 'put_failed', 'bad_body', 'length_required', ...FAULTS]);
 
-function refusal(out: Extract<UploadOutcome, { ok: false }>): Response {
-  if ('leaseLost' in out) return unavailable(5, 'the run is being stopped');
-  const code = out.code;
-  if (code === 'closed') return unavailable(5, 'the run is being stopped');
-  if (BAD_PUSH.has(code)) return invalid('the items could not be stored as a segment');
-  if (TRY_AGAIN.has(code) || classifyUploadError(code) === 'retry_later')
-    return unavailable(30, 'dataset items could not be stored right now');
-  const safe = /^[a-z][a-z0-9_]{0,39}$/.test(code) ? code : 'refused';
-  return json(403, 'storage-refused', `dataset items could not be stored (${safe})`);
+const digest = (v: string) => createHash('sha256').update(v).digest();
+
+/** The credential a request carries: its bearer token, else `?token=`. */
+function requestToken(headers: ShimRequest['headers'], query: string): string | undefined {
+  const auth = headers.authorization;
+  if (auth !== undefined) return /^bearer\s+(\S+)\s*$/i.exec(auth)?.[1];
+  return new URLSearchParams(query).get('token') ?? undefined;
+}
+
+/** Unreserved characters (RFC 3986, section 2.3) written as escapes mean the same as the characters. */
+function unescapeUnreserved(path: string): string {
+  return path.replace(/%([0-9a-f]{2})/gi, (m, h: string) => {
+    const c = String.fromCharCode(parseInt(h, 16));
+    return /[A-Za-z0-9\-._~]/.test(c) ? c : m;
+  });
 }
 
 type Read = { ok: true; body: Buffer } | { ok: false; answer: Response };
+type Turn = 'ok' | 'late' | 'closed';
 
 export class DatasetPushInterceptor implements ShimInterceptor {
-  private tail: Promise<unknown> = Promise.resolve();
-  private queued = 0;
-  private held = 0;
+  private tail: Promise<void> = Promise.resolve();
+  /** Pushes taken and not yet through their place in line. */
+  private live = 0;
+  private idleWaiters: Array<() => void> = [];
+  private closed = false;
+  private readonly closing: Promise<'closed'>;
+  private closeNow: () => void = () => {};
+  private readonly sleepers = new Set<() => void>();
+  private readonly want: string;
+  private readonly tokenDigest: Buffer;
+  private readonly held: HeldBytes;
 
-  constructor(private readonly o: DatasetPushOptions) {}
+  constructor(private readonly o: DatasetPushOptions) {
+    this.want = `/v2/datasets/${o.datasetId}/items`;
+    this.tokenDigest = digest(o.token);
+    this.held = o.testing?.held ?? processHeld;
+    this.closing = new Promise<'closed'>((r) => (this.closeNow = () => r('closed')));
+  }
+
+  /** Resolves when no push is queued or being uploaded. */
+  idle(): Promise<void> {
+    if (this.live === 0) return Promise.resolve();
+    return new Promise<void>((r) => this.idleWaiters.push(r));
+  }
+
+  /** Stops taking pushes: queued ones and any waiting for the connection are answered 503 and never uploaded. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.closeNow();
+    for (const wake of [...this.sleepers]) wake();
+  }
+
+  private ownRequest(req: ShimRequest, query: string): boolean {
+    const t = requestToken(req.headers, query);
+    return t !== undefined && timingSafeEqual(digest(t), this.tokenDigest);
+  }
 
   async beforeForward(req: ShimRequest): Promise<Response | undefined> {
     if (req.method !== 'POST') return undefined;
-    const path = req.url.split('?')[0];
-    if (path !== `/v2/datasets/${this.o.datasetId}/items`) return undefined;
+    const q = req.url.indexOf('?');
+    const path = q < 0 ? req.url : req.url.slice(0, q);
+    if (unescapeUnreserved(path) !== this.want) return undefined;
     if (this.o.active && !this.o.active()) return undefined;
+    if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) return undefined;
     const raw = req.body as IncomingMessage;
-    if (this.queued >= (this.o.maxQueued ?? MAX_QUEUED)) {
+    if (this.closed) {
+      this.drop(raw);
+      return stopping();
+    }
+    if (this.live >= (this.o.testing?.maxQueued ?? MAX_QUEUED)) {
       this.drop(raw);
       return unavailable(1, 'too many pushes are waiting');
     }
-    this.queued++;
+    const deadline = Date.now() + (this.o.testing?.deadlineMs ?? DEADLINE_MS);
     // the place in line is taken on arrival; the body is read meanwhile
+    this.live++;
     const before = this.tail;
     let release: () => void = () => {};
     this.tail = new Promise<void>((r) => (release = r));
-    let heldHere = 0;
+    let charged = 0;
     try {
       const read = await this.read(raw, req.headers['content-encoding'], (n) => {
-        this.held += n;
-        heldHere += n;
+        if (!this.held.tryAdd(n + CHUNK_OVERHEAD)) return false;
+        charged += n + CHUNK_OVERHEAD;
+        return true;
       });
       if (!read.ok) {
         // the rest of an unread body is read and dropped, so the answer reaches a client still sending
         if (!raw.complete) this.drop(raw);
         return read.answer;
       }
-      const parsed = this.parse(read.body);
+      let body: Buffer | undefined = read.body;
+      // a UTF-8 byte order mark is not part of the JSON (TextDecoder drops it too)
+      if (body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf) body = body.subarray(3);
+      const scan = scanBody(body);
+      if (scan.tooDeep) return invalid('the body is nested too deeply');
+      if (scan.items > Math.min(MAX_PUSH_ITEMS, MAX_ITEMS)) return invalid('too many items');
+      const turn = await this.turn(before, deadline);
+      if (turn !== 'ok') return lateOrClosed(turn);
+      if (this.gone(raw)) return unavailable(5, 'the client is gone');
+      const parsed = this.parse(body);
+      body = undefined;
       if (parsed instanceof Response) return parsed;
-      if (parsed.length === 0) return created();
+      if (parsed.length === 0) return new Response(null, { status: 201 });
       let segments: ReturnType<typeof encodeSegments>;
       try {
-        segments = encodeSegments(parsed, this.o.encodeLimits);
+        segments = encodeSegments(parsed, this.o.testing?.encodeLimits);
       } catch {
         return invalid('the items could not be stored as a segment');
       }
-      await before;
-      if (!(await this.featureUp())) return unavailable(5, 'dataset storage is not reachable');
+      const up = await this.featureUp(
+        Math.min(Date.now() + (this.o.testing?.featureWaitMs ?? FEATURE_WAIT_MS), deadline)
+      );
+      if (up === 'closed') return stopping();
+      if (up === 'down') return unavailable(5, 'dataset storage is not reachable');
       for (const seg of segments) {
         const out = await this.o.uploader.upload(seg);
-        if (!out.ok) return refusal(out);
+        if (!out.ok) return this.refusal(out);
       }
       return created();
     } finally {
-      this.held -= heldHere;
-      this.queued--;
-      release();
+      this.held.sub(charged);
+      // the next push goes on only when the one ahead is through, however this one ended
+      void before.then(() => {
+        release();
+        if (--this.live === 0) for (const r of this.idleWaiters.splice(0)) r();
+      });
     }
   }
 
+  /** Waits for the push ahead; gives up at the deadline or when closed. */
+  private async turn(before: Promise<void>, deadline: number): Promise<Turn> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<'late'>((r) => {
+      timer = setTimeout(() => r('late'), Math.max(0, deadline - Date.now()));
+      timer.unref();
+    });
+    try {
+      const w = await Promise.race([before.then(() => 'ok' as const), late, this.closing]);
+      if (w !== 'ok') return w;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (this.closed) return 'closed';
+    return Date.now() >= deadline ? 'late' : 'ok';
+  }
+
+  /** Whether the client's connection is gone. */
+  private gone(req: IncomingMessage): boolean {
+    const s = req.socket;
+    return !s || s.destroyed;
+  }
+
   private parse(body: Buffer): object[] | Response {
-    if (nestsTooDeep(body)) return invalid('the body is nested too deeply');
     let v: unknown;
     try {
       v = JSON.parse(body.toString('utf8'));
@@ -193,34 +354,80 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     return items as object[];
   }
 
-  /** Waits for the connection; false when it did not come back in time. */
-  private async featureUp(): Promise<boolean> {
-    const until = Date.now() + (this.o.featureWaitMs ?? FEATURE_WAIT_MS);
-    while (!this.o.canSend()) {
-      if (Date.now() >= until) return false;
-      await new Promise((r) =>
-        setTimeout(r, Math.min(FEATURE_POLL_MS, Math.max(1, until - Date.now())))
-      );
+  private refusal(out: Extract<UploadOutcome, { ok: false }>): Response {
+    if ('leaseLost' in out) {
+      this.tell(() => this.o.onLeaseLost?.());
+      return stopping();
     }
-    return true;
+    const code = out.code;
+    if (code === 'closed') return stopping();
+    if (code === 'storage_limit')
+      return json(
+        402,
+        'plan-limit-reached',
+        'The workspace has used its dataset storage. Delete stored data to make room, or raise its limit.'
+      );
+    if (code === 'invalid_report') return invalid('the items could not be stored as a segment');
+    if (code === 'invalid_upload' || code === 'frame_too_large')
+      return json(500, 'internal-error', 'the items could not be stored');
+    if (FAULTS.has(code)) this.tell(() => this.o.onFault?.(code));
+    if (TRY_AGAIN.has(code) || classifyUploadError(code) === 'retry_later')
+      return unavailable(30, 'dataset items could not be stored right now');
+    const safe = /^[a-z][a-z0-9_]{0,39}$/.test(code) ? code : 'refused';
+    return json(403, 'storage-refused', `dataset items could not be stored (${safe})`);
+  }
+
+  /** A hook of the owner must not break the answer. */
+  private tell(f: () => void): void {
+    try {
+      f();
+    } catch {
+      // ignored
+    }
+  }
+
+  /** Waits for the connection until `until`. */
+  private async featureUp(until: number): Promise<'up' | 'down' | 'closed'> {
+    while (!this.o.canSend()) {
+      if (this.closed) return 'closed';
+      const left = until - Date.now();
+      if (left <= 0) return 'down';
+      await this.sleep(Math.min(FEATURE_POLL_MS, left));
+    }
+    return this.closed ? 'closed' : 'up';
+  }
+
+  /** A sleep that `close()` cuts short; its timer never keeps the process alive. */
+  private sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(t);
+        this.sleepers.delete(done);
+        resolve();
+      };
+      const t = setTimeout(done, ms);
+      t.unref();
+      this.sleepers.add(done);
+    });
   }
 
   /** Reads and decodes the body, within the size, held-memory and idle limits. */
   private read(
     req: IncomingMessage,
     encoding: string | undefined,
-    hold: (n: number) => void
+    hold: (n: number) => boolean
   ): Promise<Read> {
-    const max = this.o.maxPushBytes ?? MAX_PUSH_BYTES;
+    const max = this.o.testing?.maxPushBytes ?? MAX_PUSH_BYTES;
     const decoder = bodyDecoder(encoding);
     if (decoder === undefined)
       return Promise.resolve({
         ok: false,
         answer: json(415, 'unsupported-media-type', 'the content encoding is not supported'),
       });
+    // the encoded body is held to the same size as the decoded one
     const cl = Number(req.headers['content-length']);
-    if (decoder === null && Number.isFinite(cl) && cl > max)
-      return Promise.resolve({ ok: false, answer: tooLarge() });
+    if (Number.isFinite(cl) && cl > max) return Promise.resolve({ ok: false, answer: tooLarge() });
+    const brotli = (encoding ?? '').trim().toLowerCase() === 'br';
     return new Promise<Read>((resolve) => {
       const chunks: Buffer[] = [];
       let busy = false;
@@ -229,17 +436,15 @@ export class DatasetPushInterceptor implements ShimInterceptor {
         clearTimeout(idle);
         idle = setTimeout(
           () => req.destroy(new Error('stalled')),
-          this.o.bodyIdleMs ?? BODY_IDLE_MS
+          this.o.testing?.bodyIdleMs ?? BODY_IDLE_MS
         ).unref();
       };
-      const heldMax = this.o.maxHeldBytes ?? MAX_HELD_BYTES;
       const sink = new Writable({
         write: (c: Buffer, _e, cb) => {
-          if (this.held + c.length > heldMax) {
+          if (!hold(c.length)) {
             busy = true;
             return cb(new Error('too much held'));
           }
-          hold(c.length);
           chunks.push(c);
           cb();
         },
@@ -251,11 +456,11 @@ export class DatasetPushInterceptor implements ShimInterceptor {
         if (!req.complete) source.destroy(new Error('aborted'));
       });
       req.pipe(source);
-      const stages: Array<Readable | Transform | Writable> = [
-        source,
-        limit(max + (decoder ? RAW_SLACK_BYTES : 0)),
-      ];
-      if (decoder) stages.push(decoder, limit(max));
+      const stages: Array<Readable | Transform | Writable> = [source, limit(max)];
+      if (decoder) {
+        if (brotli) stages.push(brotliWindowGuard());
+        stages.push(decoder, limit(max));
+      }
       stages.push(sink);
       let done = false;
       arm();
@@ -274,6 +479,11 @@ export class DatasetPushInterceptor implements ShimInterceptor {
               answer: unavailable(1, 'too many pushes are waiting'),
             });
           if (e.code === 'ERR_DECODED_TOO_LARGE') return resolve({ ok: false, answer: tooLarge() });
+          if (e.code === 'ERR_BROTLI_WINDOW')
+            return resolve({
+              ok: false,
+              answer: json(413, 'payload-too-large', 'the brotli window is too large'),
+            });
           if (
             !req.complete &&
             (req.destroyed || e.message === 'stalled' || e.code === 'ECONNRESET')
@@ -308,6 +518,9 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     req.resume();
   }
 }
+
+const lateOrClosed = (t: 'late' | 'closed'): Response =>
+  t === 'closed' ? stopping() : unavailable(5, 'the push waited too long');
 
 function created(): Response {
   return new Response(null, { status: 201, headers: { 'cache-control': 'no-store' } });
