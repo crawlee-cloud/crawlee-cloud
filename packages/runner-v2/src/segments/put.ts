@@ -59,7 +59,8 @@ const LOCAL_NAMES = new Set(['127.0.0.1', '::1']);
 async function pickAddress(
   host: string,
   loopbackOk: boolean,
-  o: PutOptions
+  o: PutOptions,
+  signal?: AbortSignal
 ): Promise<string | 'refused' | null> {
   const refused = o.isRefused ?? isRefusedAddress;
   const blocked = (ip: string): boolean => {
@@ -73,8 +74,13 @@ async function pickAddress(
   if (ipKind(host) !== 0) ips = [host];
   else {
     let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
     const late = new Promise<string[]>((r) => {
       timer = setTimeout(() => r([]), o.dnsTimeoutMs ?? 5_000);
+      // an abort (close of the run) ends the wait for a hung lookup at once
+      onAbort = () => r([]);
+      if (signal?.aborted) r([]);
+      else signal?.addEventListener('abort', onAbort, { once: true });
     });
     try {
       ips = await Promise.race([(o.lookup ?? defaultLookup)(host), late]);
@@ -82,6 +88,7 @@ async function pickAddress(
       ips = [];
     } finally {
       clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
     }
   }
   if (ips.length === 0) return null;
@@ -105,7 +112,7 @@ export async function putSegment(req: PutRequest, o: PutOptions = {}): Promise<P
   }
   if (u.username || u.password) return { kind: 'refused' };
   const loopbackOk = !secure && o.allowLoopbackHttp === true;
-  const ip = await pickAddress(host, loopbackOk, o);
+  const ip = await pickAddress(host, loopbackOk, o, req.signal);
   if (ip === 'refused') return { kind: 'refused' };
   if (ip === null) return { kind: 'network' };
   const family = net.isIP(ip) === 6 ? 6 : 4;

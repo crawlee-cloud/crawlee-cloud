@@ -535,7 +535,7 @@ describe('putSegment address pinning', () => {
     });
 
     it('is refused unless the runner config allows it', async () => {
-      expect(await put(`http://127.0.0.1:${port}/x`, {})).toEqual({ kind: 'refused' });
+      expect(await put(`http://localhost:${port}/x`, {})).toEqual({ kind: 'refused' });
       expect(await put(`http://127.0.0.1:${port}/x`, {})).toEqual({ kind: 'refused' });
     });
 
@@ -839,5 +839,122 @@ describe('fix round: frame size', () => {
     const r = await rig({ deps: { frameCapBytes: 100 } });
     expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'frame_too_large' });
     expect(r.sent).toHaveLength(0);
+  });
+});
+
+describe('fix round 2', () => {
+  it('a fresh uploader facing 8 grants it does not know of waits for them, then succeeds after 900 s', async () => {
+    const r = await rig();
+    const keep = r.host.reply;
+    r.host.reply = () => {};
+    for (let i = 1; i <= 8; i++)
+      r.host.handle({
+        type: 'segment_upload',
+        runId: 'run1',
+        epoch: 1,
+        datasetId: 'ds1',
+        seq: 1_700_000_000 + i,
+        bytes: r.seg.bytes.length,
+        sha256: r.seg.sha256,
+      });
+    r.host.reply = keep;
+    const out = await r.up.upload(r.seg);
+    expect(out.ok).toBe(true);
+    expect(r.clock.t - T0).toBeGreaterThanOrEqual(900_000);
+  });
+
+  it('pins an https name to the one address it resolved: one lookup, one connection, name as SNI', async () => {
+    let conns = 0;
+    let hello = Buffer.alloc(0);
+    const srv = createTcp((sock) => {
+      conns++;
+      sock.on('error', () => {});
+      sock.once('data', (d) => {
+        hello = d;
+        sock.destroy();
+      });
+    });
+    await new Promise<void>((res) => srv.listen(0, '127.0.0.1', res));
+    const port = (srv.address() as AddressInfo).port;
+    let lookups = 0;
+    const out = await putSegment(
+      {
+        url: `https://pinned.example.com:${port}/x`,
+        headers: { 'content-length': '1' },
+        body: Buffer.from('x'),
+      },
+      {
+        lookup: async () => {
+          lookups++;
+          return lookups === 1 ? ['127.0.0.1'] : ['10.0.0.1'];
+        },
+        isRefused: (ip) => ip !== '127.0.0.1',
+        timeoutMs: 3_000,
+      }
+    );
+    await new Promise<void>((res) => srv.close(() => res()));
+    expect(out).toEqual({ kind: 'network' });
+    expect(lookups).toBe(1);
+    expect(conns).toBe(1);
+    expect(hello.includes(Buffer.from('pinned.example.com'))).toBe(true);
+  });
+
+  it('a hung DNS lookup ends when the signal aborts', async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+    const t0 = Date.now();
+    const out = await putSegment(
+      {
+        url: 'https://slow.example.com/x',
+        headers: { 'content-length': '1' },
+        body: Buffer.from('x'),
+        signal: ac.signal,
+      },
+      { lookup: () => new Promise(() => {}), dnsTimeoutMs: 5_000 }
+    );
+    expect(out).toEqual({ kind: 'network' });
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
+  it('a grant that arrives 30 s late has its deadline counted from the request', async () => {
+    const r = await rig();
+    const orig = r.host.reply;
+    r.host.reply = (m) => {
+      if (m.type === 'segment_upload_url') r.clock.t += 30_000;
+      orig(m);
+    };
+    let n = 0;
+    const real = r.putFn.fn;
+    r.putFn.fn = async (req) => {
+      if (n++ === 0) {
+        r.clock.t += 200_000;
+        return { kind: 'network' };
+      }
+      return real(req);
+    };
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+    expect(r.puts[1]!.timeoutMs!).toBeLessThan(30_000);
+  });
+
+  it('a re-report answered segment_conflict after the first was sent counts as stored', async () => {
+    const r = await rig();
+    const orig = r.host.reply;
+    let dropped = false;
+    r.host.reply = (m) => {
+      if (m.type === 'segment_reported' && !dropped) {
+        dropped = true;
+        r.host.refuseNext.push('segment_conflict');
+        return;
+      }
+      orig(m);
+    };
+    const out = await r.up.upload(r.seg);
+    expect(out).toMatchObject({ ok: true, created: false });
+    expect(seqsOf(r)).toHaveLength(1);
+  });
+
+  it('frameCapBytes cannot raise the protocol cap', async () => {
+    const r = await rig({ deps: { frameCapBytes: 10_000_000 } });
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
   });
 });

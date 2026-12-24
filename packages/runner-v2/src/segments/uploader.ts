@@ -44,6 +44,8 @@ export const SEGMENT_MAX_ELAPSED_MS = 1_800_000;
 /** Default wall-clock limit of one PUT attempt. */
 export const PUT_TIMEOUT_MS = 120_000;
 const RETRY_LATER_BACKOFF_MS = [5_000, 10_000, 20_000, 40_000, 60_000];
+/** Slots free up slowly (a grant is open for 15 minutes), so waiting for one backs off further. */
+const TOO_MANY_BACKOFF_MS = [5_000, 10_000, 20_000, 40_000, 80_000, 120_000];
 const PUT_BACKOFF_MAX_MS = 30_000;
 const RESTART_BACKOFF_MIN_MS = 1_000;
 const RESTART_BACKOFF_MAX_MS = 60_000;
@@ -278,7 +280,7 @@ export class SegmentUploader {
     if (this.closed) return { ok: false, code: 'closed' };
     if (this.dead) return { ok: false, leaseLost: true };
     const d = this.d;
-    const cap = d.frameCapBytes ?? RUNNER_FRAME_CAP_BYTES;
+    const cap = Math.min(d.frameCapBytes ?? RUNNER_FRAME_CAP_BYTES, RUNNER_FRAME_CAP_BYTES);
     // the frame cap is checked up front with the longest key and seq a host can grant
     const probe: SegmentReport = {
       type: 'segment_report',
@@ -317,16 +319,16 @@ export class SegmentUploader {
                 giveUpPaused = this.pausedMs;
               }
               // grants of ours the host may still count: wait for the oldest to lapse rather than give up before it does
-              const freeAt = code === 'too_many_uploads' ? this.ownGrantsFreeAt() : null;
-              if (
-                now - giveUpFrom - (this.pausedMs - giveUpPaused) >= UPLOAD_GIVE_UP_MS &&
-                freeAt === null
-              )
+              const tooMany = code === 'too_many_uploads';
+              const freeAt = tooMany ? this.ownGrantsFreeAt() : null;
+              // The host counts an open grant for 15 minutes, and a grant this process does not know of (a predecessor
+              // that crashed, an answer that came late) is not in the local list. So too_many_uploads is never
+              // permanent before that long has passed since its first refusal, whatever the list says.
+              const limit = tooMany ? OPEN_GRANT_MS + OPEN_GRANT_MARGIN_MS : UPLOAD_GIVE_UP_MS;
+              if (now - giveUpFrom - (this.pausedMs - giveUpPaused) >= limit && freeAt === null)
                 throw new Permanent(code);
-              let wait =
-                RETRY_LATER_BACKOFF_MS[
-                  Math.min(retryLaterCount, RETRY_LATER_BACKOFF_MS.length - 1)
-                ]!;
+              const steps = tooMany ? TOO_MANY_BACKOFF_MS : RETRY_LATER_BACKOFF_MS;
+              let wait = steps[Math.min(retryLaterCount, steps.length - 1)]!;
               retryLaterCount++;
               if (freeAt !== null) wait = Math.max(wait, freeAt - now);
               await this.wait(wait);
@@ -429,9 +431,13 @@ export class SegmentUploader {
     h.granted();
     const grant = a.grant;
     const receivedAt = d.now();
-    // the frame carries no issue time and the host's clock may be skewed, so its `expiresAt` is not used: the host's
-    // fixed lifetime counts from receipt, less a margin
-    const deadline = receivedAt + GRANT_TTL_MS - DEADLINE_MARGIN_MS;
+    // The frame carries no issue time and the host's clock may be skewed. The host's lifetime counts from when it
+    // answered, which is not later than receipt and not earlier than the request, so it is counted from the request.
+    // A late answer shortens it (expiresAt - receipt) when that is plausible (a minute or more); a value that is not
+    // (clock skew) is replaced by the fixed lifetime.
+    const left = grant.expiresAt - receivedAt;
+    const life = left >= 60_000 ? Math.min(GRANT_TTL_MS, left) : GRANT_TTL_MS;
+    const deadline = askedAt + life - DEADLINE_MARGIN_MS;
 
     // PUT
     for (let attempt = 0; ; attempt++) {
@@ -493,6 +499,7 @@ export class SegmentUploader {
     for (;;) {
       await this.connected();
       if (!sentOnce && d.now() >= reportBy) throw new Restart();
+      const resend = sentOnce;
       const ans = await this.exchange(report.value as unknown as Record<string, unknown>, {
         phase: 'report',
         seq,
@@ -520,7 +527,23 @@ export class SegmentUploader {
           created: ans.created,
         };
       }
-      if (ans.kind === 'error') return this.refusal(ans.code, h.retryLater);
+      if (ans.kind === 'error') {
+        // The host answers segment_conflict only for a key it already holds with other content than the PUT of this
+        // very report could have left; after a report of ours went out unanswered, that content is ours, stored by
+        // that report. Treat it as stored (the first item is not known).
+        if (resend && ans.code === 'segment_conflict') {
+          this.openGrants.delete(seq);
+          return {
+            ok: true,
+            seq,
+            key: grant.key,
+            firstItem: 0,
+            itemCount: seg.itemCount,
+            created: false,
+          };
+        }
+        return this.refusal(ans.code, h.retryLater);
+      }
       throw new Restart();
     }
   }

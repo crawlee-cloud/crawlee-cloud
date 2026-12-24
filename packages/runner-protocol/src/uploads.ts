@@ -122,7 +122,7 @@ export interface SegmentUploadExpectation {
   datasetId: string;
   seq: number;
   bytes: number;
-  /** Accept http to localhost, 127.0.0.1 or [::1]. For tests only; default false. */
+  /** Accept http to the literal 127.0.0.1 or [::1] (not the name localhost). For tests only; default false. */
   allowLoopbackHttp?: boolean;
 }
 
@@ -168,7 +168,7 @@ function checkUploadUrl(url: unknown, allowLoopbackHttp: boolean): string | null
   const host = normalizeHost(hostPart);
   if (host === '') return 'invalid field "url"';
   if (!https) {
-    const local = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    const local = host === '127.0.0.1' || host === '::1';
     return local && allowLoopbackHttp ? null : 'url must be https';
   }
   // One host policy with the proxy upstreams: a name needs a letter-initial last label (WHATWG "ends in a number":

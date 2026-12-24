@@ -91,7 +91,7 @@ describe('parseSegmentUploadUrl', () => {
     for (const patch of [{ seq: 1 }, { runId: 'other' }, { epoch: 3 }, { datasetId: 'x' }])
       expect(parseSegmentUploadUrl({ ...urlFrame(), ...patch }, exp).ok).toBe(false);
   });
-  it('requires https, except http to localhost', () => {
+  it('requires https, except http to the literal loopback addresses', () => {
     expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'http://example.com/x' }, exp).ok).toBe(
       false
     );
@@ -100,7 +100,7 @@ describe('parseSegmentUploadUrl', () => {
     );
     expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'http://[::1]:9000/x' }, exp).ok).toBe(true);
     expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'http://localhost:9000/x' }, exp).ok).toBe(
-      true
+      false
     );
     expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'ftp://example.com/x' }, exp).ok).toBe(
       false
