@@ -408,7 +408,7 @@ export function parseSegmentReported(
         runId: o.runId,
         epoch: o.epoch,
         seq: o.seq,
-        key: o.key as string,
+        key: o.key,
         firstItem: o.firstItem,
         itemCount: o.itemCount,
         created: o.created,
