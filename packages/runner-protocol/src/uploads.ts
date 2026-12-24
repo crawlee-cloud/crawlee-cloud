@@ -1,4 +1,5 @@
-import { ipKind, isRefusedAddress, normalizeHost } from './addresses.js';
+import { normalizeHost } from './addresses.js';
+import { isProxyUpstreamHost } from './runner-guards.js';
 
 /**
  * Segment uploads: frames a runner and a host exchange so a run's dataset items reach object storage. Gated by the
@@ -13,6 +14,9 @@ export const MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
 export const MAX_SEGMENT_SEQ = 9_999_999_999;
 /** The most blocks a runner puts in one report, so the frame stays under its 60 000 byte cap. */
 export const MAX_REPORT_BLOCKS = 400;
+/** Bounds on a report's numbers; with the block cap they keep a report frame under the runner's frame cap. */
+export const MAX_BLOCK_UNCOMPRESSED = 64 * 1024 * 1024;
+export const MAX_ITEMS = 1_000_000_000;
 export const MAX_UPLOAD_URL_LENGTH = 4096;
 export const MAX_UPLOAD_KEY_LENGTH = 1024;
 export const MAX_UPLOAD_HEADERS = 16;
@@ -35,6 +39,12 @@ const REFUSED_HEADERS: readonly string[] = [
   'transfer-encoding',
   'connection',
   'te',
+  'upgrade',
+  'expect',
+  'keep-alive',
+  'proxy-authorization',
+  'proxy-connection',
+  'trailer',
 ];
 
 type Result<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -112,13 +122,21 @@ export interface SegmentUploadExpectation {
   datasetId: string;
   seq: number;
   bytes: number;
+  /** Accept http to localhost, 127.0.0.1 or [::1]. For tests only; default false. */
+  allowLoopbackHttp?: boolean;
 }
 
 // The package is pure (no URL global), so the authority is read by hand and anything unusual is refused.
 const URL_RE = /^(https?):\/\/([^/?#\\\s]*)(?:[/?#][^\s\\]*)?$/i;
-const HOST_NAME_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
+const portOk = (rest: string): boolean =>
+  rest === '' ||
+  (/^:\d{1,5}$/.test(rest) && Number(rest.slice(1)) >= 1 && Number(rest.slice(1)) <= 65535);
 
-function checkUploadUrl(url: unknown): string | null {
+/**
+ * Sees literals only: a host name that resolves to a refused address passes here. The PUT client must resolve the
+ * name, check every address with `isRefusedAddress` and connect to that same address.
+ */
+function checkUploadUrl(url: unknown, allowLoopbackHttp: boolean): string | null {
   if (typeof url !== 'string' || url.length === 0 || url.length > MAX_UPLOAD_URL_LENGTH)
     return 'invalid field "url"';
   // eslint-disable-next-line no-control-regex
@@ -133,27 +151,25 @@ function checkUploadUrl(url: unknown): string | null {
     const end = authority.indexOf(']');
     if (end < 0) return 'invalid field "url"';
     hostPart = authority.slice(0, end + 1);
-    if (!/^(:\d{1,5})?$/.test(authority.slice(end + 1))) return 'invalid field "url"';
+    if (!portOk(authority.slice(end + 1))) return 'invalid field "url"';
   } else {
     const c = authority.indexOf(':');
     if (c >= 0) {
-      if (!/^\d{1,5}$/.test(authority.slice(c + 1))) return 'invalid field "url"';
+      if (!portOk(authority.slice(c))) return 'invalid field "url"';
       hostPart = authority.slice(0, c);
     }
   }
+  if (hostPart.includes('%')) return 'invalid field "url"';
   const host = normalizeHost(hostPart);
   if (host === '') return 'invalid field "url"';
-  const kind = ipKind(host);
-  if (kind === 0) {
-    if (hostPart.startsWith('[') || !HOST_NAME_RE.test(host)) return 'invalid field "url"';
-    // 0x7f.1, 2130706433, 127.1 and the like: an address in a spelling a resolver may accept, never a host name
-    if (/^[0-9.]+$/.test(host) || /^0x[0-9a-f.x]*$/.test(host))
-      return 'url points at a refused address';
+  if (!https) {
+    const local = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    return local && allowLoopbackHttp ? null : 'url must be https';
   }
-  const local = host === 'localhost' || host === '127.0.0.1' || host === '::1';
-  if (!https) return local ? null : 'url must be https';
-  if (kind !== 0 && isRefusedAddress(host)) return 'url points at a refused address';
-  if (host === 'localhost') return 'url points at a refused address';
+  // One host policy with the proxy upstreams: a name needs a letter-initial last label (WHATWG "ends in a number":
+  // 127.0x0.0.1, 127.0.0.0x1 and 0x7f.1 are addresses, not names), a literal must not be a refused address, and
+  // localhost is out.
+  if (!isProxyUpstreamHost(host)) return 'url points at a refused address';
   return null;
 }
 
@@ -186,9 +202,9 @@ export function parseSegmentUploadUrl(
     if (o.seq !== expected.seq) return { ok: false, error: 'segment_upload_url: seq mismatch' };
     if (!checkUploadKey(o.key))
       return { ok: false, error: 'segment_upload_url: invalid field "key"' };
-    const urlErr = checkUploadUrl(o.url);
+    const urlErr = checkUploadUrl(o.url, expected.allowLoopbackHttp === true);
     if (urlErr) return { ok: false, error: `segment_upload_url: ${urlErr}` };
-    if (typeof o.expiresAt !== 'number' || !Number.isFinite(o.expiresAt))
+    if (typeof o.expiresAt !== 'number' || !Number.isSafeInteger(o.expiresAt))
       return { ok: false, error: 'segment_upload_url: invalid field "expiresAt"' };
     const h = o.headers;
     if (
@@ -280,7 +296,7 @@ export function validateSegmentReport(input: unknown): Result<SegmentReport> {
     if (!isInt(o.seq, 0, MAX_SEGMENT_SEQ))
       return { ok: false, error: 'segment_report: invalid field "seq"' };
     if (!checkUploadKey(o.key)) return { ok: false, error: 'segment_report: invalid field "key"' };
-    if (!isInt(o.itemCount, 1, Number.MAX_SAFE_INTEGER))
+    if (!isInt(o.itemCount, 1, MAX_ITEMS))
       return { ok: false, error: 'segment_report: invalid field "itemCount"' };
     if (!isInt(o.bytes, 1, MAX_SEGMENT_BYTES))
       return { ok: false, error: 'segment_report: invalid field "bytes"' };
@@ -295,11 +311,11 @@ export function validateSegmentReport(input: unknown): Result<SegmentReport> {
       if (!isObj(raw)) return { ok: false, error: 'segment_report: invalid block' };
       const { offset, compressedLength, uncompressedLength, firstItem, itemCount } = raw;
       if (
-        !isInt(offset, 0, Number.MAX_SAFE_INTEGER) ||
-        !isInt(compressedLength, 1, Number.MAX_SAFE_INTEGER) ||
-        !isInt(uncompressedLength, 1, Number.MAX_SAFE_INTEGER) ||
-        !isInt(firstItem, 0, Number.MAX_SAFE_INTEGER) ||
-        !isInt(itemCount, 1, Number.MAX_SAFE_INTEGER)
+        !isInt(offset, 0, o.bytes) ||
+        !isInt(compressedLength, 1, o.bytes) ||
+        !isInt(uncompressedLength, 1, MAX_BLOCK_UNCOMPRESSED) ||
+        !isInt(firstItem, 0, MAX_ITEMS) ||
+        !isInt(itemCount, 1, MAX_ITEMS)
       )
         return { ok: false, error: 'segment_report: invalid block' };
       if (offset !== at)
@@ -349,12 +365,30 @@ export interface SegmentReported {
   created: boolean;
 }
 
-export function parseSegmentReported(input: unknown): Result<SegmentReported> {
+/** The report the runner sent; the receipt must answer exactly that one. */
+export interface SegmentReportExpectation {
+  runId: string;
+  epoch: number;
+  seq: number;
+  key: string;
+}
+
+export function parseSegmentReported(
+  input: unknown,
+  expected: SegmentReportExpectation
+): Result<SegmentReported> {
   try {
     if (!isObj(input)) return { ok: false, error: 'segment_reported must be an object' };
     const o = input;
     if (o.type !== 'segment_reported') return { ok: false, error: 'segment_reported: wrong type' };
     if (!isId(o.runId)) return { ok: false, error: 'segment_reported: invalid field "runId"' };
+    if (
+      o.runId !== expected.runId ||
+      o.epoch !== expected.epoch ||
+      o.seq !== expected.seq ||
+      o.key !== expected.key
+    )
+      return { ok: false, error: 'segment_reported: does not answer this report' };
     if (!isInt(o.epoch, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER))
       return { ok: false, error: 'segment_reported: invalid field "epoch"' };
     if (!isInt(o.seq, 0, MAX_SEGMENT_SEQ))
@@ -417,8 +451,7 @@ export interface UploadError {
 export function parseUploadError(input: unknown): UploadError | null {
   try {
     if (!isObj(input) || input.type !== 'error') return null;
-    if (typeof input.code !== 'string' || input.code.length === 0 || input.code.length > 64)
-      return null;
+    if (typeof input.code !== 'string' || !/^[a-z0-9_]{1,64}$/.test(input.code)) return null;
     if (!isInt(input.seq, 0, MAX_SEGMENT_SEQ)) return null;
     const runId = input.runId;
     if (runId !== null && !isId(runId)) return null;

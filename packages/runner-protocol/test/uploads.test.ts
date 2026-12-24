@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   RUNNER_FEATURES,
+  RUNNER_FRAME_CAP_BYTES,
   UPLOAD_ERROR_CODES,
   classifyUploadError,
   parseSegmentReported,
@@ -21,7 +22,8 @@ const up = () => ({
   bytes: 1000,
   sha256: SHA,
 });
-const exp = { runId: 'run1', epoch: 2, datasetId: 'ds1', seq: 0, bytes: 1000 };
+const base = { runId: 'run1', epoch: 2, datasetId: 'ds1', seq: 0, bytes: 1000 };
+const exp = { ...base, allowLoopbackHttp: true };
 const urlFrame = () => ({
   type: 'segment_upload_url',
   runId: 'run1',
@@ -104,6 +106,53 @@ describe('parseSegmentUploadUrl', () => {
       false
     );
   });
+  it('refuses loopback http unless the caller allows it', () => {
+    for (const url of ['http://127.0.0.1:9000/x', 'http://[::1]/x', 'http://localhost/x'])
+      expect(parseSegmentUploadUrl({ ...urlFrame(), url }, base).ok).toBe(false);
+    expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'https://127.0.0.1/x' }, exp).ok).toBe(
+      false
+    );
+    expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'https://localhost/x' }, exp).ok).toBe(
+      false
+    );
+  });
+  it('refuses non-canonical IPv4 spellings, with and without a trailing dot', () => {
+    const hosts = [
+      '127.0x0.0.1',
+      '127.0.0.0x1',
+      '127.0.0.0X1',
+      '169.254.0xa9.0xfe',
+      '10.0.0.0x1',
+      '0X7F.1',
+      '8.8.8.0x8',
+      '1.2.3.0x4',
+      '2130706433',
+      '0x7f.1',
+      '127.1',
+      '010.0.0.1',
+    ];
+    for (const h of hosts)
+      for (const dot of ['', '.'])
+        expect(
+          parseSegmentUploadUrl({ ...urlFrame(), url: `https://${h}${dot}/` }, exp).ok,
+          h + dot
+        ).toBe(false);
+    expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'https://8.8.8.8./x' }, exp).ok).toBe(true);
+  });
+  it('refuses zone ids and ports over 65535', () => {
+    expect(
+      parseSegmentUploadUrl({ ...urlFrame(), url: 'https://[fe80::1%25eth0]/x' }, exp).ok
+    ).toBe(false);
+    expect(
+      parseSegmentUploadUrl({ ...urlFrame(), url: 'https://example.com:65536/x' }, exp).ok
+    ).toBe(false);
+    expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'https://example.com:0/x' }, exp).ok).toBe(
+      false
+    );
+    expect(
+      parseSegmentUploadUrl({ ...urlFrame(), url: 'https://example.com:65535/x' }, exp).ok
+    ).toBe(true);
+  });
   it('refuses userinfo, literal refused addresses and long urls', () => {
     expect(parseSegmentUploadUrl({ ...urlFrame(), url: 'https://u:p@example.com/x' }, exp).ok).toBe(
       false
@@ -145,6 +194,12 @@ describe('parseSegmentUploadUrl', () => {
       'transfer-encoding',
       'connection',
       'te',
+      'upgrade',
+      'expect',
+      'keep-alive',
+      'proxy-authorization',
+      'proxy-connection',
+      'trailer',
     ])
       expect(
         parseSegmentUploadUrl(
@@ -198,6 +253,7 @@ describe('parseSegmentUploadUrl', () => {
   it('needs a finite expiresAt and strips unknown fields', () => {
     expect(parseSegmentUploadUrl({ ...urlFrame(), expiresAt: Infinity }, exp).ok).toBe(false);
     expect(parseSegmentUploadUrl({ ...urlFrame(), expiresAt: '1' }, exp).ok).toBe(false);
+    expect(parseSegmentUploadUrl({ ...urlFrame(), expiresAt: 1.5 }, exp).ok).toBe(false);
     expect(parseSegmentUploadUrl({ ...urlFrame(), extra: 'x' }, exp)).toEqual({
       ok: true,
       value: urlFrame(),
@@ -233,6 +289,38 @@ describe('validateSegmentReport', () => {
     expect(validateSegmentReport({ ...rep(), itemCount: 5 }).ok).toBe(false);
     expect(validateSegmentReport({ ...rep(), bytes: 15 }).ok).toBe(false);
   });
+  it('bounds block fields', () => {
+    const one = (b: Record<string, number>) => ({
+      ...rep(),
+      itemCount: b.itemCount ?? 2,
+      blocks: [{ ...block(0, 0), ...b }],
+    });
+    expect(validateSegmentReport(one({ compressedLength: 1001 })).ok).toBe(false);
+    expect(validateSegmentReport(one({ uncompressedLength: 64 * 1024 * 1024 + 1 })).ok).toBe(false);
+    expect(validateSegmentReport(one({ itemCount: 1e9 + 1 })).ok).toBe(false);
+    expect(validateSegmentReport({ ...rep(), itemCount: 1e9 + 1 }).ok).toBe(false);
+    expect(validateSegmentReport(one({ uncompressedLength: 64 * 1024 * 1024 })).ok).toBe(true);
+  });
+  it('keeps a maximal report under the runner frame cap', () => {
+    const big = {
+      ...rep(),
+      key: 'a'.repeat(1024),
+      runId: 'r'.repeat(64),
+      datasetId: 'd'.repeat(64),
+      seq: 9_999_999_999,
+      epoch: 9_007_199_254_740_991,
+      itemCount: 999_999_999,
+      bytes: 16 * 1024 * 1024,
+      blocks: Array.from({ length: 400 }, () => ({
+        offset: 16 * 1024 * 1024,
+        compressedLength: 16 * 1024 * 1024,
+        uncompressedLength: 64 * 1024 * 1024,
+        firstItem: 999_999_999,
+        itemCount: 999_999_999,
+      })),
+    };
+    expect(JSON.stringify(big).length).toBeLessThan(RUNNER_FRAME_CAP_BYTES);
+  });
   it('refuses bad block fields and ids', () => {
     expect(
       validateSegmentReport({ ...rep(), blocks: [{ ...block(0, 0), compressedLength: 0 }] }).ok
@@ -258,13 +346,20 @@ describe('parseSegmentReported', () => {
     itemCount: 4,
     created: false,
   };
+  const want = { runId: 'run1', epoch: 2, seq: 0, key: good.key };
+  it('refuses a receipt for another report', () => {
+    for (const patch of [{ runId: 'r2' }, { epoch: 3 }, { seq: 1 }, { key: 'other/key' }])
+      expect(parseSegmentReported({ ...good, ...patch }, want).ok).toBe(false);
+  });
   it('accepts and strips', () => {
-    expect(parseSegmentReported({ ...good, extra: 1 })).toEqual({ ok: true, value: good });
+    expect(parseSegmentReported({ ...good, extra: 1 }, want)).toEqual({ ok: true, value: good });
   });
   it('refuses bad fields', () => {
-    expect(parseSegmentReported({ ...good, created: 'yes' }).ok).toBe(false);
-    expect(parseSegmentReported({ ...good, firstItem: -1 }).ok).toBe(false);
-    expect(parseSegmentReported({ ...good, key: 'a/../b' }).ok).toBe(false);
+    expect(parseSegmentReported({ ...good, created: 'yes' }, want).ok).toBe(false);
+    expect(parseSegmentReported({ ...good, firstItem: -1 }, want).ok).toBe(false);
+    expect(parseSegmentReported({ ...good, key: 'a/../b' }, { ...want, key: 'a/../b' }).ok).toBe(
+      false
+    );
   });
 });
 
@@ -289,6 +384,8 @@ describe('parseUploadError / classifyUploadError', () => {
     ).toBeNull();
     expect(parseUploadError({ type: 'other', code: 'stale_seq', runId: 'x', seq: 1 })).toBeNull();
     expect(parseUploadError({ type: 'error', code: 'stale_seq', runId: 'a/b', seq: 1 })).toBeNull();
+    for (const code of ['Stale', 'a b', 'x'.repeat(65), '', 'a\nb'])
+      expect(parseUploadError({ type: 'error', code, runId: 'x', seq: 1 })).toBeNull();
   });
   it('classifies every code', () => {
     const want: Record<string, string> = {
@@ -341,7 +438,9 @@ describe('hostile input', () => {
       expect(() => validateSegmentUpload(h)).not.toThrow();
       expect(() => validateSegmentReport(h)).not.toThrow();
       expect(() => parseSegmentUploadUrl(h, exp)).not.toThrow();
-      expect(() => parseSegmentReported(h)).not.toThrow();
+      expect(() =>
+        parseSegmentReported(h, { runId: 'a', epoch: 1, seq: 0, key: 'k' })
+      ).not.toThrow();
       expect(() => parseUploadError(h)).not.toThrow();
       expect(validateSegmentUpload(h).ok).toBe(false);
       expect(parseUploadError(h)).toBeNull();
