@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer as createTcp, type AddressInfo, type Server as TcpServer } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { encodeSegment, type EncodedSegment } from '../src/segments/format.js';
 import { putSegment, type PutRequest, type PutResult } from '../src/segments/put.js';
@@ -28,6 +28,9 @@ function memOps(
     fsync: async () => {
       log.push('fsync');
     },
+    fsyncDir: async () => {
+      log.push('fsyncDir');
+    },
     rename: async (a, b) => {
       log.push('rename');
       files.set(b, files.get(a));
@@ -50,15 +53,23 @@ interface Rig {
   connected: { fn: () => boolean };
   putFn: { fn: (r: PutRequest) => Promise<PutResult> };
   sent: Array<Record<string, unknown>>;
+  sendFails: { n: number };
 }
 
 let rigs: Rig[] = [];
 
 async function rig(
-  o: { ops?: ReturnType<typeof memOps>; runId?: string; seed?: number } = {}
+  o: {
+    ops?: ReturnType<typeof memOps>;
+    runId?: string;
+    seed?: number;
+    hostSkewMs?: number;
+    deps?: Partial<ConstructorParameters<typeof SegmentUploader>[0]>;
+  } = {}
 ): Promise<Rig> {
   const clock = { t: T0 };
-  const host = await startFakeUploadHost(() => clock.t);
+  const host = await startFakeUploadHost(() => clock.t - (o.hostSkewMs ?? 0));
+  const sendFails = { n: 0 };
   const ops = o.ops ?? memOps();
   const sleeps: number[] = [];
   const connected = { fn: () => true };
@@ -76,6 +87,10 @@ async function rig(
     allowLoopbackHttp: true,
     send: (f) => {
       if (!connected.fn()) return false;
+      if (sendFails.n > 0) {
+        sendFails.n--;
+        return false;
+      }
       sent.push(f);
       ops.log.push(`send:${String(f.type)}:${String(f.seq)}`);
       host.handle(f);
@@ -97,6 +112,7 @@ async function rig(
           resolve();
         });
       }),
+    ...o.deps,
   });
   host.reply = (m) => up.onFrame(m);
   const r: Rig = {
@@ -110,6 +126,7 @@ async function rig(
     connected,
     putFn,
     sent,
+    sendFails,
   };
   rigs.push(r);
   return r;
@@ -148,7 +165,7 @@ describe('happy path', () => {
       .filter((_, i) => i % 2 === 0)
       .map((n) => n.toLowerCase());
     expect(names.sort()).toEqual(['connection', 'content-length', 'host']);
-    expect(r.host.stored.get(`segments/run1/${seqsOf(r)[0]}.gz`)?.equals(r.seg.bytes)).toBe(true);
+    expect(r.host.stored.get(`ws1/datasets/ds1/run1/1/${seqsOf(r)[0]}.jsonl.gz`)?.equals(r.seg.bytes)).toBe(true);
   });
 
   it('never sends a token, access headers, cookies or content-encoding on a PUT', async () => {
@@ -239,7 +256,7 @@ describe('seqs', () => {
     await r.up.upload(r.seg);
     const i = r.ops.log.indexOf('send:segment_upload:2');
     expect(i).toBeGreaterThan(2);
-    expect(r.ops.log.slice(i - 3, i)).toEqual(['write', 'fsync', 'rename']);
+    expect(r.ops.log.slice(i - 4, i)).toEqual(['write', 'fsync', 'rename', 'fsyncDir']);
     expect(JSON.parse(r.ops.files.get('/data/uploads/run1-1.json'))).toEqual({ seq: 2 });
   });
 
@@ -409,7 +426,7 @@ describe('refusals and the lease', () => {
     const r = await rig();
     const reply = r.host.reply;
     r.host.reply = (m) => {
-      if (m.type === 'segment_reported') reply({ ...m, key: 'segments/other/1.gz' });
+      if (m.type === 'segment_reported') reply({ ...m, key: 'ws1/datasets/ds1/run1/1/1.jsonl.gz' });
       reply(m);
     };
     expect(await r.up.upload(r.seg)).toMatchObject({ ok: true, created: true });
@@ -518,21 +535,31 @@ describe('putSegment address pinning', () => {
     });
 
     it('is refused unless the runner config allows it', async () => {
-      expect(await put(`http://localhost:${port}/x`, {})).toEqual({ kind: 'refused' });
+      expect(await put(`http://127.0.0.1:${port}/x`, {})).toEqual({ kind: 'refused' });
       expect(await put(`http://127.0.0.1:${port}/x`, {})).toEqual({ kind: 'refused' });
     });
 
-    it('is allowed for localhost only with the flag, resolving once and connecting to that address', async () => {
-      const r = await put(`http://localhost:${port}/x`, {
+    it('is allowed for the literal 127.0.0.1 only with the flag', async () => {
+      const r = await put(`http://127.0.0.1:${port}/x`, {
         allowLoopbackHttp: true,
         lookup: async () => {
           lookups++;
-          return lookups === 1 ? ['127.0.0.1'] : ['10.0.0.1'];
+          return ['10.0.0.1'];
         },
       });
       expect(r).toMatchObject({ kind: 'status', status: 201 });
-      expect(lookups).toBe(1);
-      expect(hosts[0]).toBe(`localhost:${port}`);
+      expect(lookups).toBe(0);
+      expect(hosts[0]).toBe(`127.0.0.1:${port}`);
+    });
+
+    it('refuses the name localhost even with the flag', async () => {
+      expect(
+        await put(`http://localhost:${port}/x`, {
+          allowLoopbackHttp: true,
+          lookup: async () => ['127.0.0.1'],
+        })
+      ).toEqual({ kind: 'refused' });
+      expect(hosts).toHaveLength(0);
     });
 
     it('does not allow another name over http even with the flag', async () => {
@@ -544,7 +571,7 @@ describe('putSegment address pinning', () => {
       ).toEqual({ kind: 'refused' });
     });
 
-    it('a name that answers a public address first and a refused one later is judged on one answer', async () => {
+    it('a name whose first answer is refused is refused on that one answer, without a second lookup', async () => {
       let n = 0;
       const r = await put('https://cdn.example.com/x', {
         lookup: async () => (++n === 1 ? ['10.0.0.1'] : ['93.184.216.34']),
@@ -552,5 +579,265 @@ describe('putSegment address pinning', () => {
       expect(r).toEqual({ kind: 'refused' });
       expect(n).toBe(1);
     });
+  });
+});
+
+const tick = (): Promise<void> => new Promise((res) => setImmediate(res));
+
+describe('fix round: a report already sent is never replaced by a second upload', () => {
+  it('report stored, answers lost for 16 minutes, then answered: one key, one segment_upload', async () => {
+    const r = await rig();
+    const orig = r.host.reply;
+    r.host.reply = (m) => {
+      if (m.type === 'segment_reported' && r.clock.t < T0 + 960_000) return;
+      orig(m);
+    };
+    const out = await r.up.upload(r.seg);
+    expect(out).toMatchObject({ ok: true });
+    expect(seqsOf(r)).toHaveLength(1);
+    expect(r.host.stored.size).toBe(1);
+  });
+});
+
+describe('fix round: a refused send is not a spin', () => {
+  it('send false while canSend is true: backs off at least a second, uses few seqs', async () => {
+    const r = await rig();
+    r.sendFails.n = 3;
+    const out = await r.up.upload(r.seg);
+    expect(out.ok).toBe(true);
+    expect(r.sleeps.filter((s) => s >= 1_000).length).toBeGreaterThanOrEqual(3);
+    expect(Math.max(...r.sleeps)).toBeGreaterThanOrEqual(4_000);
+    expect(seqsOf(r).length).toBeLessThanOrEqual(4);
+  });
+
+  it('send false for the report: backs off and sends it again', async () => {
+    const r = await rig();
+    let reports = 0;
+    const real = r.up;
+    r.sendFails.n = 0;
+    r.host.reply = (m) => {
+      if (m.type === 'segment_upload_url') r.sendFails.n = 2;
+      if (m.type === 'segment_reported') reports++;
+      real.onFrame(m);
+    };
+    const out = await r.up.upload(r.seg);
+    expect(out.ok).toBe(true);
+    expect(reports).toBe(1);
+    expect(seqsOf(r)).toHaveLength(1);
+    expect(r.sleeps).toContain(1_000);
+    expect(r.sleeps).toContain(2_000);
+  });
+});
+
+describe('fix round: putSegment ends what a slow or odd server starts', () => {
+  let tcp: TcpServer;
+  let port: number;
+  let handler: (sock: import('node:net').Socket) => void;
+  beforeEach(async () => {
+    tcp = createTcp((sock) => {
+      sock.on('error', () => {});
+      handler(sock);
+    });
+    await new Promise<void>((r) => tcp.listen(0, '127.0.0.1', r));
+    port = (tcp.address() as AddressInfo).port;
+  });
+  afterEach(async () => {
+    await new Promise<void>((r) => tcp.close(() => r()));
+  });
+  const put = (timeoutMs: number): Promise<PutResult> =>
+    putSegment(
+      { url: `http://127.0.0.1:${port}/x`, headers: { 'content-length': '1' }, body: Buffer.from('x') },
+      { allowLoopbackHttp: true, timeoutMs }
+    );
+
+  it('a server that drips header bytes is cut off at the wall-clock timeout', async () => {
+    handler = (sock) => {
+      sock.once('data', () => {
+        let n = 0;
+        const t = setInterval(() => {
+          if (sock.destroyed || n++ > 30) return clearInterval(t);
+          sock.write(n === 1 ? 'HTTP/1.1 200 OK\r\nX-a: b' : 'c');
+        }, 200);
+        sock.on('close', () => clearInterval(t));
+      });
+    };
+    const t0 = Date.now();
+    expect(await put(1_500)).toEqual({ kind: 'network' });
+    expect(Date.now() - t0).toBeLessThan(2_500);
+  });
+
+  it('a 101 upgrade is a network failure and the socket is destroyed', async () => {
+    let closed = false;
+    handler = (sock) => {
+      sock.on('close', () => (closed = true));
+      sock.once('data', () => {
+        sock.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n');
+      });
+    };
+    expect(await put(5_000)).toEqual({ kind: 'network' });
+    await new Promise((res) => setTimeout(res, 50));
+    expect(closed).toBe(true);
+  });
+
+  it('a connection closed without a response is a network failure', async () => {
+    handler = (sock) => {
+      sock.once('data', () => sock.end());
+    };
+    expect(await put(5_000)).toEqual({ kind: 'network' });
+  });
+
+  it('settles on the response headers without waiting for the body', async () => {
+    handler = (sock) => {
+      sock.once('data', () => {
+        sock.write('HTTP/1.1 201 Created\r\nContent-Length: 1000000\r\n\r\nabc');
+      });
+    };
+    const t0 = Date.now();
+    expect(await put(5_000)).toMatchObject({ kind: 'status', status: 201 });
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+});
+
+describe('fix round: the PUT gets the time the grant has left', () => {
+  it('after a failed attempt the second PUT is limited to what is left of the grant', async () => {
+    const r = await rig();
+    let n = 0;
+    const real = r.putFn.fn;
+    r.putFn.fn = async (req) => {
+      if (n++ === 0) {
+        r.clock.t += 200_000;
+        return { kind: 'network' };
+      }
+      return real(req);
+    };
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+    expect(r.puts[0]!.timeoutMs).toBe(120_000);
+    expect(r.puts[1]!.timeoutMs!).toBeLessThan(85_000);
+    expect(r.puts[1]!.timeoutMs!).toBeGreaterThan(0);
+  });
+});
+
+describe('fix round: one budget per segment', () => {
+  it('grants that are expired before the PUT finishes: backoff, then gave_up', async () => {
+    const r = await rig();
+    r.putFn.fn = async () => {
+      r.clock.t += 400_000;
+      return { kind: 'network' };
+    };
+    const out = await r.up.upload(r.seg);
+    expect(out).toEqual({ ok: false, code: 'gave_up' });
+    expect(seqsOf(r).length).toBeLessThanOrEqual(21);
+    expect(r.sleeps).toContain(2_000);
+  });
+
+  it('segment_exists on every request: at most 21 seqs, backoffs capped at a minute, gave_up', async () => {
+    const r = await rig();
+    for (let i = 0; i < 100; i++) r.host.refuseNext.push('segment_exists');
+    const out = await r.up.upload(r.seg);
+    expect(out).toEqual({ ok: false, code: 'gave_up' });
+    expect(seqsOf(r).length).toBeLessThanOrEqual(21);
+    expect(Math.max(...r.sleeps)).toBe(60_000);
+    expect(r.sleeps).toContain(1_000);
+  });
+
+  it('a PUT that never connects (name does not resolve) is given up, not retried forever', async () => {
+    const r = await rig();
+    r.putFn.fn = async () => ({ kind: 'network' });
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'gave_up' });
+  });
+
+  it('a host clock an hour behind still gives the grant its full life', async () => {
+    const r = await rig({ hostSkewMs: 3_600_000 });
+    const out = await r.up.upload(r.seg);
+    expect(out.ok).toBe(true);
+    expect(seqsOf(r)).toHaveLength(1);
+  });
+
+  it('a pause is not counted toward giving up on retry-later refusals', async () => {
+    const r = await rig();
+    r.connected.fn = () => r.clock.t < T0 + 1_000 || r.clock.t >= T0 + 705_000;
+    r.host.refuseNext.push('storage_unavailable', 'storage_unavailable');
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+  });
+});
+
+describe('fix round: grants the host may still count', () => {
+  it('8 abandoned grants, then too_many_uploads: waits for the oldest to lapse, then succeeds', async () => {
+    const r = await rig();
+    r.host.dropAnswers = 8;
+    const out = await r.up.upload(r.seg);
+    expect(out.ok).toBe(true);
+    expect(Math.max(...r.sleeps)).toBeGreaterThanOrEqual(350_000);
+  });
+
+  it('segment_exists asks again under a fresh seq', async () => {
+    const r = await rig();
+    setSeq(r, 4);
+    r.host.existingKeys.add('ws1/datasets/ds1/run1/1/5.jsonl.gz');
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+    expect(seqsOf(r)).toEqual([5, 6]);
+  });
+});
+
+describe('fix round: error frames must be ours', () => {
+  it('an error frame with a null runId and the pending seq is ignored', async () => {
+    const r = await rig();
+    setSeq(r, 4);
+    r.host.dropAnswers = 1;
+    const p = r.up.upload(r.seg);
+    await tick();
+    r.up.onFrame({ type: 'error', code: 'storage_limit', runId: null, seq: 5, message: 'x' });
+    expect((await p).ok).toBe(true);
+    expect(seqsOf(r)).toEqual([5, 6]);
+  });
+});
+
+describe('fix round: close and storage errors', () => {
+  it('close() while a grant is awaited settles closed and sends nothing more', async () => {
+    const r = await rig();
+    r.host.dropAnswers = 1;
+    const p = r.up.upload(r.seg);
+    await tick();
+    r.up.close();
+    expect(await p).toEqual({ ok: false, code: 'closed' });
+    expect(r.sent).toHaveLength(1);
+  });
+
+  it('close() while disconnected ends the wait', async () => {
+    const r = await rig();
+    r.connected.fn = () => false;
+    const p = r.up.upload(r.seg);
+    await tick();
+    await tick();
+    r.up.close();
+    expect(await p).toEqual({ ok: false, code: 'closed' });
+    expect(r.sent).toHaveLength(0);
+  });
+
+  it('an upload after close, and an aborted signal, settle closed', async () => {
+    const r = await rig();
+    r.up.close();
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'closed' });
+    const ac = new AbortController();
+    const r2 = await rig({ deps: { signal: ac.signal } });
+    ac.abort();
+    expect(await r2.up.upload(r2.seg)).toEqual({ ok: false, code: 'closed' });
+  });
+
+  it('a seq store that cannot write is seq_store, not a rejection', async () => {
+    const r = await rig();
+    r.ops.writeFile = async () => {
+      throw new Error('disk full');
+    };
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'seq_store' });
+    expect(r.sent).toHaveLength(0);
+  });
+});
+
+describe('fix round: frame size', () => {
+  it('a report over the frame cap is frame_too_large and nothing is sent', async () => {
+    const r = await rig({ deps: { frameCapBytes: 100 } });
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'frame_too_large' });
+    expect(r.sent).toHaveLength(0);
   });
 });

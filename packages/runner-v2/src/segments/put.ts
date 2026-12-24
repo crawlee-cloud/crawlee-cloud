@@ -22,6 +22,10 @@ export interface PutRequest {
   /** Sent exactly as given. */
   headers: Record<string, string>;
   body: Buffer;
+  /** This attempt's wall-clock limit; overrides the option. */
+  timeoutMs?: number;
+  /** Aborting it ends the attempt as a network error. */
+  signal?: AbortSignal;
 }
 
 export type PutResult =
@@ -36,9 +40,9 @@ export interface PutOptions {
   lookup?: LookupFn;
   /** Default `isRefusedAddress`. */
   isRefused?: (ip: string) => boolean;
-  /** From the runner's own config (tests only). Allows http to localhost, 127.0.0.1 and [::1]. Never from a frame. */
+  /** From the runner's own config (tests only). Allows http to the literal 127.0.0.1 and [::1]. Never from a frame. */
   allowLoopbackHttp?: boolean;
-  /** One attempt, connect to last byte. Default 120 s. */
+  /** Wall clock of one attempt, connect to response headers. Default 120 s. */
   timeoutMs?: number;
   /** A lookup that has not answered by then counts as a network error. Default 5 s. */
   dnsTimeoutMs?: number;
@@ -48,7 +52,8 @@ let sharedLookup: LookupFn | null = null;
 const defaultLookup: LookupFn = (host) =>
   (sharedLookup ??= resolverLookup(new dns.promises.Resolver({ timeout: 2_000, tries: 2 })))(host);
 
-const LOCAL_NAMES = new Set(['localhost', '127.0.0.1', '::1']);
+/** `localhost` is not here: a name is resolved by the system, a literal is not. */
+const LOCAL_NAMES = new Set(['127.0.0.1', '::1']);
 
 /** The checked address to connect to, 'refused', or null when the name cannot be resolved in time. */
 async function pickAddress(
@@ -104,14 +109,21 @@ export async function putSegment(req: PutRequest, o: PutOptions = {}): Promise<P
   if (ip === 'refused') return { kind: 'refused' };
   if (ip === null) return { kind: 'network' };
   const family = net.isIP(ip) === 6 ? 6 : 4;
-  const timeoutMs = o.timeoutMs ?? 120_000;
+  // the wall clock of this one attempt, connect to headers; a socket-idle timeout would never fire on a host that drips
+  const timeoutMs = Math.max(1, req.timeoutMs ?? o.timeoutMs ?? 120_000);
 
   return new Promise<PutResult>((resolve) => {
     let done = false;
-    const finish = (r: PutResult): void => {
+    const onAbort = (): void => {
+      finish({ kind: 'network' });
+      r.destroy();
+    };
+    const finish = (res: PutResult): void => {
       if (done) return;
       done = true;
-      resolve(r);
+      clearTimeout(timer);
+      req.signal?.removeEventListener('abort', onAbort);
+      resolve(res);
     };
     const mod = secure ? https : http;
     const r = mod.request(
@@ -124,33 +136,38 @@ export async function putSegment(req: PutRequest, o: PutOptions = {}): Promise<P
         path: `${u.pathname}${u.search}`,
         headers: req.headers,
         agent: false,
-        timeout: timeoutMs,
-        lookup: ((_h: string, opts: unknown, cb: unknown) => {
+        lookup: (_h: string, opts: unknown, cb: unknown) => {
           const all = typeof opts === 'object' && opts !== null && (opts as { all?: boolean }).all;
           const done2 = (typeof opts === 'function' ? opts : cb) as (...a: unknown[]) => void;
           if (all) done2(null, [{ address: ip, family }]);
           else done2(null, ip, family);
-        }),
+        },
       },
       (res) => {
         const ra = res.headers['retry-after'];
-        const status = res.statusCode ?? 0;
-        res.resume();
-        res.on('error', () => finish({ kind: 'network' }));
-        res.on('end', () =>
-          finish({
-            kind: 'status',
-            status,
-            retryAfterMs: retryAfterMs(Array.isArray(ra) ? ra[0] : ra),
-          })
-        );
-        res.on('close', () => {
-          if (!res.complete) finish({ kind: 'network' });
+        // the status is the answer; the body is never read, so a host cannot hold the attempt open by dripping it
+        finish({
+          kind: 'status',
+          status: res.statusCode ?? 0,
+          retryAfterMs: retryAfterMs(Array.isArray(ra) ? ra[0] : ra),
         });
+        res.destroy();
       }
     );
-    r.on('timeout', () => r.destroy(new Error('timeout')));
+    const timer = setTimeout(() => {
+      finish({ kind: 'network' });
+      r.destroy();
+    }, timeoutMs);
+    r.on('upgrade', (_res, socket) => {
+      finish({ kind: 'network' });
+      socket.destroy();
+      r.destroy();
+    });
     r.on('error', () => finish({ kind: 'network' }));
+    // whatever ends the request without an answer
+    r.on('close', () => finish({ kind: 'network' }));
+    if (req.signal?.aborted) onAbort();
+    else req.signal?.addEventListener('abort', onAbort, { once: true });
     r.end(req.body);
   });
 }

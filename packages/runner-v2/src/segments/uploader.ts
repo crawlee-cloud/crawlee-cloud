@@ -2,10 +2,14 @@
  * The upload pipeline of one run and epoch: an encoded segment goes to a host as `segment_upload`, to the granted
  * URL as a PUT, and back to the host as `segment_report`; only a `segment_reported` counts as stored.
  *
- * One grant at a time, so answers need no reordering and the host's cap of open grants is never reached. Every request
- * uses a fresh seq above every seq this run and epoch ever sent (the seq store keeps that across restarts), because
- * a refusal never says what the host's high mark is. The class knows nothing of sockets: frames go out through
- * `send`, come in through `onFrame`.
+ * One grant at a time, so answers need no reordering and the host's cap of open grants is never reached by a healthy
+ * runner. Every request uses a fresh seq above every seq this run and epoch ever sent (the seq store keeps that across
+ * restarts), because a refusal never says what the host's high mark is. The class knows nothing of sockets: frames go
+ * out through `send`, come in through `onFrame`.
+ *
+ * Nothing here loops without waiting. Every fresh start of a segment (a `Restart`) counts against one budget per
+ * segment, a grant does not reset it, and waits at least a second; once a segment has used 20 restarts or 30 minutes
+ * of connected time it is given up with `gave_up`.
  */
 import {
   MAX_SEGMENT_SEQ,
@@ -24,17 +28,29 @@ import type { EncodedSegment } from './format.js';
 import type { PutRequest, PutResult } from './put.js';
 import { SeqExhausted, type SeqStore } from './seqStore.js';
 
-/** The host's grant lifetime (control plane TTL), the most a granted `expiresAt` is believed. */
+/** The host's grant lifetime (control plane TTL): the URL's life is this long from receipt, whatever the host's clock says. */
 export const GRANT_TTL_MS = 300_000;
 /** A grant stays reportable this long after it expires. */
 export const REPORT_WINDOW_MS = 600_000;
-/** Taken off the local deadline to tolerate clock skew. */
+/** Taken off the local deadline to tolerate latency and clock skew. */
 export const DEADLINE_MARGIN_MS = 15_000;
 export const ANSWER_TIMEOUT_MS = 30_000;
 /** Retry-later refusals for this long, then permanent with the last code. */
 export const UPLOAD_GIVE_UP_MS = 600_000;
+/** Fresh starts one segment may use, whatever a grant does in between. */
+export const SEGMENT_MAX_RESTARTS = 20;
+/** Connected time one segment may use before it is given up. */
+export const SEGMENT_MAX_ELAPSED_MS = 1_800_000;
+/** Default wall-clock limit of one PUT attempt. */
+export const PUT_TIMEOUT_MS = 120_000;
 const RETRY_LATER_BACKOFF_MS = [5_000, 10_000, 20_000, 40_000, 60_000];
 const PUT_BACKOFF_MAX_MS = 30_000;
+const RESTART_BACKOFF_MIN_MS = 1_000;
+const RESTART_BACKOFF_MAX_MS = 60_000;
+const SEND_BACKOFF_MAX_MS = 30_000;
+/** A grant the host may still count as open: its URL life plus the report window. */
+const OPEN_GRANT_MS = GRANT_TTL_MS + REPORT_WINDOW_MS;
+const OPEN_GRANT_MARGIN_MS = 10_000;
 /** Fresh-seq retries caused by anything else the data host says; a hostile or broken host cannot loop us forever. */
 const MAX_PUT_BUMPS = 8;
 const MAX_BAD_BODY = 2;
@@ -60,6 +76,12 @@ export interface UploaderDeps {
   /** From the runner's own config; tests only. Passed to the grant check. */
   allowLoopbackHttp?: boolean;
   answerTimeoutMs?: number;
+  /** Upper bound of one PUT attempt; the attempt gets the lesser of this and the time left on the grant. */
+  putTimeoutMs?: number;
+  /** Default `RUNNER_FRAME_CAP_BYTES`. */
+  frameCapBytes?: number;
+  /** Aborting it is `close()`. */
+  signal?: AbortSignal;
 }
 
 export function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -81,7 +103,10 @@ type Answer =
   | { kind: 'reported'; created: boolean; firstItem: number; itemCount: number }
   | { kind: 'error'; code: string }
   | { kind: 'timeout' }
-  | { kind: 'lost' };
+  | { kind: 'lost' }
+  /** `send` refused the frame although `canSend` said yes. */
+  | { kind: 'unsent' }
+  | { kind: 'closed' };
 
 interface Pending {
   phase: 'grant' | 'report';
@@ -92,28 +117,49 @@ interface Pending {
 }
 
 class LeaseLost extends Error {}
+class Closed extends Error {}
 class Permanent extends Error {
   constructor(readonly code: string) {
     super(code);
   }
 }
-/** Abandon this seq and start over with a fresh one. */
-class Restart extends Error {}
+/** Abandon this seq and start over with a fresh one. Counts against the segment's budget. */
+class Restart extends Error {
+  /** The caller already waited for its own reason; no minimum backoff on top. */
+  constructor(readonly waited = false) {
+    super('restart');
+  }
+}
 
 export class SegmentUploader {
   private pending: Pending | null = null;
   private dead = false;
-  /** Time spent waiting for a connection; not counted against the give-up timer. */
+  private closed = false;
+  private readonly closeAc = new AbortController();
+  /** Time spent waiting for a connection; not counted against the give-up timers. */
   private pausedMs = 0;
   private queue: Promise<unknown> = Promise.resolve();
+  /** Grants this runner asked for and never saw reported: seq to the time it was asked. The host may still count them. */
+  private readonly openGrants = new Map<number, number>();
 
-  constructor(private readonly d: UploaderDeps) {}
+  constructor(private readonly d: UploaderDeps) {
+    if (d.signal?.aborted) this.close();
+    else d.signal?.addEventListener('abort', () => this.close(), { once: true });
+  }
 
   /** Uploads run one after another: a second call waits for the first. */
   upload(segment: EncodedSegment): Promise<UploadOutcome> {
     const run = this.queue.then(() => this.uploadOne(segment));
     this.queue = run.catch(() => undefined);
     return run;
+  }
+
+  /** Stop: a pending or queued `upload()` settles `{ ok: false, code: 'closed' }`, polling and waiting end. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.closeAc.abort();
+    this.settle({ kind: 'closed' });
   }
 
   /** The connection dropped: whatever answer is awaited is lost. */
@@ -127,8 +173,10 @@ export class SegmentUploader {
     if (!p || typeof m !== 'object' || m === null) return;
     const type = (m as { type?: unknown }).type;
     if (type === 'error') {
+      // an error frame names a runId and a seq but no epoch; the runId must be ours, so a frame without one (or from a
+      // log line) never answers an upload
       const e = parseUploadError(m);
-      if (e && e.seq === p.seq && (e.runId === null || e.runId === this.d.runId))
+      if (e && e.seq === p.seq && e.runId === this.d.runId)
         this.settle({ kind: 'error', code: e.code });
       return;
     }
@@ -175,10 +223,21 @@ export class SegmentUploader {
     p.resolve(a);
   }
 
+  private checkOpen(): void {
+    if (this.closed) throw new Closed();
+  }
+
+  /** A wait that `close()` cuts short. */
+  private async wait(ms: number): Promise<void> {
+    await this.d.sleep(ms, this.closeAc.signal);
+    this.checkOpen();
+  }
+
   private async exchange(
     frame: Record<string, unknown>,
     p: Omit<Pending, 'resolve'>
   ): Promise<Answer> {
+    this.checkOpen();
     const ac = new AbortController();
     const answer = new Promise<Answer>((resolve) => {
       this.pending = { ...p, resolve };
@@ -186,24 +245,40 @@ export class SegmentUploader {
     const timer = this.d
       .sleep(this.d.answerTimeoutMs ?? ANSWER_TIMEOUT_MS, ac.signal)
       .then((): Answer => ({ kind: 'timeout' }));
-    if (!this.d.send(frame)) this.settle({ kind: 'lost' });
+    if (!this.d.send(frame)) this.settle({ kind: 'unsent' });
     const a = await Promise.race([answer, timer]);
     ac.abort();
     this.pending = null;
     return a;
   }
 
-  /** Waits for a connection without counting the wait against the give-up timer. */
+  /** Waits for a connection without counting the wait against the give-up timers. */
   private async connected(): Promise<void> {
+    this.checkOpen();
     if (this.d.canSend()) return;
     const from = this.d.now();
-    while (!this.d.canSend()) await this.d.sleep(1_000);
+    while (!this.closed && !this.d.canSend()) await this.d.sleep(1_000, this.closeAc.signal);
     this.pausedMs += Math.max(0, this.d.now() - from);
+    this.checkOpen();
+  }
+
+  /** The time until the host can no longer count a grant of ours as open, or null when none of them can be. */
+  private ownGrantsFreeAt(): number | null {
+    const now = this.d.now();
+    let oldest: number | null = null;
+    for (const [seq, at] of this.openGrants) {
+      const until = at + OPEN_GRANT_MS + OPEN_GRANT_MARGIN_MS;
+      if (until <= now) this.openGrants.delete(seq);
+      else if (oldest === null || until < oldest) oldest = until;
+    }
+    return oldest;
   }
 
   private async uploadOne(seg: EncodedSegment): Promise<UploadOutcome> {
+    if (this.closed) return { ok: false, code: 'closed' };
     if (this.dead) return { ok: false, leaseLost: true };
     const d = this.d;
+    const cap = d.frameCapBytes ?? RUNNER_FRAME_CAP_BYTES;
     // the frame cap is checked up front with the longest key and seq a host can grant
     const probe: SegmentReport = {
       type: 'segment_report',
@@ -218,9 +293,13 @@ export class SegmentUploader {
     };
     const v = validateSegmentReport(probe);
     if (!v.ok) return { ok: false, code: 'invalid_report' };
-    if (Buffer.byteLength(JSON.stringify(probe)) > RUNNER_FRAME_CAP_BYTES)
+    if (Buffer.byteLength(JSON.stringify(probe)) > cap)
       return { ok: false, code: 'frame_too_large' };
 
+    // one budget for the whole segment: a grant does not reset it, only the segment being reported ends it
+    const startedAt = d.now();
+    const pausedAtStart = this.pausedMs;
+    let restarts = 0;
     let giveUpFrom: number | null = null;
     let giveUpPaused = 0;
     let retryLaterCount = 0;
@@ -230,22 +309,28 @@ export class SegmentUploader {
       for (;;) {
         await this.connected();
         try {
-          return await this.attempt(seg, {
+          return await this.attempt(seg, cap, {
             retryLater: async (code) => {
               const now = d.now();
               if (giveUpFrom === null) {
                 giveUpFrom = now;
                 giveUpPaused = this.pausedMs;
               }
-              if (now - giveUpFrom - (this.pausedMs - giveUpPaused) >= UPLOAD_GIVE_UP_MS)
+              // grants of ours the host may still count: wait for the oldest to lapse rather than give up before it does
+              const freeAt = code === 'too_many_uploads' ? this.ownGrantsFreeAt() : null;
+              if (
+                now - giveUpFrom - (this.pausedMs - giveUpPaused) >= UPLOAD_GIVE_UP_MS &&
+                freeAt === null
+              )
                 throw new Permanent(code);
-              const wait =
+              let wait =
                 RETRY_LATER_BACKOFF_MS[
                   Math.min(retryLaterCount, RETRY_LATER_BACKOFF_MS.length - 1)
                 ]!;
               retryLaterCount++;
-              await d.sleep(wait);
-              throw new Restart();
+              if (freeAt !== null) wait = Math.max(wait, freeAt - now);
+              await this.wait(wait);
+              throw new Restart(true);
             },
             badBody: () => {
               if (++badBody >= MAX_BAD_BODY) throw new Permanent('bad_body');
@@ -259,8 +344,15 @@ export class SegmentUploader {
             },
           });
         } catch (e) {
-          if (e instanceof Restart) continue;
-          throw e;
+          if (!(e instanceof Restart)) throw e;
+          restarts++;
+          const spent = d.now() - startedAt - (this.pausedMs - pausedAtStart);
+          if (restarts > SEGMENT_MAX_RESTARTS || spent >= SEGMENT_MAX_ELAPSED_MS)
+            throw new Permanent('gave_up');
+          if (!e.waited)
+            await this.wait(
+              Math.min(RESTART_BACKOFF_MIN_MS * 2 ** (restarts - 1), RESTART_BACKOFF_MAX_MS)
+            );
         }
       }
     } catch (e) {
@@ -268,6 +360,7 @@ export class SegmentUploader {
         this.dead = true;
         return { ok: false, leaseLost: true };
       }
+      if (e instanceof Closed) return { ok: false, code: 'closed' };
       if (e instanceof Permanent) return { ok: false, code: e.code };
       if (e instanceof SeqExhausted) return { ok: false, code: 'seq_exhausted' };
       throw e;
@@ -291,6 +384,7 @@ export class SegmentUploader {
 
   private async attempt(
     seg: EncodedSegment,
+    cap: number,
     h: {
       retryLater(code: string): Promise<never>;
       badBody(): void;
@@ -299,7 +393,15 @@ export class SegmentUploader {
     }
   ): Promise<UploadOutcome> {
     const d = this.d;
-    const seq = await d.store.next();
+    let seq: number;
+    try {
+      seq = await d.store.next();
+    } catch (e) {
+      if (e instanceof SeqExhausted) throw e;
+      // the counter cannot be made durable: sending a seq that might be sent again after a restart is not an option
+      throw new Permanent('seq_store');
+    }
+    this.checkOpen();
     const req = validateSegmentUpload({
       type: 'segment_upload',
       runId: d.runId,
@@ -310,12 +412,16 @@ export class SegmentUploader {
       sha256: seg.sha256,
     });
     if (!req.ok) throw new Permanent('invalid_upload');
+    const askedAt = d.now();
     const a = await this.exchange(req.value as unknown as Record<string, unknown>, {
       phase: 'grant',
       seq,
       bytes: seg.bytes.length,
     });
-    if (a.kind === 'timeout' || a.kind === 'lost') throw new Restart();
+    // unless the host said no, it may have granted: it counts the grant until the report window closes
+    if (a.kind !== 'error' && a.kind !== 'unsent') this.openGrants.set(seq, askedAt);
+    if (a.kind === 'closed') throw new Closed();
+    if (a.kind === 'timeout' || a.kind === 'lost' || a.kind === 'unsent') throw new Restart();
     if (a.kind === 'bad_grant') throw new Permanent('invalid_grant');
     if (a.kind === 'error') return this.refusal(a.code, h.retryLater);
     if (a.kind !== 'grant') throw new Restart();
@@ -323,13 +429,22 @@ export class SegmentUploader {
     h.granted();
     const grant = a.grant;
     const receivedAt = d.now();
-    const lifetime = Math.min(Math.max(grant.expiresAt - receivedAt, 0), GRANT_TTL_MS);
-    const deadline = receivedAt + lifetime - DEADLINE_MARGIN_MS;
+    // the frame carries no issue time and the host's clock may be skewed, so its `expiresAt` is not used: the host's
+    // fixed lifetime counts from receipt, less a margin
+    const deadline = receivedAt + GRANT_TTL_MS - DEADLINE_MARGIN_MS;
 
     // PUT
     for (let attempt = 0; ; attempt++) {
+      this.checkOpen();
       if (d.now() >= deadline) throw new Restart();
-      const r = await d.put({ url: grant.url, headers: grant.headers, body: seg.bytes });
+      const r = await d.put({
+        url: grant.url,
+        headers: grant.headers,
+        body: seg.bytes,
+        timeoutMs: Math.max(1, Math.min(d.putTimeoutMs ?? PUT_TIMEOUT_MS, deadline - d.now())),
+        signal: this.closeAc.signal,
+      });
+      this.checkOpen();
       if (r.kind === 'refused') throw new Permanent('refused_address');
       if (r.kind === 'network' || r.status === 500 || r.status === 503) {
         const backoff = Math.min(
@@ -337,10 +452,10 @@ export class SegmentUploader {
           PUT_BACKOFF_MAX_MS
         );
         if (d.now() + backoff >= deadline) {
-          await d.sleep(Math.max(0, deadline - d.now()));
+          await this.wait(Math.max(0, deadline - d.now()));
           throw new Restart();
         }
-        await d.sleep(backoff);
+        await this.wait(backoff);
         continue;
       }
       if (r.status === 201 || r.status === 409) break;
@@ -368,19 +483,34 @@ export class SegmentUploader {
       blocks: seg.blocks,
     });
     if (!report.ok) throw new Permanent('invalid_report');
-    if (Buffer.byteLength(JSON.stringify(report.value)) > RUNNER_FRAME_CAP_BYTES)
+    if (Buffer.byteLength(JSON.stringify(report.value)) > cap)
       throw new Permanent('frame_too_large');
+    // Once a report frame went out, the same report is sent again until the host answers: a second upload would store
+    // the segment twice. Only an explicit refusal (grant_expired) starts over. The report window decides only before
+    // the first report is sent.
+    let sentOnce = false;
+    let unsent = 0;
     for (;;) {
-      if (d.now() >= reportBy) throw new Restart();
       await this.connected();
+      if (!sentOnce && d.now() >= reportBy) throw new Restart();
       const ans = await this.exchange(report.value as unknown as Record<string, unknown>, {
         phase: 'report',
         seq,
         bytes: seg.bytes.length,
         key: grant.key,
       });
+      if (ans.kind === 'closed') throw new Closed();
+      if (ans.kind === 'unsent') {
+        // canSend said yes and send said no: back off instead of spinning
+        await this.wait(Math.min(1_000 * 2 ** unsent, SEND_BACKOFF_MAX_MS));
+        unsent++;
+        continue;
+      }
+      sentOnce = true;
+      unsent = 0;
       if (ans.kind === 'timeout' || ans.kind === 'lost') continue;
-      if (ans.kind === 'reported')
+      if (ans.kind === 'reported') {
+        this.openGrants.delete(seq);
         return {
           ok: true,
           seq,
@@ -389,6 +519,7 @@ export class SegmentUploader {
           itemCount: ans.itemCount,
           created: ans.created,
         };
+      }
       if (ans.kind === 'error') return this.refusal(ans.code, h.retryLater);
       throw new Restart();
     }

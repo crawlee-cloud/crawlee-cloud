@@ -201,6 +201,9 @@ export interface FakeUploadHost {
   /** Refuse the next frame with this code instead. */
   refuseNext: string[];
   putOverrides: PutOverride[];
+  /** Keys that already exist (reported, compacted or granted): a request for one is refused `segment_exists`. */
+  existingKeys: Set<string>;
+  workspaceId: string;
   hits: FakePutHit[];
   received: Array<Record<string, unknown>>;
   grants: Map<number, FakeGrant>;
@@ -212,6 +215,7 @@ export interface FakeUploadHost {
 export async function startFakeUploadHost(now: () => number): Promise<FakeUploadHost> {
   const { createHash } = await import('node:crypto');
   const MAX_OPEN = 8;
+  const REPORT_WINDOW = 600_000;
   const host: FakeUploadHost = {
     url: '',
     reply: () => {},
@@ -222,6 +226,8 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
     dropAnswers: 0,
     refuseNext: [],
     putOverrides: [],
+    existingKeys: new Set(),
+    workspaceId: 'ws1',
     hits: [],
     received: [],
     grants: new Map(),
@@ -247,12 +253,14 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
         if (host.storageLimit) return err('storage_limit');
         const seq = f.seq as number;
         if (seq <= host.mark) return err('stale_seq');
+        const key = `${host.workspaceId}/datasets/${String(f.datasetId)}/${String(f.runId)}/${String(f.epoch)}/${seq}.jsonl.gz`;
+        if (host.existingKeys.has(key)) return err('segment_exists');
+        // a grant counts as open until its report window has closed (the URL's life plus ten minutes), not until the URL expires
         const open = [...host.grants.values()].filter(
-          (g) => !g.reported && g.expiresAt > host.now()
+          (g) => !g.reported && g.expiresAt + REPORT_WINDOW > host.now()
         ).length;
         if (open >= MAX_OPEN) return err('too_many_uploads');
         host.mark = seq;
-        const key = `segments/${String(f.runId)}/${seq}.gz`;
         const g: FakeGrant = {
           seq,
           key,
@@ -279,7 +287,9 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
         if (f.epoch !== host.leaseEpoch) return err('not_lease_holder');
         if (forced) return err(forced);
         const g = host.grants.get(f.seq as number);
-        if (!g || g.key !== f.key || host.now() > g.expiresAt + 600_000) return err('grant_expired');
+        // a report already accepted is answered again whenever it is repeated; only a first report has a window
+        if (!g || g.key !== f.key || (!g.reported && host.now() > g.expiresAt + REPORT_WINDOW))
+          return err('grant_expired');
         if (!g.stored) return err('segment_conflict');
         const created = !g.reported;
         g.reported = true;

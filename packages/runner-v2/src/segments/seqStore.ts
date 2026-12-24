@@ -1,7 +1,7 @@
 /**
  * The write-ahead seq counter of one run and epoch. A host refuses any seq at or below the highest it granted, and a
  * refusal never says what that mark is, so a runner must never send a seq twice, not even after a restart: the
- * counter is on disk (written, fsynced and renamed) before the frame that carries it goes out.
+ * counter is on disk (written and fsynced under a temporary name, renamed over the seq file, the directory fsynced) before the frame that carries it goes out.
  */
 import { open, mkdir, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -13,6 +13,8 @@ export interface SeqStoreOps {
   writeFile(file: string, data: string): Promise<void>;
   fsync(file: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
+  /** Flush a directory entry, so a rename in it survives a crash. */
+  fsyncDir(dir: string): Promise<void>;
   rm(file: string): Promise<void>;
 }
 
@@ -45,6 +47,16 @@ export const nodeSeqOps: SeqStoreOps = {
     }
   },
   rename: (from, to) => rename(from, to),
+  fsyncDir: async (dir) => {
+    // a directory cannot be opened on Windows, where a rename is durable without this
+    if (process.platform === 'win32') return;
+    const fh = await open(dir, 'r');
+    try {
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+  },
   rm: (file) => rm(file, { force: true }),
 };
 
@@ -76,7 +88,8 @@ export class SeqStore {
         if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) this.last = v;
       }
     } catch {
-      // unreadable: the same as missing; the seed is far above anything this run sent before
+      // unreadable counts as missing: the seed is the clock in seconds, and if the host's mark is above it the doubling
+      // step after each stale_seq walks past it
     }
     this.loaded = true;
   }
@@ -90,12 +103,14 @@ export class SeqStore {
     await this.load();
     const seq = this.last === null ? Math.floor(this.now() / 1000) : this.last + this.step;
     if (seq > MAX_SEGMENT_SEQ) throw new SeqExhausted('seq space exhausted');
-    // write-ahead: durable before the caller sends it
+    // write-ahead: the new value is on disk, file and directory entry, before the caller sends it
     const tmp = `${this.file}.tmp`;
-    await this.ops.mkdir(path.dirname(this.file));
+    const dir = path.dirname(this.file);
+    await this.ops.mkdir(dir);
     await this.ops.writeFile(tmp, JSON.stringify({ seq }));
     await this.ops.fsync(tmp);
     await this.ops.rename(tmp, this.file);
+    await this.ops.fsyncDir(dir);
     this.last = seq;
     if (this.doubleNext) this.step = Math.min(this.step * 2, 2 ** 34);
     this.doubleNext = false;

@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **Segment upload frames (runner-protocol).** New `segment_upload` welcome feature and a validated vocabulary for runner segment uploads: `segment_upload`, `segment_upload_url`, `segment_report`, `segment_reported` and the refusal `error` codes, with `validateSegmentUpload`, `parseSegmentUploadUrl`, `validateSegmentReport`, `parseSegmentReported`, `parseUploadError` and `classifyUploadError`. A runner sends these frames only when the host lists `segment_upload` in `welcome.features`.
+- **Segment upload pipeline (runner-v2).** A per-run uploader that sends encoded segments through `segment_upload`, a pinned PUT and `segment_report`. Seqs are written ahead to disk (fsynced file and directory) so none is ever reused, one grant is open at a time, and the PUT resolves the upload host once, refuses private and loopback addresses and connects to that exact address with a wall-clock timeout. Each segment has one restart budget (20 restarts or 30 minutes) after which it is given up with `gave_up`; a report that was sent is resent until answered, never uploaded twice. `close()` or an `AbortSignal` ends a pending upload with `closed`.
 
 ### Fixed
 
