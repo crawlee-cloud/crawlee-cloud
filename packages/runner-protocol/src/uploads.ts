@@ -1,0 +1,453 @@
+import { ipKind, isRefusedAddress, normalizeHost } from './addresses.js';
+
+/**
+ * Segment uploads: frames a runner and a host exchange so a run's dataset items reach object storage. Gated by the
+ * `segment_upload` welcome feature. The frames never reach the state machine; like `pull_report`, each has its own
+ * validator, nothing throws, and unknown fields are stripped.
+ *
+ * Flow: runner `segment_upload` -> host `segment_upload_url` (or `error`) -> runner PUTs the object ->
+ * runner `segment_report` -> host `segment_reported` (or `error`).
+ */
+
+export const MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
+export const MAX_SEGMENT_SEQ = 9_999_999_999;
+/** The most blocks a runner puts in one report, so the frame stays under its 60 000 byte cap. */
+export const MAX_REPORT_BLOCKS = 400;
+export const MAX_UPLOAD_URL_LENGTH = 4096;
+export const MAX_UPLOAD_KEY_LENGTH = 1024;
+export const MAX_UPLOAD_HEADERS = 16;
+export const MAX_UPLOAD_HEADER_VALUE_LENGTH = 1024;
+/** A host refuses frames over this size. */
+export const HOST_FRAME_CAP_BYTES = 80 * 1024;
+/** A runner keeps its own frames under this size. */
+export const RUNNER_FRAME_CAP_BYTES = 60_000;
+
+const ID_RE = /^[A-Za-z0-9]{1,64}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const KEY_RE = /^[A-Za-z0-9/._-]+$/;
+const HEADER_NAME_RE = /^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
+const PRINTABLE_RE = /^[ -~]*$/;
+const REFUSED_HEADERS: readonly string[] = [
+  'host',
+  'authorization',
+  'cookie',
+  'content-encoding',
+  'transfer-encoding',
+  'connection',
+  'te',
+];
+
+type Result<T> = { ok: true; value: T } | { ok: false; error: string };
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const isInt = (v: unknown, min: number, max: number): v is number =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
+const isId = (v: unknown): v is string => typeof v === 'string' && ID_RE.test(v);
+
+// ---- runner to host: segment_upload ----
+
+export interface SegmentUpload {
+  type: 'segment_upload';
+  runId: string;
+  epoch: number;
+  datasetId: string;
+  seq: number;
+  bytes: number;
+  sha256: string;
+}
+
+/** Shared check for the runner (before sending) and the host (on receipt). */
+export function validateSegmentUpload(input: unknown): Result<SegmentUpload> {
+  try {
+    if (!isObj(input)) return { ok: false, error: 'segment_upload must be an object' };
+    const o = input;
+    if (o.type !== 'segment_upload') return { ok: false, error: 'segment_upload: wrong type' };
+    if (!isId(o.runId)) return { ok: false, error: 'segment_upload: invalid field "runId"' };
+    if (!isInt(o.epoch, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER))
+      return { ok: false, error: 'segment_upload: invalid field "epoch"' };
+    if (!isId(o.datasetId))
+      return { ok: false, error: 'segment_upload: invalid field "datasetId"' };
+    if (!isInt(o.seq, 0, MAX_SEGMENT_SEQ))
+      return { ok: false, error: 'segment_upload: invalid field "seq"' };
+    if (!isInt(o.bytes, 1, MAX_SEGMENT_BYTES))
+      return { ok: false, error: 'segment_upload: invalid field "bytes"' };
+    if (typeof o.sha256 !== 'string' || !SHA256_RE.test(o.sha256))
+      return { ok: false, error: 'segment_upload: invalid field "sha256"' };
+    return {
+      ok: true,
+      value: {
+        type: 'segment_upload',
+        runId: o.runId,
+        epoch: o.epoch,
+        datasetId: o.datasetId,
+        seq: o.seq,
+        bytes: o.bytes,
+        sha256: o.sha256,
+      },
+    };
+  } catch {
+    return { ok: false, error: 'segment_upload: unreadable' };
+  }
+}
+
+// ---- host to runner: segment_upload_url ----
+
+export interface SegmentUploadUrl {
+  type: 'segment_upload_url';
+  runId: string;
+  epoch: number;
+  datasetId: string;
+  seq: number;
+  key: string;
+  url: string;
+  /** Opaque: the runner sends exactly these headers with the PUT. */
+  headers: Record<string, string>;
+  expiresAt: number;
+}
+
+export interface SegmentUploadExpectation {
+  runId: string;
+  epoch: number;
+  datasetId: string;
+  seq: number;
+  bytes: number;
+}
+
+// The package is pure (no URL global), so the authority is read by hand and anything unusual is refused.
+const URL_RE = /^(https?):\/\/([^/?#\\\s]*)(?:[/?#][^\s\\]*)?$/i;
+const HOST_NAME_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
+
+function checkUploadUrl(url: unknown): string | null {
+  if (typeof url !== 'string' || url.length === 0 || url.length > MAX_UPLOAD_URL_LENGTH)
+    return 'invalid field "url"';
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000- \u007f-\u009f]/.test(url)) return 'invalid field "url"';
+  const m = URL_RE.exec(url);
+  if (!m) return 'url must be https';
+  const https = m[1]!.toLowerCase() === 'https';
+  const authority = m[2]!;
+  if (authority.includes('@')) return 'url must not carry credentials';
+  let hostPart = authority;
+  if (authority.startsWith('[')) {
+    const end = authority.indexOf(']');
+    if (end < 0) return 'invalid field "url"';
+    hostPart = authority.slice(0, end + 1);
+    if (!/^(:\d{1,5})?$/.test(authority.slice(end + 1))) return 'invalid field "url"';
+  } else {
+    const c = authority.indexOf(':');
+    if (c >= 0) {
+      if (!/^\d{1,5}$/.test(authority.slice(c + 1))) return 'invalid field "url"';
+      hostPart = authority.slice(0, c);
+    }
+  }
+  const host = normalizeHost(hostPart);
+  if (host === '') return 'invalid field "url"';
+  const kind = ipKind(host);
+  if (kind === 0) {
+    if (hostPart.startsWith('[') || !HOST_NAME_RE.test(host)) return 'invalid field "url"';
+    // 0x7f.1, 2130706433, 127.1 and the like: an address in a spelling a resolver may accept, never a host name
+    if (/^[0-9.]+$/.test(host) || /^0x[0-9a-f.x]*$/.test(host))
+      return 'url points at a refused address';
+  }
+  const local = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  if (!https) return local ? null : 'url must be https';
+  if (kind !== 0 && isRefusedAddress(host)) return 'url points at a refused address';
+  if (host === 'localhost') return 'url points at a refused address';
+  return null;
+}
+
+function checkUploadKey(key: unknown): boolean {
+  if (typeof key !== 'string' || key.length === 0 || key.length > MAX_UPLOAD_KEY_LENGTH)
+    return false;
+  if (!KEY_RE.test(key) || key.startsWith('/')) return false;
+  return key.split('/').every((s) => s !== '' && s !== '.' && s !== '..');
+}
+
+/**
+ * Check a host's answer to a `segment_upload` before PUTting anything. `expected` is the request the runner sent;
+ * the echoed ids must match it and `content-length` must equal its `bytes`. Headers other than the refused ones are kept.
+ */
+export function parseSegmentUploadUrl(
+  input: unknown,
+  expected: SegmentUploadExpectation
+): Result<SegmentUploadUrl> {
+  try {
+    if (!isObj(input)) return { ok: false, error: 'segment_upload_url must be an object' };
+    const o = input;
+    if (o.type !== 'segment_upload_url')
+      return { ok: false, error: 'segment_upload_url: wrong type' };
+    if (o.runId !== expected.runId)
+      return { ok: false, error: 'segment_upload_url: runId mismatch' };
+    if (o.epoch !== expected.epoch)
+      return { ok: false, error: 'segment_upload_url: epoch mismatch' };
+    if (o.datasetId !== expected.datasetId)
+      return { ok: false, error: 'segment_upload_url: datasetId mismatch' };
+    if (o.seq !== expected.seq) return { ok: false, error: 'segment_upload_url: seq mismatch' };
+    if (!checkUploadKey(o.key))
+      return { ok: false, error: 'segment_upload_url: invalid field "key"' };
+    const urlErr = checkUploadUrl(o.url);
+    if (urlErr) return { ok: false, error: `segment_upload_url: ${urlErr}` };
+    if (typeof o.expiresAt !== 'number' || !Number.isFinite(o.expiresAt))
+      return { ok: false, error: 'segment_upload_url: invalid field "expiresAt"' };
+    const h = o.headers;
+    if (
+      !isObj(h) ||
+      (Object.getPrototypeOf(h) !== Object.prototype && Object.getPrototypeOf(h) !== null)
+    )
+      return { ok: false, error: 'segment_upload_url: invalid field "headers"' };
+    const names = Object.keys(h);
+    if (names.length > MAX_UPLOAD_HEADERS)
+      return { ok: false, error: 'segment_upload_url: too many headers' };
+    const headers: Record<string, string> = {};
+    for (const name of names) {
+      const v = h[name];
+      if (!HEADER_NAME_RE.test(name) || name === '__proto__')
+        return { ok: false, error: 'segment_upload_url: invalid header name' };
+      if (REFUSED_HEADERS.includes(name))
+        return { ok: false, error: `segment_upload_url: header "${name}" is not allowed` };
+      if (
+        typeof v !== 'string' ||
+        v.length > MAX_UPLOAD_HEADER_VALUE_LENGTH ||
+        !PRINTABLE_RE.test(v)
+      )
+        return { ok: false, error: `segment_upload_url: invalid value for header "${name}"` };
+      Object.defineProperty(headers, name, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    if (headers['content-length'] !== String(expected.bytes))
+      return { ok: false, error: 'segment_upload_url: content-length must equal the segment size' };
+    return {
+      ok: true,
+      value: {
+        type: 'segment_upload_url',
+        runId: o.runId,
+        epoch: o.epoch,
+        datasetId: o.datasetId,
+        seq: o.seq,
+        key: o.key as string,
+        url: o.url as string,
+        headers,
+        expiresAt: o.expiresAt,
+      },
+    };
+  } catch {
+    return { ok: false, error: 'segment_upload_url: unreadable' };
+  }
+}
+
+// ---- runner to host: segment_report ----
+
+export interface SegmentBlock {
+  offset: number;
+  compressedLength: number;
+  uncompressedLength: number;
+  firstItem: number;
+  itemCount: number;
+}
+
+export interface SegmentReport {
+  type: 'segment_report';
+  runId: string;
+  epoch: number;
+  datasetId: string;
+  seq: number;
+  key: string;
+  itemCount: number;
+  bytes: number;
+  blocks: SegmentBlock[];
+}
+
+/**
+ * Shared check for the runner (before sending) and the host (on receipt). Blocks must be contiguous: each starts at the
+ * previous offset plus its compressed length and at the previous `firstItem` plus its item count; `itemCount` is their
+ * sum and their compressed lengths fit in `bytes`.
+ */
+export function validateSegmentReport(input: unknown): Result<SegmentReport> {
+  try {
+    if (!isObj(input)) return { ok: false, error: 'segment_report must be an object' };
+    const o = input;
+    if (o.type !== 'segment_report') return { ok: false, error: 'segment_report: wrong type' };
+    if (!isId(o.runId)) return { ok: false, error: 'segment_report: invalid field "runId"' };
+    if (!isInt(o.epoch, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER))
+      return { ok: false, error: 'segment_report: invalid field "epoch"' };
+    if (!isId(o.datasetId))
+      return { ok: false, error: 'segment_report: invalid field "datasetId"' };
+    if (!isInt(o.seq, 0, MAX_SEGMENT_SEQ))
+      return { ok: false, error: 'segment_report: invalid field "seq"' };
+    if (!checkUploadKey(o.key)) return { ok: false, error: 'segment_report: invalid field "key"' };
+    if (!isInt(o.itemCount, 1, Number.MAX_SAFE_INTEGER))
+      return { ok: false, error: 'segment_report: invalid field "itemCount"' };
+    if (!isInt(o.bytes, 1, MAX_SEGMENT_BYTES))
+      return { ok: false, error: 'segment_report: invalid field "bytes"' };
+    if (!Array.isArray(o.blocks) || o.blocks.length === 0)
+      return { ok: false, error: 'segment_report: invalid field "blocks"' };
+    if (o.blocks.length > MAX_REPORT_BLOCKS)
+      return { ok: false, error: `segment_report: more than ${MAX_REPORT_BLOCKS} blocks` };
+    const blocks: SegmentBlock[] = [];
+    let at = 0;
+    let items = 0;
+    for (const raw of o.blocks as unknown[]) {
+      if (!isObj(raw)) return { ok: false, error: 'segment_report: invalid block' };
+      const { offset, compressedLength, uncompressedLength, firstItem, itemCount } = raw;
+      if (
+        !isInt(offset, 0, Number.MAX_SAFE_INTEGER) ||
+        !isInt(compressedLength, 1, Number.MAX_SAFE_INTEGER) ||
+        !isInt(uncompressedLength, 1, Number.MAX_SAFE_INTEGER) ||
+        !isInt(firstItem, 0, Number.MAX_SAFE_INTEGER) ||
+        !isInt(itemCount, 1, Number.MAX_SAFE_INTEGER)
+      )
+        return { ok: false, error: 'segment_report: invalid block' };
+      if (offset !== at)
+        return { ok: false, error: 'segment_report: block offsets are not contiguous' };
+      if (firstItem !== items)
+        return { ok: false, error: 'segment_report: block firstItem values are not contiguous' };
+      at += compressedLength;
+      items += itemCount;
+      if (!Number.isSafeInteger(at) || !Number.isSafeInteger(items))
+        return { ok: false, error: 'segment_report: invalid block' };
+      blocks.push({ offset, compressedLength, uncompressedLength, firstItem, itemCount });
+    }
+    if (items !== o.itemCount)
+      return { ok: false, error: 'segment_report: itemCount does not equal the sum of the blocks' };
+    if (at > o.bytes)
+      return { ok: false, error: 'segment_report: blocks are larger than the segment' };
+    return {
+      ok: true,
+      value: {
+        type: 'segment_report',
+        runId: o.runId,
+        epoch: o.epoch,
+        datasetId: o.datasetId,
+        seq: o.seq,
+        key: o.key as string,
+        itemCount: o.itemCount,
+        bytes: o.bytes,
+        blocks,
+      },
+    };
+  } catch {
+    return { ok: false, error: 'segment_report: unreadable' };
+  }
+}
+
+// ---- host to runner: segment_reported ----
+
+export interface SegmentReported {
+  type: 'segment_reported';
+  runId: string;
+  epoch: number;
+  seq: number;
+  key: string;
+  firstItem: number;
+  itemCount: number;
+  /** False when the host already knew this key (a re-report). */
+  created: boolean;
+}
+
+export function parseSegmentReported(input: unknown): Result<SegmentReported> {
+  try {
+    if (!isObj(input)) return { ok: false, error: 'segment_reported must be an object' };
+    const o = input;
+    if (o.type !== 'segment_reported') return { ok: false, error: 'segment_reported: wrong type' };
+    if (!isId(o.runId)) return { ok: false, error: 'segment_reported: invalid field "runId"' };
+    if (!isInt(o.epoch, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER))
+      return { ok: false, error: 'segment_reported: invalid field "epoch"' };
+    if (!isInt(o.seq, 0, MAX_SEGMENT_SEQ))
+      return { ok: false, error: 'segment_reported: invalid field "seq"' };
+    if (!checkUploadKey(o.key))
+      return { ok: false, error: 'segment_reported: invalid field "key"' };
+    if (!isInt(o.firstItem, 0, Number.MAX_SAFE_INTEGER))
+      return { ok: false, error: 'segment_reported: invalid field "firstItem"' };
+    if (!isInt(o.itemCount, 1, Number.MAX_SAFE_INTEGER))
+      return { ok: false, error: 'segment_reported: invalid field "itemCount"' };
+    if (typeof o.created !== 'boolean')
+      return { ok: false, error: 'segment_reported: invalid field "created"' };
+    return {
+      ok: true,
+      value: {
+        type: 'segment_reported',
+        runId: o.runId,
+        epoch: o.epoch,
+        seq: o.seq,
+        key: o.key as string,
+        firstItem: o.firstItem,
+        itemCount: o.itemCount,
+        created: o.created,
+      },
+    };
+  } catch {
+    return { ok: false, error: 'segment_reported: unreadable' };
+  }
+}
+
+// ---- host to runner: refusals ----
+
+export const UPLOAD_ERROR_CODES = [
+  'invalid_message',
+  'stale_seq',
+  'not_lease_holder',
+  'wrong_dataset',
+  'frozen',
+  'read_only',
+  'segment_exists',
+  'too_many_uploads',
+  'storage_limit',
+  'storage_unavailable',
+  'grant_expired',
+  'segment_conflict',
+] as const;
+export type UploadErrorCode = (typeof UPLOAD_ERROR_CODES)[number];
+
+export interface UploadError {
+  type: 'error';
+  code: string;
+  runId: string | null;
+  seq: number;
+}
+
+/**
+ * An `error` frame that answers an upload or a report: it names a `seq`. Anything else (a log error carries no `seq`,
+ * `seq: null`) is not ours and gives null. `code` is kept as sent, so an unknown code still classifies (as permanent).
+ */
+export function parseUploadError(input: unknown): UploadError | null {
+  try {
+    if (!isObj(input) || input.type !== 'error') return null;
+    if (typeof input.code !== 'string' || input.code.length === 0 || input.code.length > 64)
+      return null;
+    if (!isInt(input.seq, 0, MAX_SEGMENT_SEQ)) return null;
+    const runId = input.runId;
+    if (runId !== null && !isId(runId)) return null;
+    return { type: 'error', code: input.code, runId, seq: input.seq };
+  } catch {
+    return null;
+  }
+}
+
+export type UploadErrorClass = 'bump' | 'retry_later' | 'lease_lost' | 'permanent';
+
+/**
+ * What a runner does with a refusal. `bump`: upload again under a new `seq`. `retry_later`: back off, then retry
+ * under a fresh `seq`. `lease_lost`: stop, the run is no longer ours. `permanent`: give up on this segment.
+ */
+export function classifyUploadError(code: string): UploadErrorClass {
+  switch (code) {
+    case 'stale_seq':
+    case 'segment_exists':
+    case 'grant_expired':
+      return 'bump';
+    case 'too_many_uploads':
+    case 'storage_unavailable':
+    case 'read_only':
+    case 'frozen':
+      return 'retry_later';
+    case 'not_lease_holder':
+      return 'lease_lost';
+    default:
+      return 'permanent';
+  }
+}
