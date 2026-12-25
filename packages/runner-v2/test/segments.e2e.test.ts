@@ -1,0 +1,489 @@
+/** Dataset segments through the run manager: the shim takes the Actor's pushes, the uploader sends them to the host. */
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtemp, readdir, rm as rmDir } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ApifyClient } from 'apify-client';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { loadConfig } from '../src/config.js';
+import type { Identity } from '../src/identity.js';
+import type { JobSpec } from '../src/jobSpec.js';
+import { LABEL_DATASET, LABEL_SEGMENTS, RunManager } from '../src/runManager.js';
+import { ApiShim, type ShimOptions } from '../src/shim/server.js';
+import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
+import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
+import { FakeDocker } from './fakeDocker.js';
+import { newSigner, seal } from './seal.js';
+
+const DIGEST = `sha256:${'a'.repeat(64)}`;
+const DIGEST2 = `sha256:${'b'.repeat(64)}`;
+const signer = newSigner();
+const enc = generateKeyPairSync('x25519').privateKey;
+const id: Identity = {
+  apiUrl: 'http://api',
+  workspaceId: 'ws1',
+  runnerId: 'r1',
+  signingKey: generateKeyPairSync('ed25519').privateKey,
+  encryptionKey: enc,
+  jobSpecSigningKey: signer.publicKey,
+  enrolledAt: new Date().toISOString(),
+};
+const VOL = 'ccrun-run1-1-data';
+const spec = (over: Partial<JobSpec> = {}): JobSpec => ({
+  v: 1,
+  runId: 'run1',
+  epoch: 1,
+  workspaceId: 'ws1',
+  runnerId: 'r1',
+  issuedAt: new Date().toISOString(),
+  expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  image: { ref: 'ghcr.io/acme/actor', digest: DIGEST, source: 'registry' },
+  container: {
+    image: `ghcr.io/acme/actor@${DIGEST}`,
+    networkMode: 'bridge',
+    mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+  },
+  memoryMb: 512,
+  timeoutSecs: null,
+  env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' },
+  input: null,
+  storageMode: 'x',
+  ...over,
+});
+const offer = (s: JobSpec) => ({
+  type: 'offer',
+  runId: s.runId,
+  epoch: s.epoch,
+  leaseTtlMs: 180_000,
+  jobSpec: seal(s, signer, enc, { runId: s.runId, epoch: s.epoch }),
+});
+const metamorph = (s: JobSpec, n = 1) => ({
+  type: 'metamorph',
+  runId: 'run1',
+  epoch: 1,
+  n,
+  jobSpec: seal(s, signer, enc, { runId: 'run1', epoch: 1, metamorph: n }),
+});
+const until = async (f: () => boolean, ms = 4000) => {
+  const end = Date.now() + ms;
+  while (!f()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 2));
+  }
+};
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ── the rig ──
+
+interface Opts {
+  shim?: boolean;
+  feature?: boolean;
+  drainMs?: number;
+  dataDir?: string;
+  answerTimeoutMs?: number;
+}
+interface Rig {
+  docker: FakeDocker;
+  host: FakeUploadHost;
+  dataDir: string;
+  /** What this process sent, in order, as short event names (plus the raw frames in `sent`). */
+  events: string[];
+  sent: Array<Record<string, unknown>>;
+  logs: string[];
+  /** Everything the plain upload route of the fake API received (forward mode). */
+  posts: string[];
+  shims: ApiShim[];
+  link: { connected: boolean; feature: boolean };
+  /** Delay for the next `segment_reported` answers, in ms. */
+  reportDelay: { ms: number };
+  rm: RunManager;
+  make(o?: Opts): RunManager;
+  client(): ApifyClient;
+  start(s?: JobSpec): Promise<void>;
+  statuses(): unknown[];
+}
+
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const c of cleanup.splice(0).reverse()) await c().catch(() => {});
+});
+
+async function fakeApi(posts: string[]): Promise<string> {
+  const server: Server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      posts.push(`${req.method} ${req.url}`);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ data: {} }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  });
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+async function rig(o: Opts = {}): Promise<Rig> {
+  const host = await startFakeUploadHost(() => Date.now());
+  cleanup.push(() => host.close());
+  const dataDir = o.dataDir ?? (await mkdtemp(join(tmpdir(), 'seg-e2e-')));
+  if (!o.dataDir) cleanup.push(() => rmDir(dataDir, { recursive: true, force: true }));
+  const posts: string[] = [];
+  const apiUrl = await fakeApi(posts);
+  const docker = new FakeDocker();
+  docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref], repoTags: [] });
+  const r = {
+    docker,
+    host,
+    dataDir,
+    events: [] as string[],
+    sent: [] as Array<Record<string, unknown>>,
+    logs: [] as string[],
+    posts,
+    shims: [] as ApiShim[],
+    link: { connected: true, feature: o.feature ?? true },
+    reportDelay: { ms: 0 },
+  } as unknown as Rig;
+  const current: { rm: RunManager | null } = { rm: null };
+  host.reply = (m) => {
+    const deliver = () => {
+      r.events.push(`recv ${String(m.type)}`);
+      current.rm?.onUploadFrame(m);
+    };
+    if (m.type === 'segment_reported' && r.reportDelay.ms > 0)
+      setTimeout(deliver, r.reportDelay.ms);
+    else deliver();
+  };
+  const cfgFor = (x: Opts) =>
+    loadConfig({
+      RUNNER_API_URL: apiUrl,
+      RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*',
+      RUNNER_MEMORY_MB: '1024',
+      RUNNER_SLOTS: '2',
+      RUNNER_DATA_DIR: dataDir,
+      ...(x.shim === false ? {} : { RUNNER_API_SHIM: '1' }),
+      ...(x.shim === false ? { RUNNER_API_SHIM: '0' } : {}),
+    });
+  r.make = (x: Opts = o) => {
+    const gw = (g: GatewayOptions) => new ProxyGateway({ ...g, host: '127.0.0.1' });
+    const rm = new RunManager(
+      cfgFor(x),
+      id,
+      docker,
+      (m) => {
+        r.sent.push(m);
+        if (m.type === 'run_status') r.events.push(`run_status ${String(m.status)}`);
+        if (m.type === 'segment_upload' || m.type === 'segment_report') {
+          r.events.push(`send ${String(m.type)}`);
+          host.handle(m);
+        }
+      },
+      {
+        log: (m) => r.logs.push(m),
+        timing: {
+          secondMs: 20,
+          logFlushMs: 10,
+          ackTimeoutMs: 300,
+          backpressureMs: 30,
+          ...(x.drainMs ? { uploadDrainMs: x.drainMs } : {}),
+        },
+        fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+        proxyGateway: gw,
+        apiShim: (so: ShimOptions) => {
+          const s = new ApiShim({ ...so, host: '127.0.0.1' });
+          r.shims.push(s);
+          cleanup.push(() => s.close());
+          return s;
+        },
+        inContainer: () => false,
+        segmentTesting: {
+          allowLoopbackHttp: true,
+          answerTimeoutMs: x.answerTimeoutMs ?? 30_000,
+          putTimeoutMs: 5_000,
+        },
+      }
+    );
+    rm.setLink({
+      connected: () => r.link.connected,
+      congested: () => false,
+      canSend: (f) => r.link.feature && f === 'segment_upload',
+    });
+    current.rm = rm;
+    r.rm = rm;
+    return rm;
+  };
+  r.rm = r.make(o);
+  r.client = () => {
+    const s = r.shims[r.shims.length - 1];
+    s.setAllowedClients(['127.0.0.1']);
+    return new ApifyClient({
+      baseUrl: `http://127.0.0.1:${s.address?.port}`,
+      token: 'tok',
+      maxRetries: 0,
+      timeoutSecs: 20,
+    });
+  };
+  r.statuses = () => r.sent.filter((m) => m.type === 'run_status').map((m) => m.status);
+  r.start = async (s = spec()) => {
+    r.rm.onOffer(offer(s));
+    await until(() => r.statuses().includes('RUNNING'));
+    r.rm.onAck(s.runId, 1);
+    await until(() => docker.calls.some((c) => c.startsWith('startContainer')));
+    if (r.shims.length) await until(() => r.shims[r.shims.length - 1].address !== null);
+  };
+  cleanup.push(async () => r.rm.dispose());
+  return r;
+}
+
+const uploads = (r: Rig) => r.sent.filter((m) => m.type === 'segment_upload');
+const reports = (r: Rig) => r.sent.filter((m) => m.type === 'segment_report');
+const lastStatus = (r: Rig) => r.sent.filter((m) => m.type === 'run_status').at(-1);
+const seqs = (r: Rig) => uploads(r).map((f) => f.seq as number);
+/** The seqs of this run count on from a start of the file's choosing: assert that each is the last plus one. */
+const consecutive = (a: number[]) => a.every((v, i) => i === 0 || v === a[i - 1] + 1);
+const item = (n: number) => [{ n }];
+
+beforeEach(() => {});
+
+describe('segment mode through the run manager', () => {
+  // Must pass 1
+  it('3 pushes then exit 0: upload and report per push, then SUCCEEDED after the third receipt', async () => {
+    const r = await rig();
+    await r.start();
+    const labels = r.docker.containers.get(r.docker.first)?.req.labels ?? {};
+    expect(labels[LABEL_SEGMENTS]).toBe('1');
+    expect(labels[LABEL_DATASET]).toBe('ds1');
+    const c = r.client();
+    for (let i = 0; i < 3; i++) await c.dataset('ds1').pushItems(item(i));
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().includes('SUCCEEDED'));
+    expect(r.events.filter((e) => !e.startsWith('recv segment_upload_url'))).toEqual([
+      'run_status RUNNING',
+      ...Array.from({ length: 3 }, () => [
+        'send segment_upload',
+        'send segment_report',
+        'recv segment_reported',
+      ]).flat(),
+      'run_status SUCCEEDED',
+    ]);
+    expect(r.sent[0]).toMatchObject({ type: 'accept' });
+    expect(seqs(r)).toHaveLength(3);
+    expect(consecutive(seqs(r))).toBe(true);
+    expect(r.host.stored.size).toBe(3);
+  });
+
+  // Must pass 2
+  it('a host that answers a report 2 s late still gets its receipt before the terminal status', async () => {
+    const r = await rig();
+    await r.start();
+    r.reportDelay.ms = 2000;
+    const c = r.client();
+    const push = c.dataset('ds1').pushItems(item(1));
+    await until(() => reports(r).length === 1);
+    r.docker.finish(r.docker.first, 0);
+    await pause(100);
+    expect(r.statuses()).not.toContain('SUCCEEDED');
+    await push;
+    await until(() => r.statuses().includes('SUCCEEDED'), 6000);
+    const recv = r.events.indexOf('recv segment_reported');
+    expect(recv).toBeGreaterThan(-1);
+    expect(r.events.indexOf('run_status SUCCEEDED')).toBeGreaterThan(recv);
+  }, 15_000);
+
+  // Must pass 3
+  it('feature absent: no segment frames, the push goes to the API route', async () => {
+    const r = await rig({ feature: false });
+    await r.start();
+    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBeUndefined();
+    await r.client().dataset('ds1').pushItems(item(1));
+    expect(r.posts.some((p) => p.startsWith('POST /v2/datasets/ds1/items'))).toBe(true);
+    expect(r.sent.some((m) => String(m.type).startsWith('segment'))).toBe(false);
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().includes('SUCCEEDED'));
+  });
+
+  // Must pass 4
+  it('RUNNER_API_SHIM unset: no shim and no segment mode even with the feature listed', async () => {
+    const r = await rig({ shim: false });
+    await r.start();
+    expect(r.shims).toHaveLength(0);
+    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBeUndefined();
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().includes('SUCCEEDED'));
+    expect(r.sent.some((m) => String(m.type).startsWith('segment'))).toBe(false);
+  });
+
+  it('a dataset id that is not plain letters and digits keeps the run in forward mode', async () => {
+    const r = await rig();
+    await r.start(spec({ env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'a/b' } }));
+    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBeUndefined();
+  });
+
+  // Must pass 5
+  it('a runner restart after 2 reported pushes: the third push continues the seq, no stale_seq', async () => {
+    const r = await rig();
+    await r.start();
+    const c = r.client();
+    await c.dataset('ds1').pushItems(item(1));
+    await c.dataset('ds1').pushItems(item(2));
+    expect(r.host.mark).toBe(seqs(r)[1]);
+    r.rm.dispose();
+    await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    expect(await readdir(join(r.dataDir, 'uploads'))).toHaveLength(1);
+    await r.client().dataset('ds1').pushItems(item(3));
+    expect(seqs(r)).toHaveLength(3);
+    expect(consecutive(seqs(r))).toBe(true);
+    expect(r.events.some((e) => e.includes('stale'))).toBe(false);
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().includes('SUCCEEDED'));
+    expect(r.logs.some((l) => l.includes('stale_seq'))).toBe(false);
+  });
+
+  // Must pass 6
+  it('a restart while a push is in flight: the retry gets a fresh seq above the granted one', async () => {
+    const r = await rig();
+    await r.start();
+    r.host.dropAnswers = 1; // the host grants seq 1 and the answer is lost
+    const inflight = r.client().dataset('ds1').pushItems(item(1));
+    inflight.catch(() => {});
+    await until(() => uploads(r).length === 1);
+    r.rm.dispose();
+    await expect(inflight).rejects.toBeTruthy();
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    await r.client().dataset('ds1').pushItems(item(1)); // the client's own retry
+    expect(seqs(r)).toHaveLength(2);
+    expect(seqs(r)[1]).toBeGreaterThan(seqs(r)[0]);
+    expect(r.logs.some((l) => l.includes('stale_seq'))).toBe(false);
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().includes('SUCCEEDED'));
+  });
+
+  // Must pass 7
+  it('lease_revoked during an upload: the container is removed, no status is sent, nothing more is uploaded', async () => {
+    const r = await rig();
+    await r.start();
+    r.host.dropAnswers = 1;
+    const inflight = r.client().dataset('ds1').pushItems(item(1));
+    inflight.catch(() => {});
+    await until(() => uploads(r).length === 1);
+    r.rm.onRevoked('run1', 1);
+    await until(() => r.docker.containers.size === 0);
+    await expect(inflight).rejects.toBeTruthy();
+    const before = r.sent.length;
+    await pause(150);
+    expect(r.sent.length).toBe(before);
+    expect(r.statuses()).toEqual(['RUNNING']);
+    expect(reports(r)).toHaveLength(0);
+  });
+
+  // Must pass 8
+  describe('the host refuses storage_limit on the last push', () => {
+    const run = async (exit: number) => {
+      const r = await rig();
+      await r.start();
+      const c = r.client();
+      await c.dataset('ds1').pushItems(item(1));
+      await c.dataset('ds1').pushItems(item(2));
+      r.host.storageLimit = true;
+      await expect(c.dataset('ds1').pushItems(item(3))).rejects.toBeTruthy();
+      r.docker.finish(r.docker.first, exit);
+      await until(() => r.statuses().some((s) => s === 'FAILED' || s === 'SUCCEEDED'));
+      return lastStatus(r);
+    };
+    it('the Actor exits 1: FAILED with the container message', async () => {
+      const s = await run(1);
+      expect(s).toMatchObject({ status: 'FAILED' });
+      expect(String(s?.statusMessage)).toBe('the container exited with code 1');
+    });
+    it('the Actor ignores the error and exits 0: FAILED, dataset items could not be stored', async () => {
+      const s = await run(0);
+      expect(s).toMatchObject({ status: 'FAILED' });
+      expect(String(s?.statusMessage)).toBe('dataset items could not be stored (storage_limit)');
+    });
+  });
+
+  // Must pass 9
+  it('the host never answers a report: after the drain time the run is FAILED with the message', async () => {
+    const r = await rig({ drainMs: 300 });
+    await r.start();
+    r.host.dropAnswers = 0;
+    const inflight = r.client().dataset('ds1').pushItems(item(1));
+    inflight.catch(() => {});
+    // answer the grant, drop the answer to the report
+    await until(() => r.events.includes('recv segment_upload_url'));
+    r.host.dropAnswers = 1;
+    await until(() => reports(r).length === 1);
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().some((s) => s === 'FAILED' || s === 'SUCCEEDED'), 6000);
+    expect(lastStatus(r)).toMatchObject({ status: 'FAILED' });
+    expect(String(lastStatus(r)?.statusMessage)).toContain('dataset items could not be stored');
+  });
+
+  // Must pass 10
+  it('a push after a metamorph continues the same seq sequence on the same epoch', async () => {
+    const r = await rig();
+    await r.start();
+    await r.client().dataset('ds1').pushItems(item(1));
+    r.rm.onMetamorph(
+      metamorph(
+        spec({
+          image: { ref: 'ghcr.io/acme/other', digest: DIGEST2, source: 'registry' },
+          container: {
+            image: `ghcr.io/acme/other@${DIGEST2}`,
+            networkMode: 'bridge',
+            mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+          },
+          metamorph: 1,
+        })
+      )
+    );
+    await until(() => r.sent.some((m) => m.type === 'runner.metamorphed'));
+    const labels = r.docker.containers.get(r.docker.first)?.req.labels ?? {};
+    expect(labels[LABEL_SEGMENTS]).toBe('1');
+    expect(r.shims).toHaveLength(1);
+    await r.client().dataset('ds1').pushItems(item(2));
+    expect(uploads(r).map((f) => f.epoch)).toEqual([1, 1]);
+    expect(consecutive(seqs(r))).toBe(true);
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().includes('SUCCEEDED'));
+  });
+
+  // Must pass 11
+  it('a recovered container without the segments label stays in forward mode though the host lists the feature', async () => {
+    const r = await rig({ feature: false });
+    await r.start();
+    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBeUndefined();
+    r.rm.dispose();
+    r.link.feature = true;
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    await r.client().dataset('ds1').pushItems(item(1));
+    expect(r.posts.some((p) => p.startsWith('POST /v2/datasets/ds1/items'))).toBe(true);
+    expect(r.sent.some((m) => String(m.type).startsWith('segment'))).toBe(false);
+  });
+
+  // Must pass 12
+  it('upload errors reach the log as a code only: no URL, key or header value', async () => {
+    const r = await rig();
+    await r.start();
+    r.host.refuseNext.push('invalid_grant');
+    await expect(r.client().dataset('ds1').pushItems(item(1))).rejects.toBeTruthy();
+    const text = r.logs.join('\n');
+    expect(text).not.toContain(r.host.url);
+    expect(text).not.toContain('127.0.0.1');
+    expect(text).not.toContain('/put/');
+    expect(text).not.toContain('ws1/datasets');
+    expect(text).not.toContain('content-length');
+    expect(text).toContain('invalid_grant');
+  });
+});

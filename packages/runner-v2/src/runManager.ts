@@ -566,6 +566,8 @@ export class RunManager {
       if (run.logTimer) clearTimeout(run.logTimer);
       // the process is ending: a container left running gets its shim back from the next process (`recover`)
       if (run.shim) void run.shim.shim.close().catch(() => {});
+      // its seq file stays: the next process continues from it
+      this.closeSegments(run);
     }
   }
 
@@ -879,7 +881,9 @@ export class RunManager {
           const c = classifyPullError(e);
           this.reportPull(runId, epoch, vetted.image, null, c.outcome, c.detail);
           // the daemon's text stays in the runner's log; the host gets the fixed classification
-          this.log(`run ${runId}: image pull failed: ${e instanceof Error ? e.message : String(e)}`);
+          this.log(
+            `run ${runId}: image pull failed: ${e instanceof Error ? e.message : String(e)}`
+          );
           if (await gone()) return;
           return await fail(`could not pull the image: ${c.detail}`);
         }
@@ -1648,7 +1652,8 @@ export class RunManager {
     try {
       // a ref or registry over the protocol's caps is skipped, never cut (a cut ref is a different image)
       const registry = registryHostOf(ref);
-      if (ref.length > MAX_REPORT_REF_LENGTH || registry.length > MAX_REPORT_REGISTRY_LENGTH) return;
+      if (ref.length > MAX_REPORT_REF_LENGTH || registry.length > MAX_REPORT_REGISTRY_LENGTH)
+        return;
       const frame = {
         type: 'pull_report',
         runId,
@@ -1677,9 +1682,7 @@ export class RunManager {
 
   /** Labels that carry the run's segment mode over to its next container (metamorph, reboot) and a restarted runner. */
   private segmentLabels(run: Run): Record<string, string> {
-    return run.segments
-      ? { [LABEL_SEGMENTS]: '1', [LABEL_DATASET]: run.segments.datasetId }
-      : {};
+    return run.segments ? { [LABEL_SEGMENTS]: '1', [LABEL_DATASET]: run.segments.datasetId } : {};
   }
 
   private makeSegments(run: Run, datasetId: string, token: string): ShimInterceptor {
