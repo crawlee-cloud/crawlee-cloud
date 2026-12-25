@@ -38,7 +38,8 @@ export const MAX_QUEUED = 32;
 /** Bytes of bodies held at once by the whole process, waiting for their turn or being sent. */
 export const MAX_HELD_BYTES = 64 * 1024 * 1024;
 /** Of those, what one run's pushes may hold: one run cannot starve the others. */
-export const MAX_HELD_PER_RUN = 18 * 1024 * 1024;
+// Two full 9 MiB pushes per run, plus the per-chunk overhead they are charged.
+export const MAX_HELD_PER_RUN = 20 * 1024 * 1024;
 /** How long a push waits for the host connection to be usable again (within its deadline). */
 export const FEATURE_WAIT_MS = 30_000;
 /** From a push's arrival: its wait in the queue and for the connection. */
@@ -191,7 +192,11 @@ const TRY_AGAIN = new Set(['gave_up', 'put_failed', 'bad_body', 'length_required
 
 const digest = (v: string) => createHash('sha256').update(v).digest();
 
-/** The credential a request carries: its bearer token, else `?token=`. */
+/**
+ * The credential a request carries: its bearer token, else `?token=`. Deliberately a little more lenient than the
+ * APIs (any-case scheme, query beside a non-Bearer header): it only decides whether a push is the run's own, and the
+ * caller must hold that run's token either way.
+ */
 function requestToken(headers: ShimRequest['headers'], query: string): string | undefined {
   const auth = (headers.authorization ?? '').trim();
   if (auth) {
