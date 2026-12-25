@@ -27,11 +27,17 @@ export class ModeStore {
   async write(datasetId: string): Promise<void> {
     const tmp = `${this.file}.tmp`;
     const dir = path.dirname(this.file);
-    await this.ops.mkdir(dir);
-    await this.ops.writeFile(tmp, JSON.stringify({ datasetId }));
-    await this.ops.fsync(tmp);
-    await this.ops.rename(tmp, this.file);
-    await this.ops.fsyncDir(dir);
+    try {
+      await this.ops.mkdir(dir);
+      await this.ops.writeFile(tmp, JSON.stringify({ datasetId }));
+      await this.ops.fsync(tmp);
+      await this.ops.rename(tmp, this.file);
+      await this.ops.fsyncDir(dir);
+    } catch (e) {
+      // a record that may not be durable must not stand: the run goes to the API, so no record may say otherwise
+      await this.remove().catch(() => {});
+      throw e;
+    }
   }
 
   async read(): Promise<ModeRead> {

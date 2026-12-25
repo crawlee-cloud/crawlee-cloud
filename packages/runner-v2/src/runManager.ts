@@ -1409,10 +1409,12 @@ export class RunManager {
       return refuse('spec_shim_changed');
     // the run's dataset mode is fixed for the epoch: another token or default dataset would put its pushes elsewhere
     if (
-      run.segments &&
       !noNet &&
-      (spec.env.APIFY_TOKEN !== run.segments.token ||
-        spec.env.APIFY_DEFAULT_DATASET_ID !== run.segments.datasetId)
+      // a run blocked at restore (the label without a matching record) has no mode to compare with: it stays as it is
+      ((run.segmentFiles && !run.segments) ||
+        (run.segments &&
+          (spec.env.APIFY_TOKEN !== run.segments.token ||
+            spec.env.APIFY_DEFAULT_DATASET_ID !== run.segments.datasetId)))
     )
       return refuse('spec_segments_changed');
     if (
@@ -1805,10 +1807,16 @@ export class RunManager {
     if (c.labels[LABEL_SEGMENTS] !== '1') return [];
     const dataset = c.labels[LABEL_DATASET];
     const token = c.env?.APIFY_TOKEN;
-    if (!token) return [];
-    const mode = await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).read();
-    if (mode.kind === 'found' && dataset && SEGMENT_ID.test(dataset) && mode.datasetId === dataset)
-      return [this.makeSegments(run, dataset, token)];
+    if (token) {
+      const mode = await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).read();
+      if (
+        mode.kind === 'found' &&
+        dataset &&
+        SEGMENT_ID.test(dataset) &&
+        mode.datasetId === dataset
+      )
+        return [this.makeSegments(run, dataset, token)];
+    }
     this.log(
       `run ${run.runId}: the container says its dataset goes to the host, but the runner has no matching record; its dataset pushes are refused`
     );
@@ -1816,7 +1824,7 @@ export class RunManager {
     if (!own) return [];
     const blocked = new DatasetPushInterceptor({
       datasetId: own,
-      token,
+      token: token ?? '',
       uploader: { upload: () => Promise.resolve({ ok: false, code: 'closed' }) },
       canSend: () => false,
     });

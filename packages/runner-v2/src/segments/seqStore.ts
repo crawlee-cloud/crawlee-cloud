@@ -103,6 +103,20 @@ export class SeqStore {
     await this.load();
     const seq = this.last === null ? Math.floor(this.now() / 1000) : this.last + this.step;
     if (seq > MAX_SEGMENT_SEQ) throw new SeqExhausted('seq space exhausted');
+    if (this.removed) throw new Error('seq store removed');
+    const write = this.writeAhead(seq);
+    this.inflight = write.catch(() => {});
+    await write;
+    this.last = seq;
+    if (this.doubleNext) this.step = Math.min(this.step * 2, 2 ** 34);
+    this.doubleNext = false;
+    return seq;
+  }
+
+  private removed = false;
+  private inflight: Promise<void> = Promise.resolve();
+
+  private async writeAhead(seq: number): Promise<void> {
     // write-ahead: the new value is on disk, file and directory entry, before the caller sends it
     const tmp = `${this.file}.tmp`;
     const dir = path.dirname(this.file);
@@ -111,10 +125,6 @@ export class SeqStore {
     await this.ops.fsync(tmp);
     await this.ops.rename(tmp, this.file);
     await this.ops.fsyncDir(dir);
-    this.last = seq;
-    if (this.doubleNext) this.step = Math.min(this.step * 2, 2 ** 34);
-    this.doubleNext = false;
-    return seq;
   }
 
   /** A `stale_seq` came back: the next step is twice as long. */
@@ -130,6 +140,9 @@ export class SeqStore {
 
   /** The run is forgotten. */
   async remove(): Promise<void> {
+    // a write-ahead still in flight finishes first, so its rename cannot bring the file back; later ones are refused
+    this.removed = true;
+    await this.inflight;
     await this.ops.rm(this.file);
     await this.ops.rm(`${this.file}.tmp`);
   }

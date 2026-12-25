@@ -713,4 +713,63 @@ describe('segment mode: fix round 1', () => {
     }
     expect([...r.host.stored.keys()].filter((k) => k.includes('/run2/'))).toHaveLength(3);
   });
+
+  it('a blocked restored run: a metamorph to another dataset is refused, its pushes never forward', async () => {
+    const r = await rig();
+    await r.start();
+    r.rm.dispose();
+    await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
+    await rmDir(modeFile(r));
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    r.rm.onMetamorph(
+      metamorph(
+        spec({
+          env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds2' },
+          image: { ref: 'ghcr.io/acme/other', digest: DIGEST2, source: 'registry' },
+          container: {
+            image: `ghcr.io/acme/other@${DIGEST2}`,
+            networkMode: 'bridge',
+            mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+          },
+          metamorph: 1,
+        })
+      )
+    );
+    await until(() => r.statuses().includes('FAILED'));
+    expect(String(lastStatus(r)?.statusMessage)).toMatch(/spec_segments_changed/);
+    expect(forwarded(r)).toEqual([]);
+  });
+
+  it('a container labelled segments=1 with no token still gets a closed interceptor and a log line', async () => {
+    const r = await rig();
+    await r.start();
+    r.rm.dispose();
+    await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
+    const c = r.docker.containers.get(r.docker.first);
+    if (c?.req.env) delete c.req.env.APIFY_TOKEN;
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    expect(r.logs.join('\n')).toContain('no matching record');
+    expect(uploads(r)).toHaveLength(0);
+    expect(forwarded(r)).toEqual([]);
+  });
+
+  it('a forward-mode run whose image labels say segments=1 stays forward after a restart', async () => {
+    const r = await rig({ feature: false });
+    await r.start();
+    const c = r.docker.containers.get(r.docker.first);
+    // the daemon merges the image's labels under the run's own: the run's '0' wins, the dataset label is the image's
+    expect(c?.req.labels[LABEL_SEGMENTS]).toBe('0');
+    if (c) c.req.labels[LABEL_DATASET] = 'ds1';
+    r.rm.dispose();
+    r.link.feature = true;
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    await r.client().dataset('ds1').pushItems(item(1));
+    expect(forwarded(r).length).toBeGreaterThan(0);
+    expect(r.sent.some((m) => String(m.type).startsWith('segment'))).toBe(false);
+  });
 });
