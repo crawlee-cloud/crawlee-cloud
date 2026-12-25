@@ -197,6 +197,7 @@ const TRY_AGAIN = new Set([
 ]);
 
 /** The "last run" forms of the push route: they name no run, so the host decides what they mean. */
+const DATASET_PUSH_PATH = /^\/v2\/datasets\/([^/]+)\/items$/;
 const LAST_RUN_PATH = /^\/v2\/(?:acts|actor-tasks)\/[^/]+\/runs\/last\/dataset\/items$/;
 
 const digest = (v: string) => createHash('sha256').update(v).digest();
@@ -269,6 +270,16 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     for (const wake of [...this.sleepers]) wake();
   }
 
+  /** `/v2/datasets/<name>~<id>/items` and `<name>%2F<id>/items` reach dataset `<id>` through the API. */
+  private namedOwn(decoded: string): boolean {
+    const m = DATASET_PUSH_PATH.exec(decoded);
+    if (!m) return false;
+    const seg = m[1]!;
+    const at = Math.max(seg.lastIndexOf('~'), seg.toLowerCase().lastIndexOf('%2f'));
+    if (at < 0) return false;
+    return seg.slice(at + (seg[at] === '~' ? 1 : 3)) === this.o.datasetId;
+  }
+
   private ownRequest(req: ShimRequest, query: string): boolean {
     const t = requestToken(req.headers, query);
     return t !== undefined && timingSafeEqual(digest(t), this.tokenDigest);
@@ -279,7 +290,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     const q = req.url.indexOf('?');
     const path = q < 0 ? req.url : req.url.slice(0, q);
     const decoded = unescapeUnreserved(path);
-    const own = decoded === this.want || decoded === this.wantRun;
+    const own = decoded === this.want || decoded === this.wantRun || this.namedOwn(decoded);
     const last = LAST_RUN_PATH.test(decoded);
     if (!own && !last) return undefined;
     const raw = req.body as IncomingMessage;
@@ -290,7 +301,10 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) return undefined;
     if (last) {
       this.drop(raw);
-      return unavailable(30, 'the latest run of an Actor cannot be pushed to here; use the run or dataset id');
+      return unavailable(
+        30,
+        'the latest run of an Actor cannot be pushed to here; use the run or dataset id'
+      );
     }
     // a closed run's push is never forwarded: the API and segment paths must not interleave
     if (this.closed) {

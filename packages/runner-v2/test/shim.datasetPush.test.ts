@@ -976,3 +976,58 @@ describe('dataset push: the other push routes of a run', () => {
     expect((await post(r, '[{"a":1}]', {}, 'other')).status).toBe(200);
   });
 });
+
+describe('dataset push: the user~id and user%2Fid forms', () => {
+  const own = [`someone~${DS}`, `a~b~${DS}`];
+  // the shim refuses an encoded slash in a dataset id before any interceptor: it never reaches the API
+  const slash = [`someone%2F${DS}`, `someone%2f${DS}`];
+
+  it('with the run token they are taken as segments, never forwarded', async () => {
+    for (const name of own) {
+      const r = await rig();
+      const res = await post(r, '[{"a":1}]', {}, name);
+      expect(res.status, name).toBe(201);
+      expect(posts(r), name).toEqual([]);
+      expect(reports(r).length, name).toBe(1);
+    }
+  });
+
+  it('another token forwards unchanged', async () => {
+    for (const name of own) {
+      const r = await rig();
+      const res = await post(r, '[{"a":1}]', { authorization: 'Bearer other' }, name);
+      expect(res.status, name).toBe(200);
+      expect(posts(r).length, name).toBe(1);
+      expect(reports(r), name).toEqual([]);
+    }
+  });
+
+  it('another dataset forwards unchanged, also with the run token', async () => {
+    for (const name of [`someone~${DS}x`, `${DS}~other`, 'someone~', `${DS}`.slice(1)]) {
+      const r = await rig();
+      await post(r, '[{"a":1}]', {}, name);
+      expect(posts(r).length, name).toBe(1);
+      expect(reports(r), name).toEqual([]);
+    }
+  });
+
+  it('an encoded slash is refused 400 and never forwarded or taken', async () => {
+    for (const name of slash) {
+      const r = await rig();
+      expect((await post(r, '[{"a":1}]', {}, name)).status, name).toBe(400);
+      expect(posts(r), name).toEqual([]);
+      expect(reports(r), name).toEqual([]);
+    }
+  });
+
+  it('blockAll answers them 503 whatever the token', async () => {
+    for (const name of own) {
+      const r = await rig({ push: { blockAll: true } });
+      for (const h of [{}, { authorization: 'Bearer other' }]) {
+        const res = await post(r, '[{"a":1}]', h, name);
+        expect(res.status, name).toBe(503);
+      }
+      expect(posts(r), name).toEqual([]);
+    }
+  });
+});
