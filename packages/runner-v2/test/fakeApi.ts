@@ -201,6 +201,13 @@ export interface FakeUploadHost {
   /** Refuse the next frame with this code instead. */
   refuseNext: string[];
   putOverrides: PutOverride[];
+  /** Keep every PUT open until this resolves. */
+  holdPut: Promise<void> | null;
+  /** PUTs whose body arrived / PUTs the client gave up on before an answer. */
+  putStarted: number;
+  putAborted: number;
+  /** Count the stale-seq mark per run (two runs on one dataset) instead of once for the whole host. */
+  perRunMarks: boolean;
   /** Keys that already exist (reported, compacted or granted): a request for one is refused `segment_exists`. */
   existingKeys: Set<string>;
   workspaceId: string;
@@ -216,6 +223,7 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
   const { createHash } = await import('node:crypto');
   const MAX_OPEN = 8;
   const REPORT_WINDOW = 600_000;
+  const marks = new Map<string, number>();
   const host: FakeUploadHost = {
     url: '',
     reply: () => {},
@@ -226,6 +234,10 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
     dropAnswers: 0,
     refuseNext: [],
     putOverrides: [],
+    holdPut: null,
+    putStarted: 0,
+    putAborted: 0,
+    perRunMarks: false,
     existingKeys: new Set(),
     workspaceId: 'ws1',
     hits: [],
@@ -252,7 +264,9 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
         if (f.datasetId !== host.datasetId) return err('wrong_dataset');
         if (host.storageLimit) return err('storage_limit');
         const seq = f.seq as number;
-        if (seq <= host.mark) return err('stale_seq');
+        const runKey = String(f.runId);
+        if (seq <= (host.perRunMarks ? (marks.get(runKey) ?? 0) : host.mark))
+          return err('stale_seq');
         const key = `${host.workspaceId}/datasets/${String(f.datasetId)}/${String(f.runId)}/${String(f.epoch)}/${seq}.jsonl.gz`;
         if (host.existingKeys.has(key)) return err('segment_exists');
         // a grant counts as open until its report window has closed (the URL's life plus ten minutes), not until the URL expires
@@ -261,6 +275,7 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
         ).length;
         if (open >= MAX_OPEN) return err('too_many_uploads');
         host.mark = seq;
+        marks.set(runKey, seq);
         const g: FakeGrant = {
           seq,
           key,
@@ -310,7 +325,12 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
     const seq = Number((req.url ?? '').split('/').pop());
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
-    req.on('end', () => {
+    req.on('end', async () => {
+      host.putStarted++;
+      res.on('close', () => {
+        if (!res.writableEnded) host.putAborted++;
+      });
+      if (host.holdPut) await host.holdPut;
       const hit: FakePutHit = { path: req.url ?? '', rawHeaders: req.rawHeaders, status: 0 };
       host.hits.push(hit);
       const o = host.putOverrides.shift();
