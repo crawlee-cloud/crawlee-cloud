@@ -58,11 +58,73 @@ export interface RunnerConfig {
    * apify-mode job spec may name, in place of proxy.apify.com:8000. Never set it on a production runner.
    */
   apifyProxyUpstream?: { hostname: string; port: number } | null;
+  /** The owner's own S3-compatible bucket, or null when none is configured. */
+  bucket: BucketConfig | null;
+}
+
+/** The runner's own bucket (`RUNNER_BUCKET_*`). Credentials come only from here and are never logged or sent. */
+export interface BucketConfig {
+  /** Origin only: scheme, host, optional port. */
+  endpoint: string;
+  bucket: string;
+  region: string;
+  pathStyle: boolean;
+  /** Null: the SDK's own credential chain (for example an instance role). */
+  credentials: { accessKeyId: string; secretAccessKey: string } | null;
 }
 
 export class ConfigError extends Error {}
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+function loadBucketConfig(env: NodeJS.ProcessEnv): BucketConfig | null {
+  const get = (k: string) => env[k]?.trim() || undefined;
+  const endpoint = get('RUNNER_BUCKET_ENDPOINT');
+  const name = get('RUNNER_BUCKET_NAME');
+  const keyId = get('RUNNER_BUCKET_ACCESS_KEY_ID');
+  const secret = get('RUNNER_BUCKET_SECRET_ACCESS_KEY');
+  if (!endpoint && !name && !keyId && !secret) return null;
+  // Messages name variables only, never a value.
+  if (!endpoint) throw new ConfigError('RUNNER_BUCKET_ENDPOINT is required when a bucket is set.');
+  if (!name) throw new ConfigError('RUNNER_BUCKET_NAME is required when a bucket is set.');
+  if (!!keyId !== !!secret)
+    throw new ConfigError(
+      `${keyId ? 'RUNNER_BUCKET_SECRET_ACCESS_KEY' : 'RUNNER_BUCKET_ACCESS_KEY_ID'} is missing: set both RUNNER_BUCKET_ACCESS_KEY_ID and RUNNER_BUCKET_SECRET_ACCESS_KEY, or neither.`
+    );
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new ConfigError('RUNNER_BUCKET_ENDPOINT is not a URL.');
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname)))
+    throw new ConfigError('RUNNER_BUCKET_ENDPOINT must use https.');
+  if (
+    (url.pathname !== '/' && url.pathname !== '') ||
+    url.search ||
+    url.hash ||
+    url.username ||
+    url.password ||
+    /^https?:\/\/[^/]*[?#]/i.test(endpoint)
+  )
+    throw new ConfigError(
+      'RUNNER_BUCKET_ENDPOINT is an origin only: no path, credentials, query or fragment.'
+    );
+  if (!/^(?!.*\.\.)[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(name))
+    throw new ConfigError('RUNNER_BUCKET_NAME is not a valid bucket name.');
+  const region = get('RUNNER_BUCKET_REGION') ?? 'us-east-1';
+  if (!/^[a-z0-9-]{1,64}$/.test(region))
+    throw new ConfigError('RUNNER_BUCKET_REGION must be 1 to 64 characters from a-z 0-9 -.');
+  const ps = get('RUNNER_BUCKET_PATH_STYLE') ?? '1';
+  if (ps !== '0' && ps !== '1') throw new ConfigError('RUNNER_BUCKET_PATH_STYLE must be 0 or 1.');
+  return {
+    endpoint: url.origin,
+    bucket: name,
+    region,
+    pathStyle: ps === '1',
+    credentials: keyId && secret ? { accessKeyId: keyId, secretAccessKey: secret } : null,
+  };
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
   const given = env.RUNNER_API_URL?.trim();
@@ -170,5 +232,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     apiShim: env.RUNNER_API_SHIM?.trim() === '1',
     networkPool,
     apifyProxyUpstream,
+    bucket: loadBucketConfig(env),
   };
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isAllowed, parseAllowedImages, repositoryOf } from '../src/allowedImages.js';
 import { ConfigError, loadConfig } from '../src/config.js';
 
@@ -199,5 +199,96 @@ describe('config: machine id', () => {
     }
     expect(message).toMatch(/RUNNER_MACHINE_ID/);
     expect(message).not.toMatch(/bad value|zzz|example\.com|acme/);
+  });
+});
+
+describe('config: bucket', () => {
+  const bucket = {
+    ...base,
+    RUNNER_BUCKET_ENDPOINT: 'https://s3.example.com',
+    RUNNER_BUCKET_NAME: 'my-bucket',
+  };
+  const SECRET = 'fake-secret-for-tests-only';
+  it('is null when nothing is set', () => {
+    expect(loadConfig(base).bucket).toBeNull();
+  });
+  it('reads the settings with their defaults', () => {
+    expect(loadConfig(bucket).bucket).toEqual({
+      endpoint: 'https://s3.example.com',
+      bucket: 'my-bucket',
+      region: 'us-east-1',
+      pathStyle: true,
+      credentials: null,
+    });
+    const c = loadConfig({
+      ...bucket,
+      RUNNER_BUCKET_REGION: 'eu-central-1',
+      RUNNER_BUCKET_PATH_STYLE: '0',
+      RUNNER_BUCKET_ACCESS_KEY_ID: 'id',
+      RUNNER_BUCKET_SECRET_ACCESS_KEY: SECRET,
+    }).bucket;
+    expect(c).toMatchObject({
+      region: 'eu-central-1',
+      pathStyle: false,
+      credentials: { accessKeyId: 'id', secretAccessKey: SECRET },
+    });
+  });
+  it('accepts http only to this machine', () => {
+    expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_ENDPOINT: 'http://minio:9000' })).toThrow(
+      /RUNNER_BUCKET_ENDPOINT must use https/
+    );
+    expect(
+      loadConfig({ ...bucket, RUNNER_BUCKET_ENDPOINT: 'http://127.0.0.1:9000' }).bucket?.endpoint
+    ).toBe('http://127.0.0.1:9000');
+    expect(
+      loadConfig({ ...bucket, RUNNER_BUCKET_ENDPOINT: 'http://[::1]:9000/' }).bucket?.endpoint
+    ).toBe('http://[::1]:9000');
+  });
+  it.each([
+    'https://s3.example.com/path',
+    'https://u:p@s3.example.com',
+    'https://s3.example.com/?a=1',
+    'https://s3.example.com?a=1',
+    'https://s3.example.com/#f',
+    'https://s3.example.com#f',
+    'nonsense',
+  ])('refuses the endpoint %s', (RUNNER_BUCKET_ENDPOINT) => {
+    expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_ENDPOINT })).toThrow(ConfigError);
+  });
+  it('refuses a bad name, region and path-style value', () => {
+    for (const n of ['a', 'A-bucket', 'a..b', '-ab', 'ab-', 'x'.repeat(64)])
+      expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_NAME: n })).toThrow(/RUNNER_BUCKET_NAME/);
+    expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_REGION: 'US East' })).toThrow(
+      /RUNNER_BUCKET_REGION/
+    );
+    expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_PATH_STYLE: 'yes' })).toThrow(
+      /RUNNER_BUCKET_PATH_STYLE/
+    );
+  });
+  it('a partial set names the missing variable and never echoes a value', () => {
+    const half = { ...bucket, RUNNER_BUCKET_ACCESS_KEY_ID: 'AKIDVALUE' };
+    expect(() => loadConfig(half)).toThrow(/RUNNER_BUCKET_SECRET_ACCESS_KEY is missing/);
+    expect(() => loadConfig(half)).not.toThrow(/AKIDVALUE/);
+    const other = { ...bucket, RUNNER_BUCKET_SECRET_ACCESS_KEY: SECRET };
+    expect(() => loadConfig(other)).toThrow(/RUNNER_BUCKET_ACCESS_KEY_ID is missing/);
+    expect(() => loadConfig(other)).not.toThrow(new RegExp(SECRET));
+    expect(() => loadConfig({ ...base, RUNNER_BUCKET_NAME: 'my-bucket' })).toThrow(
+      /RUNNER_BUCKET_ENDPOINT is required/
+    );
+    expect(() => loadConfig({ ...base, RUNNER_BUCKET_ENDPOINT: 'https://s3.example.com' })).toThrow(
+      /RUNNER_BUCKET_NAME is required/
+    );
+  });
+  it('writes nothing to the console while loading', () => {
+    const spy = vi.spyOn(console, 'log');
+    const err = vi.spyOn(console, 'error');
+    loadConfig({
+      ...bucket,
+      RUNNER_BUCKET_ACCESS_KEY_ID: 'id',
+      RUNNER_BUCKET_SECRET_ACCESS_KEY: SECRET,
+    });
+    expect(JSON.stringify([...spy.mock.calls, ...err.mock.calls])).not.toContain(SECRET);
+    spy.mockRestore();
+    err.mockRestore();
   });
 });
