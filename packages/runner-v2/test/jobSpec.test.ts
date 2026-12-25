@@ -121,6 +121,8 @@ describe('validateJobSpec', () => {
     expect(validateJobSpec(spec({ storageMode: 5 as unknown as string }), me, now)).toBe(
       'spec_malformed'
     );
+    for (const m of ['Linked', 'LINKED', 'private ', ' linked'])
+      expect(validateJobSpec(spec({ storageMode: m }), me, now)).toBe('spec_malformed');
     const withNull: Record<string, unknown> = { ...spec(), storageMode: null };
     expect(validateJobSpec(withNull as unknown as JobSpec, me, now)).toBe('spec_malformed');
   });

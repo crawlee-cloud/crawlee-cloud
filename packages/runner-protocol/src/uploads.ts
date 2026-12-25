@@ -502,6 +502,11 @@ export type StorageMode = 'linked' | 'private' | 'host';
 export function parseStorageMode(v: unknown): StorageMode | null {
   if (v === undefined) return 'host';
   if (typeof v !== 'string') return null;
+  // A near-miss of a bucket mode ('Linked', 'private ') is refused, never silently read as the host's own storage.
+  // A host must only send a new mode value to runners that advertise a feature for it: older runners read any
+  // unknown value as `host`.
+  const norm = v.trim().toLowerCase();
+  if (v !== norm && (norm === 'linked' || norm === 'private')) return null;
   return v === 'linked' || v === 'private' ? v : 'host';
 }
 

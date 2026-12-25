@@ -485,9 +485,10 @@ describe('parseStorageMode', () => {
   it('reads linked and private, anything else is host', () => {
     expect(parseStorageMode('linked')).toBe('linked');
     expect(parseStorageMode('private')).toBe('private');
-    for (const v of ['anything-else', undefined, '', 'LINKED'])
-      expect(parseStorageMode(v)).toBe('host');
+    for (const v of ['anything-else', 'x', undefined, '']) expect(parseStorageMode(v)).toBe('host');
     for (const v of [5, null, {}, true]) expect(parseStorageMode(v)).toBeNull();
+    for (const v of ['Linked', 'LINKED', 'private ', ' linked', 'Private', '\tPRIVATE\n'])
+      expect(parseStorageMode(v)).toBeNull();
   });
 });
 
