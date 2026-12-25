@@ -629,3 +629,96 @@ describe('optional host features', () => {
     await done;
   });
 });
+
+describe('segment frames through a real connection', () => {
+  const rig = async () => {
+    const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    const got: Array<Record<string, unknown>> = [];
+    const st = { link: null as null | { canSend?: (f: string) => boolean }, down: 0 };
+    const logs: string[] = [];
+    const runs = {
+      setSender: () => {},
+      setLink: (l: { canSend?: (f: string) => boolean }) => (st.link = l),
+      setOptionalSender: () => {},
+      capacity: () => ({ slots: 1, memoryMb: 1024 }),
+      leases: () => [],
+      renewed: () => {},
+      resync: () => {},
+      onBackpressure: () => {},
+      onLinkDown: () => st.down++,
+      onUploadFrame: (m: Record<string, unknown>) => got.push(m),
+    };
+    const conn = new RunnerConnection(cfg(), id, {
+      ...fast,
+      runs: runs as unknown as RunManager,
+      log: (m) => logs.push(m),
+    });
+    const done = conn.start();
+    await until(() => conn.connected);
+    return { conn, done, got, st, logs };
+  };
+
+  it('segment_upload_url and segment_reported reach onUploadFrame', async () => {
+    const { conn, done, got } = await rig();
+    api.sockets[0].send(JSON.stringify({ type: 'segment_upload_url', runId: 'r', seq: 1 }));
+    api.sockets[0].send(JSON.stringify({ type: 'segment_reported', runId: 'r', seq: 1 }));
+    await until(() => got.length === 2);
+    expect(got.map((m) => m.type)).toEqual(['segment_upload_url', 'segment_reported']);
+    conn.stop();
+    await done;
+  });
+
+  it('an error frame with a runId and seq is routed and only its code is logged', async () => {
+    const { conn, done, got, logs } = await rig();
+    api.sockets[0].send(
+      JSON.stringify({
+        type: 'error',
+        code: 'grant_expired',
+        runId: 'r',
+        seq: 5,
+        message: 'https://secret.example/put?sig=abc',
+      })
+    );
+    api.sockets[0].send(
+      JSON.stringify({ type: 'error', code: 'Bad Code!/x', runId: 'r', seq: 6, message: 'm' })
+    );
+    await until(() => got.length === 2);
+    expect(logs).toContain('API error: grant_expired');
+    expect(logs).toContain('API error: invalid');
+    expect(logs.join('\n')).not.toContain('secret.example');
+    expect(logs.join('\n')).not.toContain('Bad Code');
+    conn.stop();
+    await done;
+  });
+
+  it('an error frame without a seq is not routed', async () => {
+    const { conn, done, got, logs } = await rig();
+    api.sockets[0].send(JSON.stringify({ type: 'error', code: 'oops', message: 'x' }));
+    await until(() => logs.some((l) => l.startsWith('API error: oops')));
+    expect(got).toHaveLength(0);
+    conn.stop();
+    await done;
+  });
+
+  it('the link reports canSend from the welcome and drops it on a welcome without the feature', async () => {
+    api.welcomeFeatures = ['segment_upload'];
+    const { conn, done, st } = await rig();
+    expect(st.link?.canSend?.('segment_upload')).toBe(true);
+    api.welcomeFeatures = undefined;
+    api.sockets[0].close(1012, 'restart');
+    await until(() => !conn.connected);
+    await until(() => conn.connected);
+    expect(st.link?.canSend?.('segment_upload')).toBe(false);
+    conn.stop();
+    await done;
+  });
+
+  it('onLinkDown is called when the socket drops', async () => {
+    const { conn, done, st } = await rig();
+    expect(st.down).toBe(0);
+    api.sockets[0].close(1012, 'restart');
+    await until(() => st.down === 1);
+    conn.stop();
+    await done;
+  });
+});
