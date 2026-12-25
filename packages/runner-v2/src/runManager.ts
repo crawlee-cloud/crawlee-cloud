@@ -28,6 +28,7 @@ import {
   MAX_REPORT_REF_LENGTH,
   MAX_REPORT_REGISTRY_LENGTH,
   parseServerMessage,
+  parseStorageMode,
   pinnedRepository,
   validatePullReport,
   type JobSpecContainer,
@@ -251,6 +252,8 @@ export class RunManager {
       proxyGateway?: GatewayFactory;
       /** Makes the API shim (tests bind it elsewhere). */
       apiShim?: ShimFactory;
+      /** Whether the last bucket self-test passed. Absent: no test has passed, so bucket offers are declined. */
+      bucket?: { ok: () => boolean };
       /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
       inContainer?: () => boolean;
       /** @internal Tests only: the uploader's own knobs (never from config or a frame). */
@@ -359,6 +362,30 @@ export class RunManager {
     this.draining = on;
   }
 
+  /**
+   * Why a `linked` or `private` offer cannot be served, or null. The host moves a declined run to another runner and
+   * fails it only when every eligible runner declined; an accepted run without a working bucket path would fail on
+   * every write. A host-storage offer never depends on the bucket.
+   */
+  private storageDecline(spec: JobSpec): string | null {
+    const mode = parseStorageMode(spec.storageMode);
+    if (mode === null || mode === 'host') return null;
+    const listed = this.link.canSend?.('segment_upload') ?? false;
+    if (mode === 'private') {
+      const segments =
+        this.cfg.apiShim &&
+        Boolean(spec.env.APIFY_TOKEN) &&
+        spec.container.networkMode !== 'none' &&
+        listed;
+      if (!segments) return 'storage_unsupported';
+    }
+    // linked without the feature: pushes take the API path, no bucket needed
+    if (!listed) return null;
+    if (this.cfg.bucket === null) return 'no_bucket';
+    if (!this.deps.bucket?.ok()) return 'bucket_unhealthy';
+    return null;
+  }
+
   // ── messages from the API ──
 
   /** `m` is a raw frame; anything but a well-formed offer is declined or dropped. */
@@ -406,6 +433,8 @@ export class RunManager {
       (this.deps.now ?? Date.now)()
     );
     if (bad) return decline(bad);
+    const storage = this.storageDecline(spec);
+    if (storage) return decline(storage);
 
     // shape and hard refusals. The runner's own pattern list (below) is what limits the image; `checkJobSpec` is
     // given the spec's own repository, so it only checks that the image is pinned
@@ -898,7 +927,9 @@ export class RunManager {
           const c = classifyPullError(e);
           this.reportPull(runId, epoch, vetted.image, null, c.outcome, c.detail);
           // the daemon's text stays in the runner's log; the host gets the fixed classification
-          this.log(`run ${runId}: image pull failed: ${e instanceof Error ? e.message : String(e)}`);
+          this.log(
+            `run ${runId}: image pull failed: ${e instanceof Error ? e.message : String(e)}`
+          );
           if (await gone()) return;
           return await fail(`could not pull the image: ${c.detail}`);
         }
@@ -1677,7 +1708,8 @@ export class RunManager {
     try {
       // a ref or registry over the protocol's caps is skipped, never cut (a cut ref is a different image)
       const registry = registryHostOf(ref);
-      if (ref.length > MAX_REPORT_REF_LENGTH || registry.length > MAX_REPORT_REGISTRY_LENGTH) return;
+      if (ref.length > MAX_REPORT_REF_LENGTH || registry.length > MAX_REPORT_REGISTRY_LENGTH)
+        return;
       const frame = {
         type: 'pull_report',
         runId,

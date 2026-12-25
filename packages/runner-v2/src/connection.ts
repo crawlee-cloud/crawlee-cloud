@@ -22,6 +22,7 @@ import {
   type RunnerFeature,
 } from '@crawlee-cloud/runner-protocol';
 import WebSocket from 'ws';
+import type { BucketHealth } from './bucket/selfTest.js';
 import type { RunnerConfig } from './config.js';
 import { signChallenge, type Identity } from './identity.js';
 import type { RunManager } from './runManager.js';
@@ -52,6 +53,8 @@ export interface ConnectionDeps {
   metricsMs?: number;
   /** Executes runs; absent when this runner takes none. */
   runs?: RunManager;
+  /** The runner's bucket health: its latest self-test result goes to hosts that list `bucket_self_test`. */
+  bucket?: Pick<BucketHealth, 'latest' | 'onResult'>;
 }
 
 const FATAL_CLOSES = new Map([
@@ -91,6 +94,8 @@ export class RunnerConnection {
       if (this.ws && this.connected) this.send(this.ws, m);
     });
     deps.runs?.setOptionalSender((feature, m) => this.sendOptional(feature, m));
+    // each new self-test result goes out on the socket that is signed in now; a welcome sends the latest one
+    deps.bucket?.onResult((r) => void this.sendOptional('bucket_self_test', { ...r }));
     // log output waits while the socket is down or has a lot queued (the API closes a socket that floods it)
     deps.runs?.setLink({
       connected: () => this.connected && this.ws?.readyState === WebSocket.OPEN,
@@ -294,6 +299,10 @@ export class RunnerConnection {
         );
         this.deps.runs?.renewed(); // the API took the hello: it holds our leases
         this.deps.runs?.resync();
+        {
+          const latest = this.deps.bucket?.latest();
+          if (latest) this.sendOptional('bucket_self_test', { ...latest });
+        }
         return;
       case 'offer':
         if (this.deps.runs) return this.deps.runs.onOffer(m);

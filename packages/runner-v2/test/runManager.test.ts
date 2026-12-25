@@ -2845,3 +2845,162 @@ describe('a new life of a run (resurrect)', () => {
     expect(types()).not.toContain('accept');
   });
 });
+
+describe('RunManager: bucket storage modes', () => {
+  beforeEach(() => {
+    made = [];
+    shims = [];
+  });
+  const BUCKET_ENV = {
+    RUNNER_BUCKET_ENDPOINT: 'http://127.0.0.1:9',
+    RUNNER_BUCKET_NAME: 'my-bucket',
+    RUNNER_BUCKET_ACCESS_KEY_ID: 'fake-key-id',
+    RUNNER_BUCKET_SECRET_ACCESS_KEY: 'fake-secret-for-tests-only',
+  };
+  /** A run manager with the given link features, bucket health and config. */
+  const rig = (
+    o: {
+      features?: string[];
+      healthy?: boolean | (() => boolean);
+      env?: Record<string, string>;
+    } = {}
+  ) => {
+    const features = new Set(o.features ?? ['segment_upload']);
+    const health = o.healthy ?? true;
+    const rm = new RunManager(
+      cfg({ RUNNER_API_SHIM: '1', ...(o.env ?? BUCKET_ENV) }),
+      id,
+      docker,
+      (m) => sent.push(m),
+      {
+        log: () => {},
+        timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+        fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+        bucket: { ok: () => (typeof health === 'function' ? health() : health) },
+        inContainer: () => false,
+        proxyGateway: gw,
+        apiShim: shimmed,
+      }
+    );
+    rm.setLink({
+      connected: () => true,
+      congested: () => false,
+      canSend: (f) => features.has(f),
+    });
+    return rm;
+  };
+  const nothingReserved = (rm: RunManager) => {
+    expect(rm.leases()).toEqual([]);
+    expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
+  };
+  const mode = (m: string, over: Partial<JobSpec> = {}) => spec({ storageMode: m, ...over });
+
+  it('a private offer on a runner with no bucket is declined no_bucket and nothing is reserved', () => {
+    const rm = rig({ env: {} });
+    rm.onOffer(offer(mode('private')));
+    expect(declined()).toBe('no_bucket');
+    nothingReserved(rm);
+  });
+
+  it('a linked offer on a runner with no bucket, feature listed: no_bucket', () => {
+    const rm = rig({ env: {} });
+    rm.onOffer(offer(mode('linked')));
+    expect(declined()).toBe('no_bucket');
+    nothingReserved(rm);
+  });
+
+  it.each([
+    ['the shim is off', { env: { ...BUCKET_ENV, RUNNER_API_SHIM: '0' } }, mode('private')],
+    [
+      'the container has no network',
+      {},
+      mode('private', {
+        container: { image: `ghcr.io/acme/actor@${DIGEST}`, networkMode: 'none' },
+      }),
+    ],
+    ['the run has no API token', {}, mode('private', { env: {} })],
+    ['the feature is not listed', { features: [] }, mode('private')],
+  ])('a private offer where %s: storage_unsupported, nothing reserved', (_n, o, s) => {
+    const rm = rig(o);
+    rm.onOffer(offer(s));
+    expect(declined()).toBe('storage_unsupported');
+    nothingReserved(rm);
+  });
+
+  it('storage_unsupported comes before no_bucket (a bucketless runner cannot serve it either way)', () => {
+    const rm = rig({ env: {}, features: [] });
+    rm.onOffer(offer(mode('private')));
+    expect(declined()).toBe('storage_unsupported');
+  });
+
+  it.each(['linked', 'private'])(
+    'a %s offer while the last self-test failed: bucket_unhealthy',
+    (m) => {
+      const rm = rig({ healthy: false });
+      rm.onOffer(offer(mode(m)));
+      expect(declined()).toBe('bucket_unhealthy');
+      nothingReserved(rm);
+    }
+  );
+
+  it('a healthy bucket accepts a private offer and a linked one', async () => {
+    const rm = rig({ env: { ...BUCKET_ENV, RUNNER_SLOTS: '2' } });
+    rm.onOffer(offer(mode('private', { runId: 'p1' })));
+    rm.onOffer(offer(mode('linked', { runId: 'l1' })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it('a linked offer with the feature absent is accepted, bucket or no bucket', async () => {
+    for (const env of [BUCKET_ENV, {}]) {
+      sent = [];
+      const rm = rig({ features: [], healthy: false, env });
+      rm.onOffer(offer(mode('linked', { runId: `l-${Object.keys(env).length}` })));
+      await until(() => statuses().includes('RUNNING'));
+      expect(sent.some((m) => m.type === 'decline')).toBe(false);
+      rm.dispose();
+    }
+  });
+
+  it('a host-storage offer is unaffected by the bucket state', async () => {
+    for (const m of ['x', 'host', undefined]) {
+      sent = [];
+      const rm = rig({ env: {}, healthy: false, features: [] });
+      rm.onOffer(offer(spec({ runId: `h-${String(m)}`, ...(m ? { storageMode: m } : {}) })));
+      await until(() => statuses().includes('RUNNING'));
+      expect(sent.some((x) => x.type === 'decline')).toBe(false);
+      rm.dispose();
+    }
+  });
+
+  it('a malformed mode is spec_malformed, never read as host', () => {
+    const rm = rig();
+    rm.onOffer(offer(spec({ storageMode: 'Linked' })));
+    expect(declined()).toBe('spec_malformed');
+  });
+
+  it('after a failure, a passing re-test makes the next linked offer accepted', async () => {
+    const st = { ok: false };
+    const rm = rig({ healthy: () => st.ok });
+    rm.onOffer(offer(mode('linked', { runId: 'a1' })));
+    expect(declined()).toBe('bucket_unhealthy');
+    st.ok = true;
+    sent = [];
+    rm.onOffer(offer(mode('linked', { runId: 'a2' })));
+    await until(() => statuses().includes('RUNNING'));
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it('with no health dependency but a bucket configured, a bucket offer is bucket_unhealthy (none finished yet)', () => {
+    const rm = new RunManager(
+      cfg({ ...BUCKET_ENV, RUNNER_API_SHIM: '1' }),
+      id,
+      docker,
+      (m) => sent.push(m),
+      { log: () => {} }
+    );
+    rm.setLink({ connected: () => true, congested: () => false, canSend: () => true });
+    rm.onOffer(offer(mode('linked')));
+    expect(declined()).toBe('bucket_unhealthy');
+  });
+});
