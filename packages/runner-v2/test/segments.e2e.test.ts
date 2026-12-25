@@ -97,7 +97,7 @@ interface Rig {
   shims: ApiShim[];
   link: { connected: boolean; feature: boolean };
   /** Delay for the next `segment_reported` answers, in ms. */
-  reportDelay: { ms: number };
+  reportDelay: { ms: number; drop?: boolean };
   rm: RunManager;
   make(o?: Opts): RunManager;
   client(): ApifyClient;
@@ -150,6 +150,7 @@ async function rig(o: Opts = {}): Promise<Rig> {
   } as unknown as Rig;
   const current: { rm: RunManager | null } = { rm: null };
   host.reply = (m) => {
+    if (m.type === 'segment_reported' && r.reportDelay.drop) return;
     const deliver = () => {
       r.events.push(`recv ${String(m.type)}`);
       current.rm?.onUploadFrame(m);
@@ -415,12 +416,10 @@ describe('segment mode through the run manager', () => {
   it('the host never answers a report: after the drain time the run is FAILED with the message', async () => {
     const r = await rig({ drainMs: 300 });
     await r.start();
-    r.host.dropAnswers = 0;
+    r.reportDelay.drop = true;
     const inflight = r.client().dataset('ds1').pushItems(item(1));
     inflight.catch(() => {});
     // answer the grant, drop the answer to the report
-    await until(() => r.events.includes('recv segment_upload_url'));
-    r.host.dropAnswers = 1;
     await until(() => reports(r).length === 1);
     r.docker.finish(r.docker.first, 0);
     await until(() => r.statuses().some((s) => s === 'FAILED' || s === 'SUCCEEDED'), 6000);
