@@ -3,8 +3,9 @@
  *
  * Settings every store accepts: path-style by default, checksums only when an operation requires them, and bodies
  * that are always a Buffer, so a PUT is a plain `content-length` request with no `aws-chunked` Content-Encoding and
- * no `x-amz-checksum-*`. A last request middleware deletes any `content-encoding` header, and a response with one
- * (other than identity) is refused: the host reads objects the same way. Credentials come only from the runner's
+ * no `x-amz-checksum-*`. A last request guard refuses (`bad_request`) any request that carries a `content-encoding` header or a
+ * streaming payload, and a response with a Content-Encoding (other than identity) is refused: the host reads objects
+ * the same way. Credentials come only from the runner's
  * config; they never reach a log line, an error or a frame.
  */
 import {
@@ -29,11 +30,12 @@ export const LARGE_PUT_TIMEOUT_MS = 120_000;
 export const MAX_KEY_BYTES = 1024;
 
 /** Time allowed for a transfer of this size (as for a PUT: long over 1 MiB). */
-const timeoutFor = (bytes: number | null): number =>
+export const timeoutFor = (bytes: number | null): number =>
   bytes !== null && bytes > LARGE_PUT_BYTES ? LARGE_PUT_TIMEOUT_MS : BUCKET_TIMEOUT_MS;
 
 // eslint-disable-next-line no-control-regex
-const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const CONTROL_RE = /[\u0000-\u001f\u007f\\]/;
+const LONE_SURROGATE_RE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
 /** One guard for every object key: refuses anything a store or a path could read as something else. */
 function checkKey(op: BucketOp, key: string, prefix = false): void {
@@ -41,7 +43,12 @@ function checkKey(op: BucketOp, key: string, prefix = false): void {
   if (typeof key !== 'string') throw bad();
   const bare = prefix && key.endsWith('/') ? key.slice(0, -1) : key;
   if (prefix && key === '') return;
-  if (Buffer.byteLength(key, 'utf8') > MAX_KEY_BYTES || bare === '' || CONTROL_RE.test(key))
+  if (
+    Buffer.byteLength(key, 'utf8') > MAX_KEY_BYTES ||
+    bare === '' ||
+    CONTROL_RE.test(key) ||
+    LONE_SURROGATE_RE.test(key)
+  )
     throw bad();
   if (key.startsWith('/')) throw bad();
   for (const seg of bare.split('/')) if (seg === '' || seg === '.' || seg === '..') throw bad();
@@ -61,6 +68,14 @@ function discard(body: unknown): void {
 }
 
 export type BucketOp = 'put' | 'get' | 'head' | 'delete' | 'list';
+
+const COMMAND_OPS: Record<string, BucketOp> = {
+  PutObjectCommand: 'put',
+  GetObjectCommand: 'get',
+  HeadObjectCommand: 'head',
+  DeleteObjectCommand: 'delete',
+  ListObjectsV2Command: 'list',
+};
 
 /** Carries a fixed code and the HTTP status; the text never includes credentials, a signature or a response body. */
 export class BucketError extends Error {
@@ -104,6 +119,9 @@ export class BucketClient {
   private readonly timeoutMs: number | undefined;
 
   constructor(cfg: BucketConfig, opts: BucketClientOptions = {}) {
+    // never fall back to the SDK's ambient chain: explicit keys or no client
+    if (!cfg.credentials?.accessKeyId || !cfg.credentials.secretAccessKey)
+      throw new Error('bucket credentials are required');
     this.endpoint = new URL(cfg.endpoint).origin;
     this.bucket = cfg.bucket;
     this.region = cfg.region;
@@ -129,25 +147,38 @@ export class BucketClient {
     });
     // Last guard before signing: no Content-Encoding and no chunked/streaming payload, whatever the SDK would add.
     this.s3.middlewareStack.add(
-      (next) => async (args) => {
+      (next, context) => async (args) => {
         const req = args.request as { headers?: Record<string, string> };
         for (const [k, v] of Object.entries(req.headers ?? {}))
           if (
             k.toLowerCase() === 'content-encoding' ||
             (k.toLowerCase() === 'x-amz-content-sha256' && String(v).startsWith('STREAMING'))
           )
-            throw new BucketError('bad_request', 'put', null);
+            throw new BucketError(
+              'bad_request',
+              COMMAND_OPS[context.commandName ?? ''] ?? 'put',
+              null
+            );
         return next(args);
       },
       { step: 'build', name: 'noContentEncoding', priority: 'low' }
     );
   }
 
-  private async send<T>(op: BucketOp, run: (signal: AbortSignal) => Promise<T>, ms: number) {
+  private async send<T>(
+    op: BucketOp,
+    run: (signal: AbortSignal, rearm: (ms: number) => void) => Promise<T>,
+    ms: number
+  ) {
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), this.timeoutMs ?? ms);
+    let timer = setTimeout(() => ctl.abort(), this.timeoutMs ?? ms);
+    // a transfer whose size is learnt from the headers gets the time for that size, counted from now
+    const rearm = (next: number) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => ctl.abort(), this.timeoutMs ?? next);
+    };
     try {
-      return await run(ctl.signal);
+      return await run(ctl.signal, rearm);
     } catch (e) {
       throw this.toError(op, e, ctl.signal.aborted);
     } finally {
@@ -232,7 +263,7 @@ export class BucketClient {
     const expected = range ? end - start + 1 : (max ?? null);
     return this.send(
       'get',
-      async (signal) => {
+      async (signal, rearm) => {
         const out = await this.s3.send(
           new GetObjectCommand({
             Bucket: this.bucket,
@@ -246,21 +277,30 @@ export class BucketClient {
           throw new BucketError(code, 'get', status);
         };
         const status = out.$metadata.httpStatusCode ?? 200;
+        if (out.ContentLength !== undefined) rearm(timeoutFor(out.ContentLength));
         const enc = out.ContentEncoding?.trim().toLowerCase();
         if (enc && enc !== 'identity') return refuse('content_encoded', status);
         if (max !== undefined && (out.ContentLength ?? 0) > max) return refuse('too_large', status);
+        let span: number | null = null;
         if (range) {
           const want = end - start + 1;
           // 200: the store sent the whole object
           if (status !== 206 && (start > 0 || (out.ContentLength ?? 0) > want))
             return refuse('range_ignored', status);
           if (status === 206) {
-            const m = /^bytes (\d+)-(\d+)\//.exec(out.ContentRange ?? '');
-            if (!m || Number(m[1]) !== start || Number(m[2]) > end || Number(m[2]) < start)
+            const m = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(out.ContentRange ?? '');
+            if (!m) return refuse('range_ignored', status);
+            const a = Number(m[1]);
+            const b = Number(m[2]);
+            const total = m[3] === '*' ? null : Number(m[3]);
+            // a short end is only the end of the object, and that needs a known total
+            const shortOk = b < end && total !== null && b === total - 1;
+            if (a !== start || b < start || b > end || (b < end && !shortOk))
               return refuse('range_ignored', status);
+            span = b - a + 1;
           }
         }
-        const limit = range ? end - start + 1 : max;
+        const limit = span ?? (range ? end - start + 1 : max);
         const chunks: Buffer[] = [];
         let n = 0;
         if (out.Body)
@@ -271,6 +311,8 @@ export class BucketClient {
               return refuse(range ? 'range_ignored' : 'too_large', status);
             chunks.push(buf);
           }
+        // a 206 body must be exactly the span its Content-Range names
+        if (span !== null && n !== span) return refuse('range_ignored', status);
         return { body: Buffer.concat(chunks), partial: status === 206 };
       },
       timeoutFor(expected)

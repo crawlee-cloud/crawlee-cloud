@@ -296,6 +296,23 @@ describe('config: bucket', () => {
   ])('any single bucket setting (%j) without the full required set is refused', (one) => {
     expect(() => loadConfig({ ...base, ...one })).toThrow(ConfigError);
   });
+  it('an endpoint and a name without keys is refused, naming both key variables and no values', () => {
+    let msg = '';
+    try {
+      loadConfig({
+        ...base,
+        RUNNER_BUCKET_ENDPOINT: 'https://s3.example.com',
+        RUNNER_BUCKET_NAME: 'my-bucket',
+      });
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).toContain(
+      'RUNNER_BUCKET_ACCESS_KEY_ID and RUNNER_BUCKET_SECRET_ACCESS_KEY are missing'
+    );
+    expect(msg).not.toContain('s3.example.com');
+    expect(msg).not.toContain('my-bucket');
+  });
   it('names every missing variable', () => {
     expect(() => loadConfig({ ...base, RUNNER_BUCKET_REGION: 'eu-west-1' })).toThrow(
       /ENDPOINT and RUNNER_BUCKET_NAME and RUNNER_BUCKET_ACCESS_KEY_ID and RUNNER_BUCKET_SECRET_ACCESS_KEY are missing/

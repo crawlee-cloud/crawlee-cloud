@@ -3,11 +3,18 @@ import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BucketClient, BucketError } from '../src/bucket/client.js';
+import { BucketClient, BucketError, timeoutFor } from '../src/bucket/client.js';
 import type { BucketConfig } from '../src/config.js';
 
 import { BucketCredentials } from '../src/config.js';
-import { TEST_KEY_ID as KEY_ID, TEST_SECRET as SECRET, findLeak } from './bucketSecrets.js';
+import { inspect } from 'node:util';
+import {
+  TEST_KEY_ID as KEY_ID,
+  TEST_SECRET as SECRET,
+  clearRecorded,
+  findLeak,
+  recorded,
+} from './bucketSecrets.js';
 
 interface Seen {
   method: string;
@@ -245,6 +252,21 @@ describe('bucket client: errors', () => {
 });
 
 describe('bucket client: ambient credentials', () => {
+  it('refuses to be built without explicit credentials, whatever AWS_* holds', () => {
+    const saved = { ...process.env };
+    process.env.AWS_ACCESS_KEY_ID = 'AMBIENTKEYID';
+    process.env.AWS_SECRET_ACCESS_KEY = 'ambient-secret';
+    try {
+      expect(() => new BucketClient(cfg({ credentials: new BucketCredentials('', '') }))).toThrow(
+        /credentials/
+      );
+      expect(
+        () => new BucketClient(cfg({ credentials: undefined }))
+      ).toThrow(/credentials/);
+    } finally {
+      process.env = saved;
+    }
+  });
   it('signs with the configured key even when AWS_* variables are set', async () => {
     const saved = { ...process.env };
     process.env.AWS_ACCESS_KEY_ID = 'AMBIENTKEYID';
@@ -394,7 +416,118 @@ describe('bucket client: Content-Range and size limits', () => {
   });
 });
 
+describe('bucket client: Content-Range against the body', () => {
+  it('a 206 body shorter than its Content-Range span is range_ignored', async () => {
+    handler = (_r, res) => res.writeHead(206, { 'content-range': 'bytes 2-9/10' }).end('ab');
+    await expect(make().getRange('k', 2, 9)).rejects.toMatchObject({ code: 'range_ignored' });
+  });
+  it('a clamped end in the middle of the object is range_ignored', async () => {
+    handler = (_r, res) => res.writeHead(206, { 'content-range': 'bytes 2-3/100' }).end('ab');
+    await expect(make().getRange('k', 2, 9)).rejects.toMatchObject({ code: 'range_ignored' });
+  });
+  it('an unknown total with a short end is range_ignored', async () => {
+    handler = (_r, res) => res.writeHead(206, { 'content-range': 'bytes 2-3/*' }).end('ab');
+    await expect(make().getRange('k', 2, 9)).rejects.toMatchObject({ code: 'range_ignored' });
+  });
+  it('a body longer than the span is range_ignored', async () => {
+    handler = (_r, res) => res.writeHead(206, { 'content-range': 'bytes 2-3/4' }).end('abcd');
+    await expect(make().getRange('k', 2, 9)).rejects.toMatchObject({ code: 'range_ignored' });
+  });
+  it('a full-length range with a known total is accepted', async () => {
+    handler = (_r, res) => res.writeHead(206, { 'content-range': 'bytes 2-4/100' }).end('abc');
+    expect((await make().getRange('k', 2, 4)).toString()).toBe('abc');
+  });
+});
+
+describe('bucket client: timeouts by size', () => {
+  it('timeoutFor is 10 s up to 1 MiB (and unknown) and 120 s above', () => {
+    expect(timeoutFor(null)).toBe(10_000);
+    expect(timeoutFor(1024 * 1024)).toBe(10_000);
+    expect(timeoutFor(1024 * 1024 + 1)).toBe(120_000);
+  });
+  it('a whole GET with no maxBytes extends its timer from Content-Length', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      handler = (_r, res) => {
+        res.writeHead(200, { 'content-length': String(2 * 1024 * 1024) });
+        res.write(Buffer.alloc(1024));
+      };
+      const c = make();
+      const p = c.get('k');
+      const settled = p.then(
+        () => 'ok',
+        (e: BucketError) => e.code
+      );
+      await vi.waitFor(() => expect(seen).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(11_000);
+      const early = await Promise.race([settled, Promise.resolve('pending')]);
+      expect(early).toBe('pending');
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(await settled).toBe('timeout');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('bucket client: key guard, more', () => {
+  it('refuses a backslash and a lone surrogate as bad_request', async () => {
+    const c = make();
+    for (const k of ['a\\b', 'a\ud800b', 'a\udc00']) {
+      await expect(c.put(k, Buffer.from('x'))).rejects.toMatchObject({ code: 'bad_request' });
+      await expect(c.get(k)).rejects.toMatchObject({ code: 'bad_request' });
+    }
+    expect(seen).toHaveLength(0);
+    await c.put('a\ud83d\ude00b', Buffer.from('x'));
+  });
+  it('the pre-signing guard names the real operation', async () => {
+    const ops = {
+      get: (c: BucketClient) => c.get('k'),
+      head: (c: BucketClient) => c.head('k'),
+      delete: (c: BucketClient) => c.delete('k'),
+      list: (c: BucketClient) => c.list('p/'),
+      put: (c: BucketClient) => c.put('k', Buffer.from('x')),
+    };
+    for (const [op, run] of Object.entries(ops)) {
+      const c = make();
+      inject(c, (next) => (args) => {
+        args.request.headers['content-encoding'] = 'gzip';
+        return next(args);
+      });
+      await expect(run(c)).rejects.toMatchObject({ code: 'bad_request', op });
+    }
+  });
+});
+
 describe('console guard', () => {
+  it('catches an Error carrying the secret', () => {
+    expect(findLeak([[new Error(SECRET)]])).toBe(SECRET);
+  });
+  it('catches a circular object containing the secret', () => {
+    const o: Record<string, unknown> = { deep: { k: SECRET } };
+    o.self = o;
+    expect(findLeak([[o]])).toBe(SECRET);
+  });
+  it('records stdout and stderr writes, and survives a re-spy of console', () => {
+    clearRecorded();
+    const spy = vi.spyOn(console, 'log');
+    console.log({ n: { m: SECRET } });
+    spy.mockRestore();
+    expect(findLeak(recorded())).toBe(SECRET);
+    clearRecorded();
+    const w = process.stdout.write.bind(process.stdout);
+    expect(typeof w).toBe('function');
+    process.stdout.write(`${KEY_ID}\n`);
+    expect(findLeak(recorded())).toBe(KEY_ID);
+    clearRecorded();
+    process.stderr.write(`${SECRET}\n`);
+    expect(findLeak(recorded())).toBe(SECRET);
+    clearRecorded();
+    expect(inspect(1)).toBe('1');
+  });
+});
+
+describe('console guard (basics)', () => {
   it('finds a guarded value in console calls', () => {
     expect(findLeak([['x', { a: SECRET }]])).toBe(SECRET);
     expect(findLeak([['nothing']])).toBeNull();
