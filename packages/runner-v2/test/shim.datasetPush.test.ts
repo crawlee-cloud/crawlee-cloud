@@ -1,6 +1,6 @@
 /** The shim takes over the Actor's pushes to its default dataset and sends them as segments. */
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { brotliCompressSync, constants as zc, gzipSync } from 'node:zlib';
 import { ApifyClient } from 'apify-client';
@@ -14,6 +14,7 @@ import {
   nestsTooDeep,
   processHeld,
 } from '../src/shim/datasetPush.js';
+import { RUNNER_FRAME_CAP_BYTES } from '@crawlee-cloud/runner-protocol';
 import { ApiShim, sendResponse } from '../src/shim/server.js';
 import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
 
@@ -753,5 +754,141 @@ describe('sendResponse', () => {
     expect(cancelled).toBe(true);
     expect(pulls).toBeGreaterThan(0);
     expect(typeof sendResponse).toBe('function');
+  });
+});
+
+describe('dataset push: fix round 2', () => {
+  const rawPost = (r: Rig, headers: Record<string, string>, q = '') =>
+    fetch(`${r.base}/v2/datasets/${DS}/items${q}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: '[{"a":1}]',
+    });
+
+  it('N1: many pushes leave no waiter behind', async () => {
+    const r = await rig();
+    for (let i = 0; i < 25; i++) expect((await post(r, '[{"a":1}]')).status).toBe(201);
+    await r.push.idle();
+    expect(r.push.waiting()).toBe(0);
+  });
+
+  it('per-run cap: one run cannot take more than its share while another still can', async () => {
+    const shared = new HeldBytes(100_000_000);
+    const gA = gated();
+    const gB = gated();
+    const a = await rig({
+      uploader: gA.stub,
+      push: { testing: { held: shared, maxHeldPerRun: 2_500_000 } },
+    });
+    const b = await rig({
+      uploader: gB.stub,
+      push: { testing: { held: shared, maxHeldPerRun: 2_500_000 } },
+    });
+    const body = bytesOf(JSON.stringify([{ s: 'a'.repeat(1_000_000) }]));
+    const pa: Array<Promise<Response>> = [];
+    for (let i = 0; i < 3; i++) {
+      pa.push(post(a, body));
+      await wait(60);
+    }
+    const third = await Promise.race([pa[2], wait(300).then(() => null)]);
+    expect(third?.status).toBe(503);
+    expect(third?.headers.get('retry-after')).toBe('1');
+    const pb = post(b, body);
+    await wait(150);
+    expect(gB.st.calls).toBe(1);
+    gA.release();
+    gB.release();
+    expect((await pb).status).toBe(201);
+    await Promise.all(pa);
+    await a.push.idle();
+    expect(shared.used).toBe(0);
+  });
+
+  it('a body still trickling at the deadline is cut, its bytes released, and answered 408', async () => {
+    const held = new HeldBytes(50_000_000);
+    const r = await rig({ push: { testing: { held, deadlineMs: 300, bodyIdleMs: 10_000 } } });
+    const port = Number(new URL(r.base).port);
+    const sock = connect(port, '127.0.0.1');
+    cleanup.push(async () => void sock.destroy());
+    let got = '';
+    sock.on('data', (d) => (got += String(d)));
+    sock.on('error', () => {});
+    sock.write(
+      `POST /v2/datasets/${DS}/items HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${TOKEN}\r\n` +
+        `content-type: application/json\r\ncontent-length: 1000000\r\n\r\n[`
+    );
+    const t0 = Date.now();
+    const tick = setInterval(() => sock.write(' '), 40);
+    cleanup.push(async () => clearInterval(tick));
+    await wait(150);
+    expect(held.used).toBeGreaterThan(0);
+    while (!got.includes('408') && Date.now() - t0 < 3_000) await wait(30);
+    clearInterval(tick);
+    expect(got).toContain(' 408 ');
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    await r.push.idle();
+    expect(held.used).toBe(0);
+  });
+
+  it('N2: a raw header token, an empty header and a Basic header with ?token= are the run token', async () => {
+    const r = await rig();
+    expect((await rawPost(r, { authorization: TOKEN })).status).toBe(201);
+    expect((await rawPost(r, { authorization: '' }, `?token=${TOKEN}`)).status).toBe(201);
+    expect((await rawPost(r, { authorization: 'Basic abc' }, `?token=${TOKEN}`)).status).toBe(201);
+    expect((await rawPost(r, { authorization: 'bearer ' + TOKEN })).status).toBe(201);
+    expect(reports(r)).toHaveLength(4);
+    expect(posts(r)).toHaveLength(0);
+    expect((await rawPost(r, { authorization: 'cpr_other' })).status).toBe(200);
+    expect((await rawPost(r, { authorization: '' }, '?token=cpr_other')).status).toBe(200);
+    expect((await rawPost(r, { authorization: 'Basic abc' }, '?token=cpr_other')).status).toBe(200);
+    expect((await rawPost(r, { authorization: 'Basic abc' })).status).toBe(200);
+    expect(reports(r)).toHaveLength(4);
+    expect(posts(r)).toHaveLength(4);
+  });
+
+  it('N3: after close() the remaining segments are not uploaded and the push is 503', async () => {
+    const g = gated();
+    const r = await rig({
+      uploader: g.stub,
+      push: { testing: { encodeLimits: { maxBlocks: 2 } } },
+    });
+    const body = JSON.stringify(
+      Array.from({ length: 8 }, (_, i) => ({ i, s: 'x'.repeat(200_000) }))
+    );
+    const p = post(r, bytesOf(body));
+    await wait(200);
+    expect(g.st.calls).toBe(1);
+    r.push.close();
+    g.release();
+    const res = await p;
+    expect(res.status).toBe(503);
+    await wait(100);
+    expect(g.st.calls).toBe(1);
+  });
+
+  it('N4: numbers whose lines re-serialise just over 128 KiB are one segment with a valid frame', async () => {
+    const r = await rig();
+    const per = Math.ceil((128 * 1024 + 64) / 21);
+    const item = '{"a":[' + Array(per).fill('1e20').join(',') + ']}';
+    const n = Math.floor((9 * 1024 * 1024 - 2) / (item.length + 1));
+    const body = '[' + Array(n).fill(item).join(',') + ']';
+    expect(body.length).toBeLessThanOrEqual(9 * 1024 * 1024);
+    expect((await post(r, bytesOf(body))).status).toBe(201);
+    expect(reports(r)).toHaveLength(1);
+    expect(Buffer.byteLength(JSON.stringify(reports(r)[0]))).toBeLessThan(RUNNER_FRAME_CAP_BYTES);
+  });
+
+  it('a truncated body is 400 at once, even while an earlier push is in flight', async () => {
+    const g = gated();
+    const r = await rig({ uploader: g.stub });
+    const z = post(r, '[{"z":1}]');
+    await wait(60);
+    for (const bad of ['[{"a":1},{"b":', '[{"a":"abc', '{"a":[1,2']) {
+      const res = await Promise.race([post(r, bad), wait(2_000).then(() => null)]);
+      expect(res?.status, bad).toBe(400);
+    }
+    g.release();
+    expect((await z).status).toBe(201);
+    expect(g.st.calls).toBe(1);
   });
 });

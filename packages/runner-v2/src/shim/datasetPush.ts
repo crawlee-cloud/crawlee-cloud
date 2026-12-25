@@ -37,6 +37,8 @@ export const MAX_JSON_DEPTH = 64;
 export const MAX_QUEUED = 32;
 /** Bytes of bodies held at once by the whole process, waiting for their turn or being sent. */
 export const MAX_HELD_BYTES = 64 * 1024 * 1024;
+/** Of those, what one run's pushes may hold: one run cannot starve the others. */
+export const MAX_HELD_PER_RUN = 18 * 1024 * 1024;
 /** How long a push waits for the host connection to be usable again (within its deadline). */
 export const FEATURE_WAIT_MS = 30_000;
 /** From a push's arrival: its wait in the queue and for the connection. */
@@ -93,11 +95,14 @@ export interface DatasetPushOptions {
     bodyIdleMs?: number;
     deadlineMs?: number;
     held?: HeldBytes;
+    maxHeldPerRun?: number;
   };
 }
 
 /** What a scan of a body found before it is parsed. */
 export interface BodyScan {
+  /** The body ends inside a string or an open level: truncated. */
+  open: boolean;
   /** Nesting past the limit, or a closer that never had an opener. */
   tooDeep: boolean;
   /** Items at the top level when the body is an array (commas + 1), else 1. */
@@ -122,12 +127,12 @@ export function scanBody(body: Buffer, max = MAX_JSON_DEPTH): BodyScan {
     if (root === 0 && c !== 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) root = c ?? 0;
     if (c === 0x22) inString = true;
     else if (c === 0x7b || c === 0x5b) {
-      if (++depth > max) return { tooDeep: true, items: 1 };
+      if (++depth > max) return { tooDeep: true, open: false, items: 1 };
     } else if (c === 0x7d || c === 0x5d) {
-      if (--depth < 0) return { tooDeep: true, items: 1 };
+      if (--depth < 0) return { tooDeep: true, open: false, items: 1 };
     } else if (c === 0x2c && depth === 1 && root === 0x5b) commas++;
   }
-  return { tooDeep: false, items: root === 0x5b ? commas + 1 : 1 };
+  return { tooDeep: false, open: inString || depth !== 0, items: root === 0x5b ? commas + 1 : 1 };
 }
 
 /** Whether `body` nests deeper than `max` levels or closes a level it never opened. Strings are skipped. */
@@ -188,9 +193,14 @@ const digest = (v: string) => createHash('sha256').update(v).digest();
 
 /** The credential a request carries: its bearer token, else `?token=`. */
 function requestToken(headers: ShimRequest['headers'], query: string): string | undefined {
-  const auth = headers.authorization;
-  if (auth !== undefined) return /^bearer\s+(\S+)\s*$/i.exec(auth)?.[1];
-  return new URLSearchParams(query).get('token') ?? undefined;
+  const auth = (headers.authorization ?? '').trim();
+  if (auth) {
+    const bearer = /^bearer\s+(\S+)$/i.exec(auth);
+    if (bearer) return bearer[1];
+    // a raw value is the token itself; another scheme (Basic ...) carries none
+    if (!/\s/.test(auth)) return auth;
+  }
+  return new URLSearchParams(query).get('token') || undefined;
 }
 
 /** Unreserved characters (RFC 3986, section 2.3) written as escapes mean the same as the characters. */
@@ -210,18 +220,23 @@ export class DatasetPushInterceptor implements ShimInterceptor {
   private live = 0;
   private idleWaiters: Array<() => void> = [];
   private closed = false;
-  private readonly closing: Promise<'closed'>;
-  private closeNow: () => void = () => {};
+  private readonly closeWaiters = new Set<() => void>();
   private readonly sleepers = new Set<() => void>();
   private readonly want: string;
   private readonly tokenDigest: Buffer;
   private readonly held: HeldBytes;
+  /** Bytes this run's pushes hold. */
+  private mine = 0;
 
   constructor(private readonly o: DatasetPushOptions) {
     this.want = `/v2/datasets/${o.datasetId}/items`;
     this.tokenDigest = digest(o.token);
     this.held = o.testing?.held ?? processHeld;
-    this.closing = new Promise<'closed'>((r) => (this.closeNow = () => r('closed')));
+  }
+
+  /** @internal Tests: waiters left behind by finished pushes. */
+  waiting(): number {
+    return this.closeWaiters.size + this.sleepers.size;
   }
 
   /** Resolves when no push is queued or being uploaded. */
@@ -234,7 +249,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.closeNow();
+    for (const wake of [...this.closeWaiters]) wake();
     for (const wake of [...this.sleepers]) wake();
   }
 
@@ -267,9 +282,12 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     this.tail = new Promise<void>((r) => (release = r));
     let charged = 0;
     try {
-      const read = await this.read(raw, req.headers['content-encoding'], (n) => {
-        if (!this.held.tryAdd(n + CHUNK_OVERHEAD)) return false;
-        charged += n + CHUNK_OVERHEAD;
+      const read = await this.read(raw, req.headers['content-encoding'], deadline, (n) => {
+        const c = n + CHUNK_OVERHEAD;
+        if (this.mine + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN)) return false;
+        if (!this.held.tryAdd(c)) return false;
+        charged += c;
+        this.mine += c;
         return true;
       });
       if (!read.ok) {
@@ -282,6 +300,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
       if (body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf) body = body.subarray(3);
       const scan = scanBody(body);
       if (scan.tooDeep) return invalid('the body is nested too deeply');
+      if (scan.open) return invalid('the body is not valid JSON');
       if (scan.items > Math.min(MAX_PUSH_ITEMS, MAX_ITEMS)) return invalid('too many items');
       const turn = await this.turn(before, deadline);
       if (turn !== 'ok') return lateOrClosed(turn);
@@ -302,12 +321,14 @@ export class DatasetPushInterceptor implements ShimInterceptor {
       if (up === 'closed') return stopping();
       if (up === 'down') return unavailable(5, 'dataset storage is not reachable');
       for (const seg of segments) {
+        if (this.closed) return stopping();
         const out = await this.o.uploader.upload(seg);
         if (!out.ok) return this.refusal(out);
       }
       return created();
     } finally {
       this.held.sub(charged);
+      this.mine -= charged;
       // the next push goes on only when the one ahead is through, however this one ended
       void before.then(() => {
         release();
@@ -319,15 +340,21 @@ export class DatasetPushInterceptor implements ShimInterceptor {
   /** Waits for the push ahead; gives up at the deadline or when closed. */
   private async turn(before: Promise<void>, deadline: number): Promise<Turn> {
     let timer: NodeJS.Timeout | undefined;
+    let wake: () => void = () => {};
+    const closing = new Promise<'closed'>((r) => {
+      wake = () => r('closed');
+      this.closeWaiters.add(wake);
+    });
     const late = new Promise<'late'>((r) => {
       timer = setTimeout(() => r('late'), Math.max(0, deadline - Date.now()));
       timer.unref();
     });
     try {
-      const w = await Promise.race([before.then(() => 'ok' as const), late, this.closing]);
+      const w = await Promise.race([before.then(() => 'ok' as const), late, closing]);
       if (w !== 'ok') return w;
     } finally {
       clearTimeout(timer);
+      this.closeWaiters.delete(wake);
     }
     if (this.closed) return 'closed';
     return Date.now() >= deadline ? 'late' : 'ok';
@@ -415,6 +442,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
   private read(
     req: IncomingMessage,
     encoding: string | undefined,
+    deadline: number,
     hold: (n: number) => boolean
   ): Promise<Read> {
     const max = this.o.testing?.maxPushBytes ?? MAX_PUSH_BYTES;
@@ -464,6 +492,12 @@ export class DatasetPushInterceptor implements ShimInterceptor {
       stages.push(sink);
       let done = false;
       arm();
+      // the deadline holds while the body is read too: a trickling client cannot keep its bytes held
+      const cut = setTimeout(
+        () => source.destroy(new Error('deadline')),
+        Math.max(0, deadline - Date.now())
+      );
+      cut.unref();
       req.on('data', () => {
         if (!done) arm();
       });
@@ -472,6 +506,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
         (e: NodeJS.ErrnoException | null) => {
           done = true;
           clearTimeout(idle);
+          clearTimeout(cut);
           if (!e) return resolve({ ok: true, body: Buffer.concat(chunks) });
           if (busy)
             return resolve({
@@ -486,7 +521,10 @@ export class DatasetPushInterceptor implements ShimInterceptor {
             });
           if (
             !req.complete &&
-            (req.destroyed || e.message === 'stalled' || e.code === 'ECONNRESET')
+            (req.destroyed ||
+              e.message === 'stalled' ||
+              e.message === 'deadline' ||
+              e.code === 'ECONNRESET')
           )
             return resolve({
               ok: false,
