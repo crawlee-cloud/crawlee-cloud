@@ -23,7 +23,8 @@ export default tseslint.config(
             // The contract suite's own runner config (packages/contract-suite).
             "packages/*/vitest.contract.config.ts",
           ],
-          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 20,
+          // Test folders outgrew 20 files per package; each package lints in its own run.
+          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 100,
         },
         tsconfigRootDir: import.meta.dirname,
       },

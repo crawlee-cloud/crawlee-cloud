@@ -51,6 +51,12 @@ import {
   type ProxyHandle,
 } from './proxy/runProxy.js';
 import { LABEL_SHIM, RunShims, type ShimFactory, type ShimHandle } from './shim/runShim.js';
+import { DatasetPushInterceptor } from './shim/datasetPush.js';
+import type { ShimInterceptor } from './shim/server.js';
+import { SegmentUploader, defaultSleep, type UploadOutcome } from './segments/uploader.js';
+import { putSegment } from './segments/put.js';
+import { SeqStore } from './segments/seqStore.js';
+import { ModeStore } from './segments/modeStore.js';
 
 export type Send = (m: Record<string, unknown>) => void;
 /** Sends a frame only the host's `welcome.features` allows; the connection drops it otherwise. */
@@ -74,6 +80,8 @@ export interface RunTiming {
   logRefillMs: number;
   /** A finished run's container is kept at most this long for the final ack; then it is removed. */
   keepMs: number;
+  /** After the container ends, how long the run's dataset pushes may take to reach the host before the run fails. */
+  uploadDrainMs: number;
 }
 
 const DEFAULT_TIMING: Omit<RunTiming, 'leaseGraceMs'> = {
@@ -86,6 +94,8 @@ const DEFAULT_TIMING: Omit<RunTiming, 'leaseGraceMs'> = {
   logBurst: 40,
   logRefillMs: 50,
   keepMs: 15 * 60_000,
+  // under keepMs: the final status must still be sent while the container is kept
+  uploadDrainMs: 10 * 60_000,
 };
 
 export const LABEL_RUNNER = 'crawlee-cloud.runner';
@@ -98,6 +108,11 @@ export const LABEL_METAMORPH = 'crawlee-cloud.metamorph-n';
 export const LABEL_MEMORY = 'crawlee-cloud.memory-mb';
 /** On the container a metamorph started with its own input: the key of that record, for a runner restart. */
 export const LABEL_INPUT_KEY = 'crawlee-cloud.input-key';
+/** `1` on a container whose default-dataset pushes go to the host as segments (decided once per epoch). */
+export const LABEL_SEGMENTS = 'crawlee-cloud.segments';
+/** The run's default dataset id, when it is in segment mode. */
+export const LABEL_DATASET = 'crawlee-cloud.dataset';
+const SEGMENT_ID = /^[A-Za-z0-9]{1,64}$/;
 
 /** The API's frame limit is 80 KB: stay clear of it, and of the 64 KB batch limit. */
 const MAX_FRAME_BYTES = 60_000;
@@ -117,6 +132,8 @@ const DEFAULT_LEASE_TTL_MS = 180_000;
 export interface Link {
   connected: () => boolean;
   congested: () => boolean;
+  /** Connected, and the host listed `feature` in its welcome. Absent: false. */
+  canSend?: (feature: RunnerFeature) => boolean;
 }
 
 type Status = 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'ABORTED' | 'TIMED_OUT';
@@ -174,6 +191,27 @@ interface Run {
   onNetwork: boolean;
   /** The run's API shim, when the container reaches the API through one. */
   shim: ShimHandle | null;
+  /** `finish` is waiting for the run's dataset pushes. */
+  finalizing?: boolean;
+  /** The run's dataset segments: set when the run is in segment mode (the whole epoch). */
+  segments: SegmentMode | null;
+  /** The run's container carries `LABEL_SEGMENTS=1`: its seq file and mode record are removed with the run. */
+  segmentFiles: boolean;
+  /** The dataset label of such a container (carried to its next one, also when this process cannot use it). */
+  segmentDataset: string;
+}
+
+interface SegmentMode {
+  datasetId: string;
+  /** The run's own API token, which the interceptor recognises its pushes by. */
+  token: string;
+  uploader: SegmentUploader;
+  push: DatasetPushInterceptor;
+  /** The code of the last upload that failed with nothing stored after it; cleared by a later success. */
+  failed: string | null;
+  closed: boolean;
+  /** Set once a push was refused `storage_limit`: the run ends FAILED whatever came after. */
+  sticky: string | null;
 }
 
 export class RunManager {
@@ -194,6 +232,8 @@ export class RunManager {
   private tokens: number;
   private tokensAt = Date.now();
   private watchdog: NodeJS.Timeout | null = null;
+  /** The process is ending or the API let go of everything: no status goes out and no timer starts any more. */
+  private disposed = false;
   private readonly proxies: RunProxies;
   private readonly shims: RunShims;
 
@@ -213,6 +253,12 @@ export class RunManager {
       apiShim?: ShimFactory;
       /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
       inContainer?: () => boolean;
+      /** @internal Tests only: the uploader's own knobs (never from config or a frame). */
+      segmentTesting?: {
+        allowLoopbackHttp?: boolean;
+        answerTimeoutMs?: number;
+        putTimeoutMs?: number;
+      };
     } = {}
   ) {
     this.proxies = new RunProxies(docker, {
@@ -442,6 +488,9 @@ export class RunManager {
       inputKey: 'INPUT',
       onNetwork: false,
       shim: null,
+      segments: null,
+      segmentFiles: false,
+      segmentDataset: '',
     };
     this.runs.set(runId, run);
     this.ensureWatchdog();
@@ -477,6 +526,9 @@ export class RunManager {
     const run = this.runs.get(runId);
     if (!run || (epoch !== 0 && epoch !== run.epoch)) return;
     run.revoked = true;
+    this.closeSegments(run);
+    // the container's API calls stop now, before Docker is asked anything
+    if (run.shim) void run.shim.shim.close().catch(() => {});
     for (const w of run.ackWaiters.splice(0)) w.resolve(false);
     // `begin` is still creating things: it sees the flag after its next await, removes what it made, and forgets the
     // run. Forgetting it here would free its volume names while a create is in flight. But a docker call that hangs
@@ -488,6 +540,20 @@ export class RunManager {
     }
     // a forced removal stops a running container, and also takes one that was created but not started yet
     void this.cleanup(run).then(() => this.forget(run));
+  }
+
+  /** A host frame about a dataset segment (a grant, a receipt, an error): to the run it names. */
+  onUploadFrame(m: Record<string, unknown>): void {
+    if (typeof m.runId !== 'string') return;
+    const run = this.runs.get(m.runId);
+    if (!run?.segments || run.revoked) return;
+    // a frame of another epoch is the uploader's to ignore (error frames carry none)
+    run.segments.uploader.onFrame(m);
+  }
+
+  /** The socket is gone: an answer a segment upload waits for is lost. */
+  onLinkDown(): void {
+    for (const run of this.runs.values()) run.segments?.uploader.onDisconnect();
   }
 
   onBackpressure(): void {
@@ -507,6 +573,7 @@ export class RunManager {
 
   /** The API refused everything about this socket's runs, or the process is ending: nothing to do but let go. */
   dispose(): void {
+    this.disposed = true;
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = null;
     for (const run of this.runs.values()) {
@@ -514,6 +581,8 @@ export class RunManager {
       if (run.logTimer) clearTimeout(run.logTimer);
       // the process is ending: a container left running gets its shim back from the next process (`recover`)
       if (run.shim) void run.shim.shim.close().catch(() => {});
+      // its seq file stays: the next process continues from it
+      this.closeSegments(run);
     }
   }
 
@@ -616,6 +685,9 @@ export class RunManager {
         inputKey: c.labels[LABEL_INPUT_KEY] || 'INPUT',
         onNetwork: false,
         shim: null,
+        segments: null,
+        segmentFiles: c.labels[LABEL_SEGMENTS] === '1',
+        segmentDataset: c.labels[LABEL_DATASET] ?? '',
       };
       this.runs.set(runId, run);
       this.ensureWatchdog();
@@ -650,7 +722,11 @@ export class RunManager {
       void (async () => {
         if (c.running && c.labels[LABEL_SHIM] === '1') {
           try {
-            run.shim = await this.shims.restore(this.runLabels(run), c);
+            run.shim = await this.shims.restore(
+              this.runLabels(run),
+              c,
+              await this.restoredSegments(run, c)
+            );
           } catch (e) {
             const why = e instanceof ProxySetupError ? e.message : 'unexpected error';
             // never a reason to fail the run: its API calls fail until it ends, the Actor itself keeps running
@@ -661,10 +737,11 @@ export class RunManager {
           if (run.shim) {
             if (run.revoked || !run.active) {
               await run.shim.shim.close().catch(() => {});
+              this.closeSegments(run);
               return;
             }
             this.log(`run ${runId}: API shim restored`);
-          }
+          } else this.closeSegments(run);
         }
         if (c.running && proxyMode) {
           try {
@@ -882,7 +959,8 @@ export class RunManager {
             `ccrun-${runId}-${epoch}-api`,
             this.runLabels(run),
             run.proxy?.networkId ?? null,
-            (h) => (run.shim = h)
+            (h) => (run.shim = h),
+            await this.segmentsFor(run, spec, token)
           )
           .catch((e: unknown) => {
             if (e instanceof NetworkPoolsError) this.noNetworkUntil = Date.now() + NO_NETWORK_MS;
@@ -902,6 +980,7 @@ export class RunManager {
           ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
           ...(px ? { [LABEL_PROXY]: px.mode } : {}),
           ...(sh ? { [LABEL_SHIM]: '1' } : {}),
+          ...this.segmentLabels(run),
         },
         memoryMb: spec.memoryMb,
         cpus: Math.max(0.05, (this.cfg.cpus * spec.memoryMb) / this.cfg.memoryMb),
@@ -1328,6 +1407,16 @@ export class RunManager {
     // before the container). Going to a container with no network is allowed: it gets no shim, as with the proxy.
     if (!noNet && !run.shim && this.cfg.apiShim && spec.env.APIFY_TOKEN)
       return refuse('spec_shim_changed');
+    // the run's dataset mode is fixed for the epoch: another token or default dataset would put its pushes elsewhere
+    if (
+      !noNet &&
+      // a run blocked at restore (the label without a matching record) has no mode to compare with: it stays as it is
+      ((run.segmentFiles && !run.segments) ||
+        (run.segments &&
+          (spec.env.APIFY_TOKEN !== run.segments.token ||
+            spec.env.APIFY_DEFAULT_DATASET_ID !== run.segments.datasetId)))
+    )
+      return refuse('spec_segments_changed');
     if (
       !isAllowed(spec.image.ref, this.cfg.allowedImages) ||
       !isAllowed(repo, this.cfg.allowedImages)
@@ -1436,6 +1525,7 @@ export class RunManager {
           ...(run.deadline ? { [LABEL_DEADLINE]: String(run.deadline) } : {}),
           ...(px ? { [LABEL_PROXY]: px.mode } : {}),
           ...(sh ? { [LABEL_SHIM]: '1' } : {}),
+          ...this.segmentLabels(run),
           ...(run.inputKey !== 'INPUT' ? { [LABEL_INPUT_KEY]: run.inputKey } : {}),
         },
         // the run's memory is kept (it is what the slot was reserved for), and so is its timeout
@@ -1614,6 +1704,137 @@ export class RunManager {
     }
   }
 
+  /**
+   * Labels that carry the run's segment mode over to its next container (metamorph, reboot) and a restarted runner.
+   * Always both, so a label an image bakes in is overridden: a forward-mode run says `0`.
+   */
+  private segmentLabels(run: Run): Record<string, string> {
+    return {
+      [LABEL_SEGMENTS]: run.segmentFiles ? '1' : '0',
+      [LABEL_DATASET]: run.segments?.datasetId ?? run.segmentDataset,
+    };
+  }
+
+  private makeSegments(run: Run, datasetId: string, token: string): ShimInterceptor {
+    const t = this.deps.segmentTesting;
+    const uploader = new SegmentUploader({
+      runId: run.runId,
+      epoch: run.epoch,
+      datasetId,
+      store: new SeqStore(this.cfg.dataDir, run.runId, run.epoch),
+      send: (f) => {
+        if (!this.link.connected()) return false;
+        this.send(f);
+        return true;
+      },
+      canSend: () => this.link.connected() && (this.link.canSend?.('segment_upload') ?? false),
+      put: (req) =>
+        putSegment(req, { ...(t?.allowLoopbackHttp ? { allowLoopbackHttp: true } : {}) }),
+      now: () => (this.deps.now ?? Date.now)(),
+      sleep: defaultSleep,
+      ...(t?.allowLoopbackHttp ? { allowLoopbackHttp: true } : {}),
+      ...(t?.answerTimeoutMs ? { answerTimeoutMs: t.answerTimeoutMs } : {}),
+      ...(t?.putTimeoutMs ? { putTimeoutMs: t.putTimeoutMs } : {}),
+    });
+    // the interceptor sees the uploader through this wrapper, which remembers whether the last push was stored
+    const tracked = {
+      upload: async (segment: Parameters<SegmentUploader['upload']>[0]): Promise<UploadOutcome> => {
+        const out = await uploader.upload(segment);
+        if (out.ok) seg.failed = null;
+        else if (!('leaseLost' in out) && out.code !== 'closed') {
+          seg.failed = out.code;
+          if (out.code === 'storage_limit') seg.sticky = out.code;
+        }
+        return out;
+      },
+    };
+    const push = new DatasetPushInterceptor({
+      datasetId,
+      runId: run.runId,
+      token,
+      uploader: tracked,
+      canSend: () => this.link.connected() && (this.link.canSend?.('segment_upload') ?? false),
+      onLeaseLost: () => {
+        this.log(`run ${run.runId}: the host no longer holds this lease; stopping the run`);
+        this.onRevoked(run.runId, run.epoch);
+      },
+      onFault: (code) => this.log(`run ${run.runId}: dataset upload failed (${code})`),
+    });
+    const seg: SegmentMode = {
+      datasetId,
+      token,
+      uploader,
+      push,
+      failed: null,
+      closed: false,
+      sticky: null,
+    };
+    run.segments = seg;
+    run.segmentFiles = true;
+    run.segmentDataset = datasetId;
+    return push;
+  }
+
+  /** The decision for a new epoch: see the README, "Dataset segments". It is recorded beside the seq file. */
+  private async segmentsFor(
+    run: Run,
+    spec: JobSpec,
+    token: string | undefined
+  ): Promise<ShimInterceptor[]> {
+    const dataset = spec.env.APIFY_DEFAULT_DATASET_ID;
+    if (
+      !token ||
+      !this.cfg.apiShim ||
+      !this.link.canSend?.('segment_upload') ||
+      !dataset ||
+      !SEGMENT_ID.test(dataset) ||
+      !SEGMENT_ID.test(run.runId)
+    )
+      return [];
+    try {
+      await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).write(dataset);
+    } catch {
+      this.log(`run ${run.runId}: could not record the dataset mode; its pushes go to the API`);
+      return [];
+    }
+    return [this.makeSegments(run, dataset, token)];
+  }
+
+  /**
+   * A restarted runner brings back what the container's labels say, not what the host lists now, and only when the
+   * mode record it wrote agrees. A label with no matching record is never forwarded: that run's pushes answer 503.
+   */
+  private async restoredSegments(run: Run, c: ContainerInfo): Promise<ShimInterceptor[]> {
+    if (c.labels[LABEL_SEGMENTS] !== '1') return [];
+    const dataset = c.labels[LABEL_DATASET];
+    const token = c.env?.APIFY_TOKEN;
+    if (token) {
+      const mode = await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).read();
+      if (
+        mode.kind === 'found' &&
+        dataset &&
+        SEGMENT_ID.test(dataset) &&
+        mode.datasetId === dataset
+      )
+        return [this.makeSegments(run, dataset, token)];
+    }
+    this.log(
+      `run ${run.runId}: the container says its dataset goes to the host, but the runner has no matching record; its dataset pushes are refused`
+    );
+    const own = c.env?.APIFY_DEFAULT_DATASET_ID || dataset;
+    if (!own) return [];
+    return [
+      new DatasetPushInterceptor({
+        datasetId: own,
+        runId: run.runId,
+        token: token ?? '',
+        blockAll: true,
+        uploader: { upload: () => Promise.resolve({ ok: false, code: 'closed' }) },
+        canSend: () => false,
+      }),
+    ];
+  }
+
   /** Declines a run that already reserved a slot, before the accept. */
   private refuse(run: Run, reason: string): void {
     this.log(`declined run ${run.runId}: ${reason}`);
@@ -1639,7 +1860,57 @@ export class RunManager {
     });
   }
 
+  /**
+   * Ends the run with `status`. A run in segment mode first waits for its dataset pushes to be on the host (the host
+   * takes a report only before the terminal status), and a push that could not be stored fails a `SUCCEEDED`.
+   */
   private finish(run: Run, status: Status, message?: string): void {
+    if (this.disposed) return;
+    if (run.revoked) return this.forget(run);
+    const seg = run.segments;
+    if (run.finalizing) return;
+    if (!seg || seg.closed) return this.finishNow(run, status, message);
+    run.finalizing = true;
+    void this.drainSegments(run, seg).then((drained) => {
+      run.finalizing = false;
+      if (this.disposed) return;
+      if (run.revoked) return this.forget(run);
+      if (drained === null) return this.finishNow(run, status, message);
+      const why = `dataset items could not be stored (${drained.replace(/[^a-z0-9_]/g, '').slice(0, 40) || 'refused'})`;
+      if (status === 'SUCCEEDED') return this.finishNow(run, 'FAILED', why);
+      this.finishNow(
+        run,
+        status,
+        status === 'FAILED' ? message : message ? `${message}; ${why}` : why
+      );
+    });
+  }
+
+  private async drainSegments(run: Run, seg: SegmentMode): Promise<string | null> {
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<'timeout'>((r) => {
+      timer = setTimeout(() => r('timeout'), this.timing.uploadDrainMs);
+      timer.unref?.();
+    });
+    const r = await Promise.race([seg.push.idle().then(() => 'idle' as const), timedOut]);
+    clearTimeout(timer);
+    // idle: nothing in flight or queued; the container has exited, so nothing new arrives. Either way no more uploads.
+    this.closeSegments(run);
+    if (r === 'timeout') return 'upload_timeout';
+    return seg.sticky ?? seg.failed;
+  }
+
+  /** Stops the run's pushes and uploads (idempotent); a request that comes later gets a 503. */
+  private closeSegments(run: Run): void {
+    const seg = run.segments;
+    if (!seg || seg.closed) return;
+    seg.closed = true;
+    seg.push.close();
+    seg.uploader.close();
+  }
+
+  private finishNow(run: Run, status: Status, message?: string): void {
+    if (this.disposed) return;
     if (run.revoked) return this.forget(run);
     run.starting = false;
     run.active = false;
@@ -1668,10 +1939,21 @@ export class RunManager {
     this.finish(run, 'FAILED', message);
   }
 
+  private async removeSegmentFiles(run: Run): Promise<void> {
+    // a live uploader removes the seq file through its own store, which waits for a write-ahead still in flight; a
+    // fresh store knows nothing of that write and could not
+    if (run.segments) await run.segments.uploader.forget().catch(() => {});
+    else await new SeqStore(this.cfg.dataDir, run.runId, run.epoch).remove().catch(() => {});
+    await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).remove().catch(() => {});
+  }
+
   private forget(run: Run): void {
     // a safety net: every path that ends a run has closed it by now (cleanup, finish)
     if (run.proxy) void run.proxy.gateway.close().catch(() => {});
     if (run.shim) void run.shim.shim.close().catch(() => {});
+    this.closeSegments(run);
+    // the seq file and the mode record go by name: also for a recovered container that was never given an uploader
+    if (run.segmentFiles) void this.removeSegmentFiles(run);
     if (run.timeout) clearTimeout(run.timeout);
     if (run.logTimer) clearTimeout(run.logTimer);
     if (run.keepTimer) clearTimeout(run.keepTimer);

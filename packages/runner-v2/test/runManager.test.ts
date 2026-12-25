@@ -249,6 +249,8 @@ describe('RunManager: a run', () => {
       [LABEL_RUN]: 'run1',
       [LABEL_EPOCH]: '1',
       'crawlee-cloud.memory-mb': '512',
+      'crawlee-cloud.segments': '0',
+      'crawlee-cloud.dataset': '',
     });
     expect(c.req.env).toEqual({ APIFY_TOKEN: 'tok' });
     expect(rm.capacity()).toEqual({ slots: 2, memoryMb: 1024 }); // total, not free

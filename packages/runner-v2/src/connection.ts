@@ -95,6 +95,7 @@ export class RunnerConnection {
     deps.runs?.setLink({
       connected: () => this.connected && this.ws?.readyState === WebSocket.OPEN,
       congested: () => (this.ws?.bufferedAmount ?? 0) > CONGESTED_BYTES,
+      canSend: (feature) => this.canSend(feature),
     });
   }
 
@@ -184,6 +185,7 @@ export class RunnerConnection {
       this.connected = false;
       this.features = new Set();
       if (this.ws === ws) this.ws = null;
+      if (was) this.deps.runs?.onLinkDown();
       if (was) this.log(`disconnected (${code}${reason.length ? ` ${String(reason)}` : ''})`);
       const why = fatal ?? FATAL_CLOSES.get(code);
       if (why) {
@@ -299,6 +301,9 @@ export class RunnerConnection {
         if (typeof m.runId === 'string' && typeof m.epoch === 'number')
           this.send(ws, { type: 'decline', runId: m.runId, epoch: m.epoch });
         return;
+      case 'segment_upload_url':
+      case 'segment_reported':
+        return this.deps.runs?.onUploadFrame(m);
       case 'metamorph':
         return this.deps.runs?.onMetamorph(m);
       case 'reboot':
@@ -333,6 +338,15 @@ export class RunnerConnection {
       }
       case 'error':
         if (m.code === 'backpressure') this.deps.runs?.onBackpressure();
+        // an answer to a segment request names the run and the seq: the run's uploader takes it. Only the code is
+        // logged for it, never the host's text.
+        if (typeof m.seq === 'number' && typeof m.runId === 'string') {
+          this.deps.runs?.onUploadFrame(m);
+          this.log(
+            `API error: ${typeof m.code === 'string' && /^[a-z0-9_]{1,64}$/.test(m.code) ? m.code : 'invalid'}`
+          );
+          return;
+        }
         this.log(
           `API error: ${typeof m.code === 'string' ? m.code : ''} ${typeof m.message === 'string' ? m.message : ''}`.trim()
         );

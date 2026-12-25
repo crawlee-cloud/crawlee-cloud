@@ -19,7 +19,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { pipeline, PassThrough, Transform, type Readable } from 'node:stream';
-import { createBrotliDecompress } from 'node:zlib';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { errorBody } from './server.js';
 
 /** Largest decoded brotli body forwarded. */
@@ -137,8 +137,8 @@ const hasBody = (h: http.IncomingHttpHeaders) =>
   h['transfer-encoding'] !== undefined ||
   (h['content-length'] ?? '0').trim().replace(/^0+/, '') !== '';
 
-/** Counts bytes and fails the stream past `max`. */
-function limit(max: number): Transform {
+/** Counts bytes and fails the stream past `max` (error code `ERR_DECODED_TOO_LARGE`). */
+export function limit(max: number): Transform {
   let n = 0;
   return new Transform({
     transform(chunk: Buffer, _enc, cb) {
@@ -158,6 +158,27 @@ function fail(res: http.ServerResponse, status: number, type: string, message: s
   res.statusCode = status;
   res.setHeader('content-type', 'application/json');
   res.end(errorBody(type, message));
+}
+
+/**
+ * The decoder for a request's `content-encoding`: `null` when the body is not encoded (none, or `identity`),
+ * `undefined` when the encoding is not one this shim reads (`br`, `gzip`, `x-gzip`, `deflate`).
+ */
+export function bodyDecoder(encoding: string | undefined): Transform | null | undefined {
+  switch ((encoding ?? '').trim().toLowerCase()) {
+    case '':
+    case 'identity':
+      return null;
+    case 'br':
+      return createBrotliDecompress();
+    case 'gzip':
+    case 'x-gzip':
+      return createGunzip();
+    case 'deflate':
+      return createInflate();
+    default:
+      return undefined;
+  }
 }
 
 const isBrotli = (v: string | undefined) => v?.trim().toLowerCase() === 'br';
