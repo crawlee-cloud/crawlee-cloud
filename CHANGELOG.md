@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **`startedBefore` includes the run it was read from** — `started_at` is stored in microseconds but returned in milliseconds, so `GET /v2/actor-runs?startedBefore=<a run's startedAt>` left that run out. The bound is now compared in milliseconds.
 - **API shim and proxy gateway review follow-ups (runner-v2).** Record keys containing a slash (`a/b`, sent by apify-client as `a%2Fb`) now work through the shim: an encoded `%2F` or `%5C` is accepted only in the final key segment of `/v2/key-value-stores/<id>/records/<key>` and forwarded exactly as received (everywhere else, and for keys that decode to `.`/`..` or hold `%00`, it is still 400). A body that goes over the decoded-size cap while the container is still sending now gets its 413 (it was reset). `close()` called while `start()` is pending no longer leaves the listener of the API shim or the proxy gateway behind. A stale network of the same name that holds the only free /24 of `RUNNER_NETWORK_POOL` is removed and the create retried instead of failing the run with "address pool is full". README: shim-enabled containers must finish before rolling back to a runner without the shim.
 
 ### Security
