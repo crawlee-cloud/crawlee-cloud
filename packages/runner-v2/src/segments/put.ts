@@ -55,13 +55,15 @@ const defaultLookup: LookupFn = (host) =>
 /** `localhost` is not here: a name is resolved by the system, a literal is not. */
 const LOCAL_NAMES = new Set(['127.0.0.1', '::1']);
 
-/** The checked address to connect to, 'refused', or null when the name cannot be resolved in time. */
+type Picked = { kind: 'ip'; ip: string } | { kind: 'refused' } | { kind: 'unresolved' };
+
+/** The checked address to connect to, a refusal, or "unresolved" when the name cannot be resolved in time. */
 async function pickAddress(
   host: string,
   loopbackOk: boolean,
   o: PutOptions,
   signal?: AbortSignal
-): Promise<string | 'refused' | null> {
+): Promise<Picked> {
   const refused = o.isRefused ?? isRefusedAddress;
   const blocked = (ip: string): boolean => {
     if (loopbackOk) {
@@ -91,10 +93,10 @@ async function pickAddress(
       if (onAbort) signal?.removeEventListener('abort', onAbort);
     }
   }
-  if (ips.length === 0) return null;
+  if (ips.length === 0) return { kind: 'unresolved' };
   // One resolution, every address checked, the first connected to: the answer cannot change between check and use.
-  for (const ip of ips) if (blocked(ip)) return 'refused';
-  return ips[0] as string;
+  for (const ip of ips) if (blocked(ip)) return { kind: 'refused' };
+  return { kind: 'ip', ip: ips[0] as string };
 }
 
 export async function putSegment(req: PutRequest, o: PutOptions = {}): Promise<PutResult> {
@@ -112,9 +114,10 @@ export async function putSegment(req: PutRequest, o: PutOptions = {}): Promise<P
   }
   if (u.username || u.password) return { kind: 'refused' };
   const loopbackOk = !secure && o.allowLoopbackHttp === true;
-  const ip = await pickAddress(host, loopbackOk, o, req.signal);
-  if (ip === 'refused') return { kind: 'refused' };
-  if (ip === null) return { kind: 'network' };
+  const picked = await pickAddress(host, loopbackOk, o, req.signal);
+  if (picked.kind === 'refused') return { kind: 'refused' };
+  if (picked.kind === 'unresolved') return { kind: 'network' };
+  const ip = picked.ip;
   const family = net.isIP(ip) === 6 ? 6 : 4;
   // the wall clock of this one attempt, connect to headers; a socket-idle timeout would never fire on a host that drips
   const timeoutMs = Math.max(1, req.timeoutMs ?? o.timeoutMs ?? 120_000);

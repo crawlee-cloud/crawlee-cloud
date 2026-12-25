@@ -1750,6 +1750,7 @@ export class RunManager {
     };
     const push = new DatasetPushInterceptor({
       datasetId,
+      runId: run.runId,
       token,
       uploader: tracked,
       canSend: () => this.link.connected() && (this.link.canSend?.('segment_upload') ?? false),
@@ -1822,14 +1823,16 @@ export class RunManager {
     );
     const own = c.env?.APIFY_DEFAULT_DATASET_ID || dataset;
     if (!own) return [];
-    const blocked = new DatasetPushInterceptor({
-      datasetId: own,
-      token: token ?? '',
-      uploader: { upload: () => Promise.resolve({ ok: false, code: 'closed' }) },
-      canSend: () => false,
-    });
-    blocked.close();
-    return [blocked];
+    return [
+      new DatasetPushInterceptor({
+        datasetId: own,
+        runId: run.runId,
+        token: token ?? '',
+        blockAll: true,
+        uploader: { upload: () => Promise.resolve({ ok: false, code: 'closed' }) },
+        canSend: () => false,
+      }),
+    ];
   }
 
   /** Declines a run that already reserved a slot, before the accept. */
@@ -1937,7 +1940,10 @@ export class RunManager {
   }
 
   private async removeSegmentFiles(run: Run): Promise<void> {
-    await new SeqStore(this.cfg.dataDir, run.runId, run.epoch).remove().catch(() => {});
+    // a live uploader removes the seq file through its own store, which waits for a write-ahead still in flight; a
+    // fresh store knows nothing of that write and could not
+    if (run.segments) await run.segments.uploader.forget().catch(() => {});
+    else await new SeqStore(this.cfg.dataDir, run.runId, run.epoch).remove().catch(() => {});
     await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).remove().catch(() => {});
   }
 

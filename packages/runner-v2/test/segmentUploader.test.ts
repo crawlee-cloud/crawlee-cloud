@@ -606,17 +606,43 @@ describe('putSegment address pinning', () => {
 const tick = (): Promise<void> => new Promise((res) => setImmediate(res));
 
 describe('fix round: a report already sent is never replaced by a second upload', () => {
-  it('report stored, answers lost for 16 minutes, then answered: one key, one segment_upload', async () => {
+  it('report stored, answers lost for 8 minutes, then answered: one key, one segment_upload', async () => {
     const r = await rig();
     const orig = r.host.reply;
     r.host.reply = (m) => {
-      if (m.type === 'segment_reported' && r.clock.t < T0 + 960_000) return;
+      if (m.type === 'segment_reported' && r.clock.t < T0 + 480_000) return;
       orig(m);
     };
     const out = await r.up.upload(r.seg);
     expect(out).toMatchObject({ ok: true });
     expect(seqsOf(r)).toHaveLength(1);
     expect(r.host.stored.size).toBe(1);
+  });
+
+  it('a host that never answers the report: 20 reports, then report_timeout, never a second upload', async () => {
+    const r = await rig();
+    const orig = r.host.reply;
+    r.host.reply = (m) => {
+      if (m.type === 'segment_reported') return;
+      orig(m);
+    };
+    const out = await r.up.upload(r.seg);
+    expect(out).toEqual({ ok: false, code: 'report_timeout' });
+    expect(seqsOf(r)).toHaveLength(1);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(20);
+    expect(r.host.stored.size).toBe(1);
+  });
+
+  it('19 lost report answers, then answered: stored', async () => {
+    const r = await rig();
+    const orig = r.host.reply;
+    let lost = 0;
+    r.host.reply = (m) => {
+      if (m.type === 'segment_reported' && lost++ < 19) return;
+      orig(m);
+    };
+    expect(await r.up.upload(r.seg)).toMatchObject({ ok: true });
+    expect(seqsOf(r, 'segment_report')).toHaveLength(20);
   });
 });
 

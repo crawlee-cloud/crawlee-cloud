@@ -9,7 +9,9 @@
  *
  * Nothing here loops without waiting. Every fresh start of a segment (a `Restart`) counts against one budget per
  * segment, a grant does not reset it, and waits at least a second; once a segment has used 20 restarts or 30 minutes
- * of connected time it is given up with `gave_up`.
+ * of connected time it is given up with `gave_up`. A report that was sent is sent again until the host answers, but
+ * only for 20 consecutive timeouts or losses with no answer; then the upload ends with `report_timeout` (the segment
+ * is never uploaded again).
  */
 import {
   MAX_SEGMENT_SEQ,
@@ -55,6 +57,8 @@ const OPEN_GRANT_MS = GRANT_TTL_MS + REPORT_WINDOW_MS;
 const OPEN_GRANT_MARGIN_MS = 10_000;
 /** Fresh-seq retries caused by anything else the data host says; a hostile or broken host cannot loop us forever. */
 const MAX_PUT_BUMPS = 8;
+/** Consecutive report timeouts or losses, with no answer from the host, before the upload ends with `report_timeout`. */
+export const MAX_SILENT_REPORTS = 20;
 const MAX_BAD_BODY = 2;
 
 export type UploadOutcome =
@@ -496,6 +500,7 @@ export class SegmentUploader {
     // the first report is sent.
     let sentOnce = false;
     let unsent = 0;
+    let silent = 0;
     for (;;) {
       await this.connected();
       if (!sentOnce && d.now() >= reportBy) throw new Restart();
@@ -514,7 +519,12 @@ export class SegmentUploader {
       }
       sentOnce = true;
       unsent = 0;
-      if (ans.kind === 'timeout' || ans.kind === 'lost') continue;
+      if (ans.kind === 'timeout' || ans.kind === 'lost') {
+        // the host never answered: after this many tries the upload ends (the segment is never uploaded again)
+        if (++silent >= MAX_SILENT_REPORTS) throw new Permanent('report_timeout');
+        continue;
+      }
+      silent = 0;
       if (ans.kind === 'reported') {
         this.openGrants.delete(seq);
         return {

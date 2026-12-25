@@ -12,6 +12,7 @@ import type { Identity } from '../src/identity.js';
 import type { JobSpec } from '../src/jobSpec.js';
 import { LABEL_DATASET, LABEL_SEGMENTS, RunManager } from '../src/runManager.js';
 import { ModeStore } from '../src/segments/modeStore.js';
+import { nodeSeqOps } from '../src/segments/seqStore.js';
 import { ApiShim, type ShimOptions } from '../src/shim/server.js';
 import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
 import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
@@ -580,6 +581,73 @@ describe('segment mode: fix round 1', () => {
     expect(forwarded(r)).toEqual([]);
     expect(uploads(r)).toHaveLength(0);
     expect(r.logs.join('\n')).toContain('no matching record');
+  });
+
+  it('a blocked run answers 503 to a push with another token, none, or by run id, and never forwards', async () => {
+    const r = await rig();
+    await r.start();
+    r.rm.dispose();
+    await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
+    await rmDir(modeFile(r));
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    const s = r.shims[1];
+    s.setAllowedClients(['127.0.0.1']);
+    const base = `http://127.0.0.1:${s.address?.port}`;
+    for (const [path, auth] of [
+      ['/v2/datasets/ds1/items', 'Bearer other'],
+      ['/v2/datasets/ds1/items', ''],
+      ['/v2/actor-runs/run1/dataset/items', 'Bearer tok'],
+      ['/v2/acts/a~b/runs/last/dataset/items', 'Bearer tok'],
+    ] as const) {
+      const res = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(auth ? { authorization: auth } : {}) },
+        body: '[{"a":1}]',
+      });
+      expect(res.status, path + auth).toBe(503);
+    }
+    expect(forwarded(r)).toEqual([]);
+    expect(r.posts.filter((p) => p.startsWith('POST'))).toEqual([]);
+    expect(uploads(r)).toHaveLength(0);
+  });
+
+  it('forget while the seq write-ahead is in flight leaves no seq file behind', async () => {
+    const r = await rig();
+    await r.start();
+    const realWrite = nodeSeqOps.writeFile;
+    let open: () => void = () => {};
+    const gate = new Promise<void>((res) => (open = res));
+    let entered = false;
+    // the first write of the seq file is held: the removal runs while the write-ahead is under way
+    nodeSeqOps.writeFile = async (file, data) => {
+      if (file.includes('run1-1.json')) {
+        entered = true;
+        await gate;
+      }
+      return realWrite(file, data);
+    };
+    try {
+      const push = r
+        .client()
+        .dataset('ds1')
+        .pushItems(item(1))
+        .catch(() => {});
+      await until(() => entered);
+      r.rm.onRevoked('run1', 1);
+      await pause(150);
+      open();
+      await push;
+      await pause(150);
+      const left = (await readdir(join(r.dataDir, 'uploads'))).filter((n) =>
+        n.startsWith('run1-1')
+      );
+      expect(left).toEqual([]);
+    } finally {
+      nodeSeqOps.writeFile = realWrite;
+      open();
+    }
   });
 
   it('a restart with a record for another dataset: refused the same way', async () => {

@@ -2,9 +2,13 @@
  * Takes over the Actor's item pushes to its run's default dataset while the run uploads segments: each push becomes
  * one or more segments, stored and reported before the Actor is answered 201.
  *
- *  - Only `POST /v2/datasets/<defaultDatasetId>/items` (the query is ignored) carrying THIS run's own token is
- *    taken, and only while segment mode is on. Anything else returns `undefined` before a byte of the body is read,
- *    so it is forwarded untouched (the API decides about a request with no or another token).
+ *  - `POST /v2/datasets/<defaultDatasetId>/items` and `POST /v2/actor-runs/<ownRunId>/dataset/items` (the query is
+ *    ignored) carrying THIS run's own token are taken: both reach the same dataset, so neither may go to the API.
+ *    `POST /v2/acts/<id>/runs/last/dataset/items` and `POST /v2/actor-tasks/<id>/runs/last/dataset/items` with the
+ *    run's own token cannot be resolved here ("last" is the host's to say), so they answer 503 and are never
+ *    forwarded. Anything else (another dataset or run id, no or another token) returns `undefined` before a byte of
+ *    the body is read, so it is forwarded untouched. A blocked run (`blockAll`) answers every push path 503
+ *    whatever the token.
  *  - One push, one grant, one PUT, one report, then the answer: nothing is acknowledged that is not stored, and
  *    nothing is left to flush at the end. The uploader holds one grant at a time, so pushes queue in arrival order
  *    (at most `MAX_QUEUED` of them, and `MAX_HELD_BYTES` of bodies for the whole process; past that, 503). A push
@@ -14,6 +18,7 @@
  *    started it is not cancelled: delivery is at-least-once, so a client that retries after a timeout (or a push
  *    of several segments that failed part-way) can store items twice.
  *  - A push is never forwarded once the run is in segment mode: the API and segment paths must not interleave.
+ *  - The wait for the host connection is bounded by the push deadline.
  *  - The body rules are the host's push route's: at most 9 MiB decoded, 100 000 items, 64 levels of nesting, a
  *    JSON object or an array of objects.
  *  - Answers carry fixed texts, never the host's address, key or headers.
@@ -40,9 +45,7 @@ export const MAX_HELD_BYTES = 64 * 1024 * 1024;
 /** Of those, what one run's pushes may hold: one run cannot starve the others. */
 // Two full 9 MiB pushes per run, plus the per-chunk overhead they are charged.
 export const MAX_HELD_PER_RUN = 20 * 1024 * 1024;
-/** How long a push waits for the host connection to be usable again (within its deadline). */
-export const FEATURE_WAIT_MS = 30_000;
-/** From a push's arrival: its wait in the queue and for the connection. */
+/** From a push's arrival: its wait in the queue and for the connection (the wait for the connection ends here too). */
 export const DEADLINE_MS = 25_000;
 const FEATURE_POLL_MS = 500;
 /** Charged per chunk held, on top of its bytes. */
@@ -75,14 +78,16 @@ export const processHeld = new HeldBytes();
 export interface DatasetPushOptions {
   /** The run's default dataset: the only one taken over. */
   datasetId: string;
+  /** The run's id: `POST /v2/actor-runs/<runId>/dataset/items` is the same dataset. */
+  runId: string;
   /** The run's own API token: only a request carrying it (header or `?token=`) is taken. */
   token: string;
+  /** A blocked run: every push path answers 503 whatever the token, nothing is uploaded or forwarded. */
+  blockAll?: boolean;
   /** The run's uploader. */
   uploader: { upload(segment: ReturnType<typeof encodeSegments>[number]): Promise<UploadOutcome> };
   /** Whether the host connection can send a segment now (connected, feature listed). */
   canSend(): boolean;
-  /** Whether the run is in segment mode; default always. Checked before the body is read. */
-  active?: () => boolean;
   /** An upload found the lease gone: the run is no longer this runner's. */
   onLeaseLost?: () => void;
   /** An upload failed for a reason on this side (not the Actor's input, not the host's answer): for logging. */
@@ -90,7 +95,6 @@ export interface DatasetPushOptions {
   /** @internal Tests only. */
   testing?: {
     encodeLimits?: EncodeLimits;
-    featureWaitMs?: number;
     maxPushBytes?: number;
     maxQueued?: number;
     bodyIdleMs?: number;
@@ -134,11 +138,6 @@ export function scanBody(body: Buffer, max = MAX_JSON_DEPTH): BodyScan {
     } else if (c === 0x2c && depth === 1 && root === 0x5b) commas++;
   }
   return { tooDeep: false, open: inString || depth !== 0, items: root === 0x5b ? commas + 1 : 1 };
-}
-
-/** Whether `body` nests deeper than `max` levels or closes a level it never opened. Strings are skipped. */
-export function nestsTooDeep(body: Buffer, max = MAX_JSON_DEPTH): boolean {
-  return scanBody(body, max).tooDeep;
 }
 
 /** The window of a brotli stream in bits (RFC 7932, section 9.1), or `large` for the large-window extension. */
@@ -188,7 +187,17 @@ const stopping = () => unavailable(5, 'the run is being stopped');
 /** Failures on this side: the Actor is told to try later, and the owner of the interceptor hears of them. */
 const FAULTS = new Set(['seq_exhausted', 'refused_address', 'invalid_grant', 'seq_store']);
 /** Local failures and the host's retry-later codes: the Actor is told to try again. */
-const TRY_AGAIN = new Set(['gave_up', 'put_failed', 'bad_body', 'length_required', ...FAULTS]);
+const TRY_AGAIN = new Set([
+  'gave_up',
+  'put_failed',
+  'bad_body',
+  'length_required',
+  'report_timeout',
+  ...FAULTS,
+]);
+
+/** The "last run" forms of the push route: they name no run, so the host decides what they mean. */
+const LAST_RUN_PATH = /^\/v2\/(?:acts|actor-tasks)\/[^/]+\/runs\/last\/dataset\/items$/;
 
 const digest = (v: string) => createHash('sha256').update(v).digest();
 
@@ -228,6 +237,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
   private readonly closeWaiters = new Set<() => void>();
   private readonly sleepers = new Set<() => void>();
   private readonly want: string;
+  private readonly wantRun: string;
   private readonly tokenDigest: Buffer;
   private readonly held: HeldBytes;
   /** Bytes this run's pushes hold. */
@@ -235,6 +245,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
 
   constructor(private readonly o: DatasetPushOptions) {
     this.want = `/v2/datasets/${o.datasetId}/items`;
+    this.wantRun = `/v2/actor-runs/${o.runId}/dataset/items`;
     this.tokenDigest = digest(o.token);
     this.held = o.testing?.held ?? processHeld;
   }
@@ -267,15 +278,25 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     if (req.method !== 'POST') return undefined;
     const q = req.url.indexOf('?');
     const path = q < 0 ? req.url : req.url.slice(0, q);
-    if (unescapeUnreserved(path) !== this.want) return undefined;
-    if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) return undefined;
+    const decoded = unescapeUnreserved(path);
+    const own = decoded === this.want || decoded === this.wantRun;
+    const last = LAST_RUN_PATH.test(decoded);
+    if (!own && !last) return undefined;
     const raw = req.body as IncomingMessage;
-    // a closed run's push is never forwarded, whatever `active` says: the API and segment paths must not interleave
+    if (this.o.blockAll) {
+      this.drop(raw);
+      return stopping();
+    }
+    if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) return undefined;
+    if (last) {
+      this.drop(raw);
+      return unavailable(30, 'the latest run of an Actor cannot be pushed to here; use the run or dataset id');
+    }
+    // a closed run's push is never forwarded: the API and segment paths must not interleave
     if (this.closed) {
       this.drop(raw);
       return stopping();
     }
-    if (this.o.active && !this.o.active()) return undefined;
     if (this.live >= (this.o.testing?.maxQueued ?? MAX_QUEUED)) {
       this.drop(raw);
       return unavailable(1, 'too many pushes are waiting');
@@ -321,9 +342,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
       } catch {
         return invalid('the items could not be stored as a segment');
       }
-      const up = await this.featureUp(
-        Math.min(Date.now() + (this.o.testing?.featureWaitMs ?? FEATURE_WAIT_MS), deadline)
-      );
+      const up = await this.featureUp(deadline);
       if (up === 'closed') return stopping();
       if (up === 'down') return unavailable(5, 'dataset storage is not reachable');
       for (const seg of segments) {

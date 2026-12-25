@@ -11,7 +11,7 @@ import { SegmentUploader, type UploadOutcome } from '../src/segments/uploader.js
 import {
   DatasetPushInterceptor,
   HeldBytes,
-  nestsTooDeep,
+  scanBody,
   processHeld,
 } from '../src/shim/datasetPush.js';
 import { RUNNER_FRAME_CAP_BYTES } from '@crawlee-cloud/runner-protocol';
@@ -113,6 +113,7 @@ async function rig(
   cleanup.push(async () => uploader.close());
   const push = new DatasetPushInterceptor({
     datasetId: DS,
+    runId: 'run1',
     token: TOKEN,
     uploader: o.uploader ?? uploader,
     canSend: () => canSend.v,
@@ -217,10 +218,10 @@ describe('dataset push interception', () => {
   });
 
   it('64 levels are allowed, strings with brackets do not count, an unbalanced closer is refused', () => {
-    expect(nestsTooDeep(Buffer.from('['.repeat(64) + ']'.repeat(64)))).toBe(false);
-    expect(nestsTooDeep(Buffer.from('['.repeat(65) + ']'.repeat(65)))).toBe(true);
-    expect(nestsTooDeep(Buffer.from('["' + '['.repeat(100) + '\\"[" ]'))).toBe(false);
-    expect(nestsTooDeep(Buffer.from('[]]'))).toBe(true);
+    expect(scanBody(Buffer.from('['.repeat(64) + ']'.repeat(64))).tooDeep).toBe(false);
+    expect(scanBody(Buffer.from('['.repeat(65) + ']'.repeat(65))).tooDeep).toBe(true);
+    expect(scanBody(Buffer.from('["' + '['.repeat(100) + '\\"[" ]')).tooDeep).toBe(false);
+    expect(scanBody(Buffer.from('[]]')).tooDeep).toBe(true);
   });
 
   it('an 8.9 MiB push of incompressible strings is split in order, all reported before the 201', async () => {
@@ -257,7 +258,7 @@ describe('dataset push interception', () => {
       headers: { authorization: `Bearer ${TOKEN}` },
     });
     expect(get.status).toBe(200);
-    const runDs = await fetch(`${r.base}/v2/actor-runs/run1/dataset/items`, {
+    const runDs = await fetch(`${r.base}/v2/actor-runs/other-run/dataset/items`, {
       method: 'POST',
       headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
       body: '[{"a":1}]',
@@ -266,7 +267,7 @@ describe('dataset push interception', () => {
     expect(r.sent).toHaveLength(0);
     expect(posts(r).map((p) => p.url)).toEqual([
       '/v2/datasets/other/items',
-      '/v2/actor-runs/run1/dataset/items',
+      '/v2/actor-runs/other-run/dataset/items',
     ]);
     const q = await post(r, '[{"a":1}]', {}, DS, '?foo=bar');
     expect(q.status).toBe(201);
@@ -281,15 +282,8 @@ describe('dataset push interception', () => {
     expect(r.api.seen.map((s) => s.method)).toEqual(['GET']);
   });
 
-  it('when not in segment mode the request is forwarded', async () => {
-    const r = await rig({ push: { active: () => false } });
-    expect((await post(r, '[{"a":1}]')).status).toBe(200);
-    expect(r.sent).toHaveLength(0);
-    expect(posts(r)).toHaveLength(1);
-  });
-
   it('feature lost mid-run: waits, then 503 retry-after 5; never forwarded', async () => {
-    const r = await rig({ push: { testing: { featureWaitMs: 60 } } });
+    const r = await rig({ push: { testing: { deadlineMs: 200 } } });
     r.canSend.v = false;
     const res = await post(r, '[{"a":1}]');
     expect(res.status).toBe(503);
@@ -302,7 +296,7 @@ describe('dataset push interception', () => {
   });
 
   it('a connection that returns within the wait lets the push through', async () => {
-    const r = await rig({ push: { testing: { featureWaitMs: 5_000 } } });
+    const r = await rig();
     r.canSend.v = false;
     const p = post(r, '[{"a":1}]');
     setTimeout(() => (r.canSend.v = true), 150);
@@ -546,7 +540,7 @@ describe('dataset push: order, deadline, close', () => {
     expect(g.st.calls).toBe(1);
     expect((await post(r, '[{"c":1}]')).status).toBe(503);
 
-    const r2 = await rig({ push: { testing: { featureWaitMs: 60_000 } } });
+    const r2 = await rig();
     r2.canSend.v = false;
     const w = post(r2, '[{"a":1}]');
     await wait(80);
@@ -583,6 +577,13 @@ describe('dataset push: refusals', () => {
       expect(res.headers.get('retry-after'), code).toBe('30');
       expect(onFault).toHaveBeenCalledWith(code);
     }
+  });
+
+  it('report_timeout is 503 retry-after 30', async () => {
+    const r = await rig({ uploader: refuse('report_timeout') });
+    const res = await post(r, '[{"a":1}]');
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBe('30');
   });
 
   it('invalid_upload and frame_too_large are 500 internal-error', async () => {
@@ -653,7 +654,7 @@ describe('dataset push: memory', () => {
   });
 });
 
-describe('dataset push: the hosted route', () => {
+describe("dataset push: the host's push route", () => {
   it('a compressed body over 9 MiB is 413, even when it decodes to less', async () => {
     const r = await rig();
     const raw = randomBytes(9 * 1024 * 1024 - 100);
@@ -890,5 +891,88 @@ describe('dataset push: fix round 2', () => {
     g.release();
     expect((await z).status).toBe(201);
     expect(g.st.calls).toBe(1);
+  });
+});
+
+describe('dataset push: the other push routes of a run', () => {
+  const asRun = (r: Rig, p: string, headers: Record<string, string> = {}, body = '[{"a":1}]') =>
+    fetch(`${r.base}${p}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json', ...headers },
+      body,
+    });
+
+  it('POST /v2/actor-runs/<own run id>/dataset/items is taken as a segment, never forwarded', async () => {
+    const r = await rig();
+    const res = await asRun(r, '/v2/actor-runs/run1/dataset/items?x=1');
+    expect(res.status).toBe(201);
+    expect(reports(r)).toHaveLength(1);
+    // an escaped unreserved character names the same run
+    expect((await asRun(r, '/v2/actor-runs/%72un1/dataset/items')).status).toBe(201);
+    expect(reports(r)).toHaveLength(2);
+    expect(posts(r)).toHaveLength(0);
+  });
+
+  it('apify-client run(id).dataset().pushItems() becomes a segment', async () => {
+    const r = await rig();
+    await r.client
+      .run('run1')
+      .dataset()
+      .pushItems([{ a: 1 }, { a: 2 }]);
+    expect(reports(r)).toHaveLength(1);
+    expect(reports(r)[0]).toMatchObject({ itemCount: 2 });
+    expect(posts(r)).toHaveLength(0);
+  });
+
+  it('another run id, or another token, is forwarded unchanged', async () => {
+    const r = await rig();
+    expect((await asRun(r, '/v2/actor-runs/run2/dataset/items')).status).toBe(200);
+    const other = await asRun(r, '/v2/actor-runs/run1/dataset/items', {
+      authorization: 'Bearer nope',
+    });
+    expect(other.status).toBe(200);
+    const last = await asRun(r, '/v2/acts/a~b/runs/last/dataset/items', {
+      authorization: 'Bearer nope',
+    });
+    expect(last.status).toBe(200);
+    expect(r.sent).toHaveLength(0);
+    expect(posts(r)).toHaveLength(3);
+  });
+
+  it('the "last run" forms with the own token are 503 and never forwarded', async () => {
+    const r = await rig();
+    for (const p of [
+      '/v2/acts/user~actor/runs/last/dataset/items',
+      '/v2/acts/abc123/runs/last/dataset/items?status=SUCCEEDED',
+      '/v2/actor-tasks/user~task/runs/last/dataset/items',
+      '/v2/actor-tasks/%74ask/runs/last/dataset/items',
+    ]) {
+      const res = await asRun(r, p);
+      expect(res.status, p).toBe(503);
+      expect(res.headers.get('retry-after'), p).toBe('30');
+      expect(((await res.json()) as { error: { type: string } }).error.type).toBe(
+        'service-unavailable'
+      );
+    }
+    expect(r.sent).toHaveLength(0);
+    expect(posts(r)).toHaveLength(0);
+  });
+
+  it('a blocked interceptor answers every push path 503, whatever the token', async () => {
+    const r = await rig({ push: { blockAll: true } });
+    for (const [p, h] of [
+      [`/v2/datasets/${DS}/items`, {}],
+      ['/v2/actor-runs/run1/dataset/items', {}],
+      ['/v2/acts/x/runs/last/dataset/items', {}],
+      [`/v2/datasets/${DS}/items`, { authorization: 'Bearer another' }],
+      [`/v2/datasets/${DS}/items`, { authorization: '' }],
+    ] as Array<[string, Record<string, string>]>) {
+      const res = await asRun(r, p, h);
+      expect(res.status, p).toBe(503);
+    }
+    expect(r.sent).toHaveLength(0);
+    expect(posts(r)).toHaveLength(0);
+    // reads and other datasets are still forwarded
+    expect((await post(r, '[{"a":1}]', {}, 'other')).status).toBe(200);
   });
 });
