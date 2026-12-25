@@ -16,6 +16,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import type { Agent as HttpAgent } from 'node:http';
+import type { Readable } from 'node:stream';
 import type { BucketSelfTestCode } from '@crawlee-cloud/runner-protocol';
 import type { BucketConfig } from '../config.js';
 
@@ -24,6 +25,40 @@ export const BUCKET_TIMEOUT_MS = 10_000;
 /** A PUT over this size gets the long timeout. */
 export const LARGE_PUT_BYTES = 1024 * 1024;
 export const LARGE_PUT_TIMEOUT_MS = 120_000;
+
+export const MAX_KEY_BYTES = 1024;
+
+/** Time allowed for a transfer of this size (as for a PUT: long over 1 MiB). */
+const timeoutFor = (bytes: number | null): number =>
+  bytes !== null && bytes > LARGE_PUT_BYTES ? LARGE_PUT_TIMEOUT_MS : BUCKET_TIMEOUT_MS;
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+
+/** One guard for every object key: refuses anything a store or a path could read as something else. */
+function checkKey(op: BucketOp, key: string, prefix = false): void {
+  const bad = () => new BucketError('bad_request', op, null);
+  if (typeof key !== 'string') throw bad();
+  const bare = prefix && key.endsWith('/') ? key.slice(0, -1) : key;
+  if (prefix && key === '') return;
+  if (Buffer.byteLength(key, 'utf8') > MAX_KEY_BYTES || bare === '' || CONTROL_RE.test(key))
+    throw bad();
+  if (key.startsWith('/')) throw bad();
+  for (const seg of bare.split('/')) if (seg === '' || seg === '.' || seg === '..') throw bad();
+}
+
+/** Node transport failures carry a string `code` (ECONNREFUSED, ENOTFOUND, ERR_TLS_...); anything else without a status is a setup error. */
+const isTransportError = (e: { name?: string; code?: unknown }): boolean =>
+  e.name === 'TimeoutError' || e.name === 'AbortError' || typeof e.code === 'string';
+
+/** Stops reading a response so its socket is freed. */
+function discard(body: unknown): void {
+  try {
+    (body as Readable | undefined)?.destroy?.();
+  } catch {
+    // already closed
+  }
+}
 
 export type BucketOp = 'put' | 'get' | 'head' | 'delete' | 'list';
 
@@ -40,10 +75,15 @@ export class BucketError extends Error {
 }
 
 export interface BucketClientOptions {
-  /** Per-request timeout (default 10 s; 120 s for a PUT over 1 MiB). */
+  /** Per-request timeout (default 10 s; 120 s for a transfer over 1 MiB). */
   timeoutMs?: number;
   /** Tests only: the HTTP agent (for example a pinned DNS lookup). */
   httpAgent?: HttpAgent;
+}
+
+export interface GetOptions {
+  /** Refuse an object (or a body) larger than this: `too_large`. */
+  maxBytes?: number;
 }
 
 export interface BucketObject {
@@ -78,19 +118,28 @@ export class BucketClient {
       // one attempt: the caller owns retries and their timing
       maxAttempts: 1,
       logger: quiet,
-      ...(cfg.credentials ? { credentials: { ...cfg.credentials } } : {}),
+      // explicit static credentials only: never the SDK's ambient chain (environment, profile, instance role)
+      credentials: {
+        accessKeyId: cfg.credentials.accessKeyId,
+        secretAccessKey: cfg.credentials.secretAccessKey,
+      },
+      useFipsEndpoint: false,
+      useDualstackEndpoint: false,
       ...(opts.httpAgent ? { requestHandler: { httpAgent: opts.httpAgent } } : {}),
     });
-    // Last guard: no Content-Encoding on the wire, whatever an operation or the SDK would add.
+    // Last guard before signing: no Content-Encoding and no chunked/streaming payload, whatever the SDK would add.
     this.s3.middlewareStack.add(
       (next) => async (args) => {
         const req = args.request as { headers?: Record<string, string> };
-        if (req.headers)
-          for (const k of Object.keys(req.headers))
-            if (k.toLowerCase() === 'content-encoding') delete req.headers[k];
+        for (const [k, v] of Object.entries(req.headers ?? {}))
+          if (
+            k.toLowerCase() === 'content-encoding' ||
+            (k.toLowerCase() === 'x-amz-content-sha256' && String(v).startsWith('STREAMING'))
+          )
+            throw new BucketError('bad_request', 'put', null);
         return next(args);
       },
-      { step: 'finalizeRequest', name: 'noContentEncoding', priority: 'low' }
+      { step: 'build', name: 'noContentEncoding', priority: 'low' }
     );
   }
 
@@ -111,6 +160,7 @@ export class BucketClient {
     if (timedOut) return new BucketError('timeout', op, null);
     const err = e as {
       name?: string;
+      code?: unknown;
       Code?: string;
       $metadata?: { httpStatusCode?: number };
     };
@@ -118,7 +168,8 @@ export class BucketClient {
     if (status === null) {
       if (err.name === 'TimeoutError' || err.name === 'AbortError')
         return new BucketError('timeout', op, null);
-      return new BucketError('network_error', op, null);
+      // transport failures are network errors; credential, endpoint and other client-side errors are setup errors
+      return new BucketError(isTransportError(err) ? 'network_error' : 'bad_endpoint', op, null);
     }
     if (status >= 300 && status < 400) return new BucketError('redirect', op, status);
     if (status === 401 || status === 403) return new BucketError('access_denied', op, status);
@@ -137,7 +188,8 @@ export class BucketClient {
   }
 
   async put(key: string, body: Buffer, contentType?: string): Promise<void> {
-    const ms = body.length > LARGE_PUT_BYTES ? LARGE_PUT_TIMEOUT_MS : BUCKET_TIMEOUT_MS;
+    checkKey('put', key);
+    const ms = timeoutFor(body.length);
     await this.send(
       'put',
       (signal) =>
@@ -156,18 +208,28 @@ export class BucketClient {
   }
 
   /** The whole object. */
-  async get(key: string): Promise<Buffer> {
-    return (await this.read(key, undefined)).body;
+  async get(key: string, opts: GetOptions = {}): Promise<Buffer> {
+    checkKey('get', key);
+    return (await this.read(key, undefined, 0, -1, opts)).body;
   }
 
   /** Bytes `start` to `end`, both inclusive. A store that ignores the range gives `range_ignored`. */
-  async getRange(key: string, start: number, end: number): Promise<Buffer> {
+  async getRange(key: string, start: number, end: number, opts: GetOptions = {}): Promise<Buffer> {
+    checkKey('get', key);
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start)
       throw new BucketError('bad_range', 'get', null);
-    return (await this.read(key, `bytes=${start}-${end}`, start, end)).body;
+    return (await this.read(key, `bytes=${start}-${end}`, start, end, opts)).body;
   }
 
-  private read(key: string, range: string | undefined, start = 0, end = -1): Promise<BucketObject> {
+  private read(
+    key: string,
+    range: string | undefined,
+    start: number,
+    end: number,
+    opts: GetOptions
+  ): Promise<BucketObject> {
+    const max = opts.maxBytes;
+    const expected = range ? end - start + 1 : (max ?? null);
     return this.send(
       'get',
       async (signal) => {
@@ -179,23 +241,45 @@ export class BucketClient {
           }),
           { abortSignal: signal }
         );
-        const enc = out.ContentEncoding?.trim().toLowerCase();
-        if (enc && enc !== 'identity') throw new BucketError('content_encoded', 'get', 200);
+        const refuse = (code: BucketSelfTestCode, status: number): never => {
+          discard(out.Body);
+          throw new BucketError(code, 'get', status);
+        };
         const status = out.$metadata.httpStatusCode ?? 200;
-        // 200 for a range request: the store sent the whole object
-        if (range && status !== 206 && (start > 0 || (out.ContentLength ?? 0) > end - start + 1))
-          throw new BucketError('range_ignored', 'get', status);
-        const body = Buffer.from((await out.Body?.transformToByteArray()) ?? new Uint8Array());
-        if (range && body.length > end - start + 1)
-          throw new BucketError('range_ignored', 'get', status);
-        return { body, partial: status === 206 };
+        const enc = out.ContentEncoding?.trim().toLowerCase();
+        if (enc && enc !== 'identity') return refuse('content_encoded', status);
+        if (max !== undefined && (out.ContentLength ?? 0) > max) return refuse('too_large', status);
+        if (range) {
+          const want = end - start + 1;
+          // 200: the store sent the whole object
+          if (status !== 206 && (start > 0 || (out.ContentLength ?? 0) > want))
+            return refuse('range_ignored', status);
+          if (status === 206) {
+            const m = /^bytes (\d+)-(\d+)\//.exec(out.ContentRange ?? '');
+            if (!m || Number(m[1]) !== start || Number(m[2]) > end || Number(m[2]) < start)
+              return refuse('range_ignored', status);
+          }
+        }
+        const limit = range ? end - start + 1 : max;
+        const chunks: Buffer[] = [];
+        let n = 0;
+        if (out.Body)
+          for await (const c of out.Body as Readable) {
+            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array);
+            n += buf.length;
+            if (limit !== undefined && n > limit)
+              return refuse(range ? 'range_ignored' : 'too_large', status);
+            chunks.push(buf);
+          }
+        return { body: Buffer.concat(chunks), partial: status === 206 };
       },
-      BUCKET_TIMEOUT_MS
+      timeoutFor(expected)
     );
   }
 
   /** Size and content encoding of an object, or throws `not_found`. */
   async head(key: string): Promise<{ size: number }> {
+    checkKey('head', key);
     return this.send(
       'head',
       async (signal) => {
@@ -211,6 +295,7 @@ export class BucketClient {
   }
 
   async delete(key: string): Promise<void> {
+    checkKey('delete', key);
     await this.send(
       'delete',
       (signal) =>
@@ -223,6 +308,7 @@ export class BucketClient {
 
   /** Keys under a prefix, at most `limit` (default 1000), one page. */
   async list(prefix: string, limit = 1000): Promise<{ key: string; size: number }[]> {
+    checkKey('list', prefix, true);
     return this.send(
       'list',
       async (signal) => {

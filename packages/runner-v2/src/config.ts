@@ -3,6 +3,7 @@
  * secret except the one-time enroll token and the optional Access service token, which are never logged.
  */
 import { cpus as osCpus, hostname, totalmem } from 'node:os';
+import { inspect } from 'node:util';
 import { isRawKey } from './rawKey.js';
 import { DEFAULT_NETWORK_POOL, parseNetworkPool } from './proxy/networkPool.js';
 import { parseAllowedImages, type ImagePattern } from './allowedImages.js';
@@ -69,8 +70,22 @@ export interface BucketConfig {
   bucket: string;
   region: string;
   pathStyle: boolean;
-  /** Null: the SDK's own credential chain (for example an instance role). */
-  credentials: { accessKeyId: string; secretAccessKey: string } | null;
+  /** Always explicit: the runner never uses ambient credentials (environment, profile, instance role). */
+  credentials: BucketCredentials;
+}
+
+/** Prints and serialises as redacted, so a logged config never carries the secret. */
+export class BucketCredentials {
+  constructor(
+    readonly accessKeyId: string,
+    readonly secretAccessKey: string
+  ) {}
+  toJSON(): string {
+    return '[redacted]';
+  }
+  [inspect.custom](): string {
+    return '[redacted]';
+  }
 }
 
 export class ConfigError extends Error {}
@@ -83,13 +98,23 @@ function loadBucketConfig(env: NodeJS.ProcessEnv): BucketConfig | null {
   const name = get('RUNNER_BUCKET_NAME');
   const keyId = get('RUNNER_BUCKET_ACCESS_KEY_ID');
   const secret = get('RUNNER_BUCKET_SECRET_ACCESS_KEY');
-  if (!endpoint && !name && !keyId && !secret) return null;
-  // Messages name variables only, never a value.
-  if (!endpoint) throw new ConfigError('RUNNER_BUCKET_ENDPOINT is required when a bucket is set.');
-  if (!name) throw new ConfigError('RUNNER_BUCKET_NAME is required when a bucket is set.');
-  if (!!keyId !== !!secret)
+  const region0 = get('RUNNER_BUCKET_REGION');
+  const ps0 = get('RUNNER_BUCKET_PATH_STYLE');
+  if (!endpoint && !name && !keyId && !secret && !region0 && !ps0) return null;
+  // Configured means all four required settings; the message names variables only, never a value.
+  const missing = (
+    [
+      ['RUNNER_BUCKET_ENDPOINT', endpoint],
+      ['RUNNER_BUCKET_NAME', name],
+      ['RUNNER_BUCKET_ACCESS_KEY_ID', keyId],
+      ['RUNNER_BUCKET_SECRET_ACCESS_KEY', secret],
+    ] as const
+  )
+    .filter(([, v]) => !v)
+    .map(([k]) => k);
+  if (missing.length || !endpoint || !name || !keyId || !secret)
     throw new ConfigError(
-      `${keyId ? 'RUNNER_BUCKET_SECRET_ACCESS_KEY' : 'RUNNER_BUCKET_ACCESS_KEY_ID'} is missing: set both RUNNER_BUCKET_ACCESS_KEY_ID and RUNNER_BUCKET_SECRET_ACCESS_KEY, or neither.`
+      `${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} missing: a bucket needs RUNNER_BUCKET_ENDPOINT, RUNNER_BUCKET_NAME, RUNNER_BUCKET_ACCESS_KEY_ID and RUNNER_BUCKET_SECRET_ACCESS_KEY.`
     );
   let url: URL;
   try {
@@ -122,7 +147,7 @@ function loadBucketConfig(env: NodeJS.ProcessEnv): BucketConfig | null {
     bucket: name,
     region,
     pathStyle: ps === '1',
-    credentials: keyId && secret ? { accessKeyId: keyId, secretAccessKey: secret } : null,
+    credentials: new BucketCredentials(keyId, secret),
   };
 }
 

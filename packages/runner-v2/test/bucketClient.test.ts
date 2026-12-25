@@ -6,8 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BucketClient, BucketError } from '../src/bucket/client.js';
 import type { BucketConfig } from '../src/config.js';
 
-const SECRET = 'fake-secret-for-tests-only';
-const KEY_ID = 'fake-key-id';
+import { BucketCredentials } from '../src/config.js';
+import { TEST_KEY_ID as KEY_ID, TEST_SECRET as SECRET, findLeak } from './bucketSecrets.js';
 
 interface Seen {
   method: string;
@@ -57,7 +57,7 @@ const cfg = (over: Partial<BucketConfig> = {}): BucketConfig => ({
   bucket: 'my-bucket',
   region: 'us-east-1',
   pathStyle: true,
-  credentials: { accessKeyId: KEY_ID, secretAccessKey: SECRET },
+  credentials: new BucketCredentials(KEY_ID, SECRET),
   ...over,
 });
 const make = (over: Partial<BucketConfig> = {}, opts = {}) => {
@@ -241,5 +241,162 @@ describe('bucket client: errors', () => {
     spies.forEach((s) => s.mockRestore());
     expect(out).not.toContain(SECRET);
     expect(out).not.toContain(KEY_ID);
+  });
+});
+
+describe('bucket client: ambient credentials', () => {
+  it('signs with the configured key even when AWS_* variables are set', async () => {
+    const saved = { ...process.env };
+    process.env.AWS_ACCESS_KEY_ID = 'AMBIENTKEYID';
+    process.env.AWS_SECRET_ACCESS_KEY = 'ambient-secret';
+    process.env.AWS_PROFILE = 'ambient';
+    try {
+      await make().put('k', Buffer.from('x'));
+    } finally {
+      process.env = saved;
+    }
+    expect(seen[0].headers.authorization).toContain(`Credential=${KEY_ID}/`);
+    expect(seen[0].headers.authorization).not.toContain('AMBIENTKEYID');
+  });
+});
+
+describe('bucket client: object keys', () => {
+  it.each([
+    ['../x'],
+    ['a/../b'],
+    ['/x'],
+    ['a//b'],
+    ['a/./b'],
+    [''],
+    ['x'.repeat(1025)],
+    ['a\nb'],
+    ['a\u007fb'],
+    ['a\u0000b'],
+    ['é'.repeat(513)],
+  ])('refuses %j before any request', async (key) => {
+    const c = make();
+    for (const op of [
+      () => c.put(key, Buffer.from('x')),
+      () => c.get(key),
+      () => c.getRange(key, 0, 1),
+      () => c.head(key),
+      () => c.delete(key),
+    ])
+      await expect(op()).rejects.toMatchObject({ code: 'bad_request' });
+    expect(seen).toHaveLength(0);
+  });
+  it('refuses a list prefix with .. or a leading slash but takes an empty one and a trailing slash', async () => {
+    handler = (_r, res) => res.writeHead(200).end('<ListBucketResult></ListBucketResult>');
+    const c = make();
+    await expect(c.list('../')).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(c.list('/a/')).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(c.list('a//')).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(c.list('runs/a/')).resolves.toEqual([]);
+    await expect(c.list('')).resolves.toEqual([]);
+  });
+  it('accepts a normal key of 1024 bytes', async () => {
+    await make().put('a/' + 'k'.repeat(1022), Buffer.from('x'));
+    expect(seen).toHaveLength(1);
+  });
+});
+
+type Args = { request: { headers: Record<string, string> } };
+type Next = (a: Args) => Promise<unknown>;
+/** Adds a middleware at the build step, ahead of the client's own guard. */
+function inject(c: BucketClient, mw: (next: Next) => Next): void {
+  const stack = (
+    c as unknown as { s3: { middlewareStack: { add: (m: unknown, o: unknown) => void } } }
+  ).s3.middlewareStack;
+  stack.add(mw, { step: 'build', priority: 'high', name: 'testInject' });
+}
+
+describe('bucket client: guards', () => {
+  it('refuses a request that carries content-encoding, before signing', async () => {
+    const c = make();
+    inject(c, (next) => (args) => {
+      args.request.headers['content-encoding'] = 'aws-chunked';
+      return next(args);
+    });
+    await expect(c.put('k', Buffer.from('x'))).rejects.toMatchObject({ code: 'bad_request' });
+    expect(seen).toHaveLength(0);
+  });
+  it('refuses STREAMING-* payload hashes', async () => {
+    const c = make();
+    inject(c, (next) => (args) => {
+      args.request.headers['x-amz-content-sha256'] = 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD';
+      return next(args);
+    });
+    await expect(c.put('k', Buffer.from('x'))).rejects.toMatchObject({ code: 'bad_request' });
+    expect(seen).toHaveLength(0);
+  });
+  it('a client-side error without a status is bad_endpoint, not network_error', async () => {
+    const c = make();
+    inject(c, () => () => Promise.reject(new Error('boom')));
+    await expect(c.get('k')).rejects.toMatchObject({ code: 'bad_endpoint' });
+  });
+});
+
+describe('bucket client: refused bodies free the socket', () => {
+  it('60 refused GETs on one client never time out', async () => {
+    const big = Buffer.alloc(512 * 1024, 1);
+    handler = (_r, res) => res.writeHead(200, { 'content-encoding': 'gzip' }).end(big);
+    const c = make({}, { timeoutMs: 3000 });
+    for (let i = 0; i < 60; i++)
+      await expect(c.get('k')).rejects.toMatchObject({ code: 'content_encoded' });
+    handler = (_r, res) => res.writeHead(200).end('fine');
+    expect((await c.get('k')).toString()).toBe('fine');
+  }, 60_000);
+  it('60 range_ignored refusals on one client never time out', async () => {
+    const big = Buffer.alloc(512 * 1024, 1);
+    handler = (_r, res) => res.writeHead(200).end(big);
+    const c = make({}, { timeoutMs: 3000 });
+    for (let i = 0; i < 60; i++)
+      await expect(c.getRange('k', 5, 9)).rejects.toMatchObject({ code: 'range_ignored' });
+  }, 60_000);
+});
+
+describe('bucket client: Content-Range and size limits', () => {
+  it('a 206 whose Content-Range is for another range is range_ignored', async () => {
+    handler = (_r, res) => res.writeHead(206, { 'content-range': 'bytes 0-2/10' }).end('abc');
+    await expect(make().getRange('k', 2, 4)).rejects.toMatchObject({ code: 'range_ignored' });
+  });
+  it('a 206 without Content-Range is range_ignored', async () => {
+    handler = (_r, res) => res.writeHead(206).end('abc');
+    await expect(make().getRange('k', 2, 4)).rejects.toMatchObject({ code: 'range_ignored' });
+  });
+  it('a store that clamps the end of the range is accepted', async () => {
+    handler = (_r, res) => res.writeHead(206, { 'content-range': 'bytes 2-3/4' }).end('ab');
+    expect((await make().getRange('k', 2, 9)).toString()).toBe('ab');
+  });
+  it('maxBytes refuses a larger Content-Length', async () => {
+    handler = (_r, res) => res.writeHead(200).end(Buffer.alloc(100));
+    await expect(make().get('k', { maxBytes: 50 })).rejects.toMatchObject({ code: 'too_large' });
+    expect((await make().get('k', { maxBytes: 100 })).length).toBe(100);
+  });
+  it('maxBytes also stops a chunked body that grows past it', async () => {
+    handler = (_r, res) => {
+      res.writeHead(200);
+      res.write(Buffer.alloc(40));
+      res.write(Buffer.alloc(40));
+      res.end(Buffer.alloc(40));
+    };
+    await expect(make().get('k', { maxBytes: 50 })).rejects.toMatchObject({ code: 'too_large' });
+  });
+  it('a GET expected over 1 MiB gets the long timeout', async () => {
+    // short default would fire at 150 ms; the body takes longer and still arrives
+    handler = (_r, res) => {
+      res.writeHead(200, { 'content-length': '2' });
+      setTimeout(() => res.end('ok'), 300);
+    };
+    const c = make();
+    // the formula is the PUT one: no explicit timeoutMs, so only the size decides (see timeoutFor)
+    expect((await c.get('k', { maxBytes: 2 * 1024 * 1024 })).toString()).toBe('ok');
+  });
+});
+
+describe('console guard', () => {
+  it('finds a guarded value in console calls', () => {
+    expect(findLeak([['x', { a: SECRET }]])).toBe(SECRET);
+    expect(findLeak([['nothing']])).toBeNull();
   });
 });

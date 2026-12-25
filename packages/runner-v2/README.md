@@ -42,6 +42,16 @@ One runner per machine. Add machines to add capacity: the API spreads queued run
 | `RUNNER_NETWORK_POOL`                            | `10.213.0.0/16`        | IPv4 range (/16 to /24) the per-run networks are cut from, one /24 each; pick one nothing else on this machine uses (see Proxy gateway).                                                                                                                                                                                                                                                                                    |
 | `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | none                   | Only for an API behind Cloudflare Access. Set both or neither.                                                                                                                                                                                                                                                                                                                                                              |
 
+## Your own bucket
+
+A runner can write to the owner's S3-compatible bucket (AWS S3, R2, MinIO, Wasabi, Backblaze B2, Hetzner). Set all four of `RUNNER_BUCKET_ENDPOINT` (an origin: https, or http only to localhost, 127.0.0.1 or [::1]; no path), `RUNNER_BUCKET_NAME`, `RUNNER_BUCKET_ACCESS_KEY_ID` and `RUNNER_BUCKET_SECRET_ACCESS_KEY`; optional `RUNNER_BUCKET_REGION` (default `us-east-1`) and `RUNNER_BUCKET_PATH_STYLE` (default `1`). Setting any of them without the four required ones stops the runner at start, naming the missing variables. With none set there is no bucket.
+
+- **No ambient credentials.** The runner signs with the keys above only. It never reads the AWS environment variables, profile files or an instance role, so a machine's own cloud identity cannot be used by mistake.
+- Credentials never appear in a log line, an error or a frame.
+- **Dotted bucket names** (for example `my.bucket`) need path-style (`RUNNER_BUCKET_PATH_STYLE=1`) over https: virtual-hosted style would put the name in the host and fail the certificate check.
+- **A missing bucket and a missing key look alike on HEAD.** A HEAD that answers 404 has no body, so the runner cannot tell `no_such_bucket` from `not_found`; only a GET, PUT or list tells them apart.
+- Object bodies are always plain, unencoded bytes; a store that answers with a `Content-Encoding` is refused.
+
 ## Behaviour
 
 - **First start:** makes an Ed25519 signing key and an X25519 encryption key, registers the public halves with the token, and saves the identity to `/data/identity.json`. Later starts reuse it, so no new token is needed.
