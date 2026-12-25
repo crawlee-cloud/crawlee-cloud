@@ -224,6 +224,38 @@ describe('bucket self-test', () => {
     expect(text).not.toContain(TEST_SECRET);
   });
 
+  it.each(['timeout', 'network_error'])(
+    'a PUT that ended in %s still gets a DELETE attempt, and the result stays the PUT failure',
+    async (code) => {
+      const calls: string[] = [];
+      const c: SelfTestClient = {
+        endpoint: 'http://127.0.0.1:1',
+        bucket: 'b-x',
+        region: 'r',
+        pathStyle: true,
+        put: () => {
+          calls.push('put');
+          return Promise.reject(Object.assign(new Error('x'), { name: 'BucketError', code }));
+        },
+        get: () => Promise.reject(new Error('x')),
+        getRange: () => Promise.reject(new Error('x')),
+        delete: () => {
+          calls.push('delete');
+          return Promise.reject(new Error('gone'));
+        },
+      };
+      const f = await runBucketSelfTest(c, ids);
+      expect(calls).toEqual(['put', 'delete']);
+      expect(f).toMatchObject({ ok: false, step: 'put', code });
+    }
+  );
+
+  it('a PUT refused outright (403) gets no DELETE', async () => {
+    fail.PUT = (_q, res) => void res.writeHead(403).end('<Error><Code>AccessDenied</Code></Error>');
+    await runBucketSelfTest(make(), ids);
+    expect(seen.map((s) => s.method)).toEqual(['PUT']);
+  });
+
   it('a client that throws something odd is reported as network_error, never rethrown', async () => {
     const odd: SelfTestClient = {
       endpoint: 'http://127.0.0.1:1',
@@ -314,6 +346,56 @@ describe('bucket health', () => {
     st.fail = true;
     await until(() => !h.ok());
     h.stop();
+  });
+
+  it('retest while one is running joins it: one run, one result for both callers', async () => {
+    let puts = 0;
+    const base = toggleClient({ fail: false });
+    const slow: SelfTestClient = {
+      ...base,
+      put: async (k, b) => {
+        puts += 1;
+        await wait(40);
+        return base.put(k, b);
+      },
+    };
+    const h = new BucketHealth(slow, ids, { healthyMs: 10_000, failingMs: 10_000 });
+    const got: BucketSelfTest[] = [];
+    h.onResult((r) => got.push(r));
+    const [a, b] = [h.retest(), h.retest()];
+    expect(await a).toBe(await b);
+    expect(puts).toBe(1);
+    expect(got).toHaveLength(1);
+    h.stop();
+  });
+
+  it('retest after a failure replaces the pending timer: the next scheduled run is counted from it', async () => {
+    const st = { fail: true };
+    const h = new BucketHealth(toggleClient(st), ids, { healthyMs: 10_000, failingMs: 60 });
+    await h.retest();
+    expect(h.ok()).toBe(false);
+    st.fail = false;
+    expect((await h.retest()).ok).toBe(true);
+    expect(h.ok()).toBe(true);
+    const got: BucketSelfTest[] = [];
+    h.onResult((r) => got.push(r));
+    await wait(150); // the 60 ms failing timer was replaced by the 10 s healthy one
+    expect(got).toHaveLength(0);
+    h.stop();
+  });
+
+  it('settled resolves when the first result is in, or after the bound', async () => {
+    const h = new BucketHealth(toggleClient({ fail: false }), ids);
+    expect(h.pending()).toBe(true);
+    const t0 = Date.now();
+    await h.settled(30);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(25);
+    const first = h.settled(5000);
+    h.start();
+    await first;
+    expect(h.pending()).toBe(false);
+    h.stop();
+    expect(new BucketHealth(null, ids).pending()).toBe(false);
   });
 
   it('stop ends the timer and a late result is dropped', async () => {

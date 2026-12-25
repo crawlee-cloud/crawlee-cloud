@@ -69,7 +69,10 @@ export async function runBucketSelfTest(
       await client.put(key, sent);
       written = true;
     } catch (e) {
-      throw failureOf('put', e);
+      const f = failureOf('put', e);
+      // a PUT that timed out or lost its connection may still have stored the object: the delete below tries anyway
+      if (f.code === 'timeout' || f.code === 'network_error') written = true;
+      throw f;
     }
     let whole: Buffer;
     try {
@@ -185,6 +188,29 @@ export class BucketHealth {
   onResult(cb: (r: BucketSelfTest) => void): () => void {
     this.listeners.add(cb);
     return () => this.listeners.delete(cb);
+  }
+
+  /** False until the first test has finished (and always false for a runner with no bucket client). */
+  pending(): boolean {
+    return this.client !== null && this.last === null;
+  }
+
+  /** Resolves when the first result is in, or after `ms`, whichever comes first. Never rejects. */
+  settled(ms: number): Promise<void> {
+    if (!this.pending()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let off: () => void = () => {};
+      const timer = setTimeout(() => {
+        off();
+        resolve();
+      }, ms);
+      timer.unref?.();
+      off = this.onResult(() => {
+        clearTimeout(timer);
+        off();
+        resolve();
+      });
+    });
   }
 
   /** Tests now (once at a time) and schedules the next run. */
