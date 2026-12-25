@@ -659,7 +659,6 @@ describe('segment mode: fix round 1', () => {
     r.docker.finish(r.docker.first, 0);
     r.make();
     expect(await r.rm.recover()).toBe(1);
-    await until(async () => false || true);
     const end = Date.now() + 4000;
     while ((await readdir(join(r.dataDir, 'uploads'))).length > 0) {
       if (Date.now() > end) throw new Error('files not removed');

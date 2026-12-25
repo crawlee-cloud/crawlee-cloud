@@ -325,12 +325,14 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
     const seq = Number((req.url ?? '').split('/').pop());
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
-    req.on('end', async () => {
+    req.on('end', () => {
       host.putStarted++;
       res.on('close', () => {
         if (!res.writableEnded) host.putAborted++;
       });
-      if (host.holdPut) await host.holdPut;
+      void (host.holdPut ?? Promise.resolve()).then(() => answer());
+    });
+    const answer = (): void => {
       const hit: FakePutHit = { path: req.url ?? '', rawHeaders: req.rawHeaders, status: 0 };
       host.hits.push(hit);
       const o = host.putOverrides.shift();
@@ -355,7 +357,7 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
       g.stored = true;
       host.stored.set(g.key, body);
       send(201);
-    });
+    };
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   host.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

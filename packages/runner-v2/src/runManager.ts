@@ -898,9 +898,7 @@ export class RunManager {
           const c = classifyPullError(e);
           this.reportPull(runId, epoch, vetted.image, null, c.outcome, c.detail);
           // the daemon's text stays in the runner's log; the host gets the fixed classification
-          this.log(
-            `run ${runId}: image pull failed: ${e instanceof Error ? e.message : String(e)}`
-          );
+          this.log(`run ${runId}: image pull failed: ${e instanceof Error ? e.message : String(e)}`);
           if (await gone()) return;
           return await fail(`could not pull the image: ${c.detail}`);
         }
@@ -1677,8 +1675,7 @@ export class RunManager {
     try {
       // a ref or registry over the protocol's caps is skipped, never cut (a cut ref is a different image)
       const registry = registryHostOf(ref);
-      if (ref.length > MAX_REPORT_REF_LENGTH || registry.length > MAX_REPORT_REGISTRY_LENGTH)
-        return;
+      if (ref.length > MAX_REPORT_REF_LENGTH || registry.length > MAX_REPORT_REGISTRY_LENGTH) return;
       const frame = {
         type: 'pull_report',
         runId,
