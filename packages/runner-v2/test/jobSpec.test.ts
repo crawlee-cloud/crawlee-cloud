@@ -111,4 +111,17 @@ describe('validateJobSpec', () => {
       validateJobSpec(spec({ image: { ref: 'a', digest: 'nope', source: 'registry' } }), me, now)
     ).toBe('spec_malformed');
   });
+
+  it('checks the storage mode: absent and any string pass, a non-string is malformed', () => {
+    const now = Date.now();
+    const { storageMode: _drop, ...bare } = spec();
+    expect(validateJobSpec(bare, me, now)).toBeNull();
+    for (const m of ['linked', 'private', 'anything-else', ''])
+      expect(validateJobSpec(spec({ storageMode: m }), me, now)).toBeNull();
+    expect(validateJobSpec(spec({ storageMode: 5 as unknown as string }), me, now)).toBe(
+      'spec_malformed'
+    );
+    const withNull: Record<string, unknown> = { ...spec(), storageMode: null };
+    expect(validateJobSpec(withNull as unknown as JobSpec, me, now)).toBe('spec_malformed');
+  });
 });

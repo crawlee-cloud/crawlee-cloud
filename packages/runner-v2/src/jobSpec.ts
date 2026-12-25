@@ -23,6 +23,7 @@ import {
 import {
   metamorphAad,
   offerAad,
+  parseStorageMode,
   type JobSpecContainer,
   type JobSpecProxy,
   type SealedJobSpec,
@@ -50,8 +51,11 @@ export interface JobSpec {
   env: Record<string, string>;
   /** Up to 256 KB, inline. */
   input: { contentType: string; value: string; encoding?: 'base64' } | null;
-  /** Where the run's storage lives; the runner does not act on it. */
-  storageMode: string;
+  /**
+   * Where the run's storage lives. Read it with `parseStorageMode`: `linked` and `private` mean the runner uses its own
+   * bucket credentials, anything else (or absent) is the host's own storage. The spec carries no bucket or credentials.
+   */
+  storageMode?: string;
   /** Optional: a per-run proxy gateway. Checked with `checkJobSpecProxy` before anything is reserved. */
   proxy?: JobSpecProxy;
   /** Only on the spec of a metamorph request: the request's number `n`. An offer's spec never carries it. */
@@ -202,6 +206,7 @@ export function validateJobSpec(
     return 'spec_malformed';
   if (Object.keys(spec.env).some((k) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)))
     return 'spec_malformed';
+  if (parseStorageMode(spec.storageMode) === null) return 'spec_malformed';
   const inp = spec.input;
   if (
     inp !== null &&

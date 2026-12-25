@@ -489,3 +489,154 @@ export function classifyUploadError(code: string): UploadErrorClass {
       return 'permanent';
   }
 }
+
+// ---- spec: storage mode ----
+
+export type StorageMode = 'linked' | 'private' | 'host';
+
+/**
+ * The job spec's `storageMode` as a closed choice. `linked` and `private` mean the runner uses its own bucket
+ * credentials; any other string, or an absent field, is `host` (the host's own storage). A value that is neither a
+ * string nor absent is malformed and gives null. The spec carries no bucket and no credentials.
+ */
+export function parseStorageMode(v: unknown): StorageMode | null {
+  if (v === undefined) return 'host';
+  if (typeof v !== 'string') return null;
+  return v === 'linked' || v === 'private' ? v : 'host';
+}
+
+// ---- runner to host: bucket_self_test ----
+
+export const BUCKET_SELF_TEST_STEPS = ['put', 'get', 'range', 'delete'] as const;
+export type BucketSelfTestStep = (typeof BUCKET_SELF_TEST_STEPS)[number];
+
+export const BUCKET_SELF_TEST_CODES = [
+  'bad_request',
+  'access_denied',
+  'not_found',
+  'bad_range',
+  'timeout',
+  'network_error',
+  'redirect',
+  'content_encoded',
+  'too_large',
+  'range_ignored',
+  'no_such_bucket',
+  'put_failed',
+  'content_mismatch',
+  'delete_failed',
+  'bad_endpoint',
+] as const;
+export type BucketSelfTestCode = (typeof BUCKET_SELF_TEST_CODES)[number];
+
+export const MAX_BUCKET_NAME_LENGTH = 255;
+export const MAX_BUCKET_REGION_LENGTH = 64;
+export const MAX_BUCKET_ENDPOINT_LENGTH = 255;
+
+export interface BucketSelfTest {
+  type: 'bucket_self_test';
+  /** True when the runner wrote, read and deleted its test object. */
+  ok: boolean;
+  /** False when the runner has no bucket configured; then nothing was tested. */
+  configured: boolean;
+  at: number;
+  /** The origin only: scheme, host and optional port. */
+  endpoint?: string;
+  bucket?: string;
+  region?: string;
+  pathStyle?: boolean;
+  /** The step that failed; only with `ok: false`. */
+  step?: BucketSelfTestStep;
+  /** Why it failed; never with `ok: true`. */
+  code?: BucketSelfTestCode;
+  /** The bucket's HTTP status, or null. */
+  status?: number | null;
+}
+
+const ENDPOINT_RE =
+  /^https?:\/\/(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+const BUCKET_RE = /^[A-Za-z0-9._-]+$/;
+const REGION_RE = /^[A-Za-z0-9._-]+$/;
+const SECRET_FIELD_RE =
+  /access|secret|credential|token|password|passwd|authorization|signature|session/i;
+
+/**
+ * Shared check for the runner (before sending) and the host (on receipt). A frame carrying a field named like key
+ * material is refused outright, not stripped; other unknown fields are stripped.
+ */
+export function validateBucketSelfTest(input: unknown): Result<BucketSelfTest> {
+  try {
+    if (!isObj(input)) return { ok: false, error: 'bucket_self_test must be an object' };
+    const o = input;
+    if (o.type !== 'bucket_self_test') return { ok: false, error: 'bucket_self_test: wrong type' };
+    for (const k of Object.keys(o))
+      if (SECRET_FIELD_RE.test(k))
+        return { ok: false, error: 'bucket_self_test: credential fields are not allowed' };
+    if (typeof o.ok !== 'boolean')
+      return { ok: false, error: 'bucket_self_test: invalid field "ok"' };
+    if (typeof o.configured !== 'boolean')
+      return { ok: false, error: 'bucket_self_test: invalid field "configured"' };
+    if (!isInt(o.at, 0, Number.MAX_SAFE_INTEGER))
+      return { ok: false, error: 'bucket_self_test: invalid field "at"' };
+    const value: BucketSelfTest = {
+      type: 'bucket_self_test',
+      ok: o.ok,
+      configured: o.configured,
+      at: o.at,
+    };
+    if (o.ok && !o.configured)
+      return { ok: false, error: 'bucket_self_test: ok requires a configured bucket' };
+    if (o.endpoint !== undefined) {
+      if (
+        typeof o.endpoint !== 'string' ||
+        o.endpoint.length > MAX_BUCKET_ENDPOINT_LENGTH ||
+        !ENDPOINT_RE.test(o.endpoint)
+      )
+        return { ok: false, error: 'bucket_self_test: invalid field "endpoint"' };
+      value.endpoint = o.endpoint;
+    }
+    if (o.bucket !== undefined) {
+      if (
+        typeof o.bucket !== 'string' ||
+        o.bucket.length === 0 ||
+        o.bucket.length > MAX_BUCKET_NAME_LENGTH ||
+        !BUCKET_RE.test(o.bucket)
+      )
+        return { ok: false, error: 'bucket_self_test: invalid field "bucket"' };
+      value.bucket = o.bucket;
+    }
+    if (o.region !== undefined) {
+      if (
+        typeof o.region !== 'string' ||
+        o.region.length === 0 ||
+        o.region.length > MAX_BUCKET_REGION_LENGTH ||
+        !REGION_RE.test(o.region)
+      )
+        return { ok: false, error: 'bucket_self_test: invalid field "region"' };
+      value.region = o.region;
+    }
+    if (o.pathStyle !== undefined) {
+      if (typeof o.pathStyle !== 'boolean')
+        return { ok: false, error: 'bucket_self_test: invalid field "pathStyle"' };
+      value.pathStyle = o.pathStyle;
+    }
+    if (o.step !== undefined) {
+      if (o.ok || !(BUCKET_SELF_TEST_STEPS as readonly unknown[]).includes(o.step))
+        return { ok: false, error: 'bucket_self_test: invalid field "step"' };
+      value.step = o.step as BucketSelfTestStep;
+    }
+    if (o.code !== undefined) {
+      if (o.ok || !(BUCKET_SELF_TEST_CODES as readonly unknown[]).includes(o.code))
+        return { ok: false, error: 'bucket_self_test: invalid field "code"' };
+      value.code = o.code as BucketSelfTestCode;
+    }
+    if (o.status !== undefined) {
+      if (o.status !== null && !isInt(o.status, 100, 599))
+        return { ok: false, error: 'bucket_self_test: invalid field "status"' };
+      value.status = o.status;
+    }
+    return { ok: true, value };
+  } catch {
+    return { ok: false, error: 'bucket_self_test: unreadable' };
+  }
+}
