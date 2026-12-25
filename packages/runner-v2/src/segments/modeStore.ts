@@ -1,0 +1,52 @@
+/**
+ * The record that a run's epoch is in segment mode, kept beside its seq file: `<dataDir>/uploads/<runId>-<epoch>.mode.json`
+ * holding the dataset id. A container label alone is not proof (an image can bake one in), so a restarted runner
+ * takes segment mode back only when this file exists and names the dataset the label names. Written like the seq
+ * file: under a temporary name, fsynced, renamed, the directory fsynced.
+ */
+import path from 'node:path';
+import { nodeSeqOps, type SeqStoreOps } from './seqStore.js';
+
+export type ModeRead =
+  | { kind: 'missing' }
+  | { kind: 'unreadable' }
+  | { kind: 'found'; datasetId: string };
+
+export class ModeStore {
+  private readonly file: string;
+
+  constructor(
+    dataDir: string,
+    runId: string,
+    epoch: number,
+    private readonly ops: SeqStoreOps = nodeSeqOps
+  ) {
+    this.file = path.join(dataDir, 'uploads', `${runId}-${epoch}.mode.json`);
+  }
+
+  async write(datasetId: string): Promise<void> {
+    const tmp = `${this.file}.tmp`;
+    const dir = path.dirname(this.file);
+    await this.ops.mkdir(dir);
+    await this.ops.writeFile(tmp, JSON.stringify({ datasetId }));
+    await this.ops.fsync(tmp);
+    await this.ops.rename(tmp, this.file);
+    await this.ops.fsyncDir(dir);
+  }
+
+  async read(): Promise<ModeRead> {
+    try {
+      const raw = await this.ops.readFile(this.file);
+      if (raw === null) return { kind: 'missing' };
+      const v = (JSON.parse(raw) as { datasetId?: unknown }).datasetId;
+      return typeof v === 'string' ? { kind: 'found', datasetId: v } : { kind: 'unreadable' };
+    } catch {
+      return { kind: 'unreadable' };
+    }
+  }
+
+  async remove(): Promise<void> {
+    await this.ops.rm(this.file);
+    await this.ops.rm(`${this.file}.tmp`);
+  }
+}

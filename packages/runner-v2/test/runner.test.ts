@@ -230,6 +230,8 @@ describe('drain', () => {
       setSender: () => {},
       setOptionalSender: () => {},
       setLink: () => {},
+      onLinkDown: () => {},
+      onUploadFrame: () => {},
     };
     return runs;
   };
@@ -553,6 +555,8 @@ describe('optional host features', () => {
       leases: () => [],
       renewed: () => {},
       resync: () => {},
+      onLinkDown: () => {},
+      onUploadFrame: () => {},
     };
     return { st, runs: runs as unknown as RunManager };
   };

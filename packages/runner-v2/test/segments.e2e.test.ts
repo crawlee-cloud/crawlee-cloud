@@ -299,7 +299,7 @@ describe('segment mode through the run manager', () => {
   it('feature absent: no segment frames, the push goes to the API route', async () => {
     const r = await rig({ feature: false });
     await r.start();
-    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBeUndefined();
+    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBe('0');
     await r.client().dataset('ds1').pushItems(item(1));
     expect(r.posts.some((p) => p.startsWith('POST /v2/datasets/ds1/items'))).toBe(true);
     expect(r.sent.some((m) => String(m.type).startsWith('segment'))).toBe(false);
@@ -312,7 +312,7 @@ describe('segment mode through the run manager', () => {
     const r = await rig({ shim: false });
     await r.start();
     expect(r.shims).toHaveLength(0);
-    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBeUndefined();
+    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBe('0');
     r.docker.finish(r.docker.first, 0);
     await until(() => r.statuses().includes('SUCCEEDED'));
     expect(r.sent.some((m) => String(m.type).startsWith('segment'))).toBe(false);
@@ -321,7 +321,7 @@ describe('segment mode through the run manager', () => {
   it('a dataset id that is not plain letters and digits keeps the run in forward mode', async () => {
     const r = await rig();
     await r.start(spec({ env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'a/b' } }));
-    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBeUndefined();
+    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBe('0');
   });
 
   // Must pass 5
@@ -337,7 +337,7 @@ describe('segment mode through the run manager', () => {
     r.make();
     expect(await r.rm.recover()).toBe(1);
     await until(() => r.shims.length === 2 && r.shims[1].address !== null);
-    expect(await readdir(join(r.dataDir, 'uploads'))).toHaveLength(1);
+    expect((await readdir(join(r.dataDir, 'uploads'))).sort()).toHaveLength(2);
     await r.client().dataset('ds1').pushItems(item(3));
     expect(seqs(r)).toHaveLength(3);
     expect(consecutive(seqs(r))).toBe(true);
@@ -460,7 +460,7 @@ describe('segment mode through the run manager', () => {
   it('a recovered container without the segments label stays in forward mode though the host lists the feature', async () => {
     const r = await rig({ feature: false });
     await r.start();
-    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBeUndefined();
+    expect(r.docker.containers.get(r.docker.first)?.req.labels[LABEL_SEGMENTS]).toBe('0');
     r.rm.dispose();
     r.link.feature = true;
     r.make();

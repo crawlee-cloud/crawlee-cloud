@@ -268,13 +268,14 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     const q = req.url.indexOf('?');
     const path = q < 0 ? req.url : req.url.slice(0, q);
     if (unescapeUnreserved(path) !== this.want) return undefined;
-    if (this.o.active && !this.o.active()) return undefined;
     if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) return undefined;
     const raw = req.body as IncomingMessage;
+    // a closed run's push is never forwarded, whatever `active` says: the API and segment paths must not interleave
     if (this.closed) {
       this.drop(raw);
       return stopping();
     }
+    if (this.o.active && !this.o.active()) return undefined;
     if (this.live >= (this.o.testing?.maxQueued ?? MAX_QUEUED)) {
       this.drop(raw);
       return unavailable(1, 'too many pushes are waiting');

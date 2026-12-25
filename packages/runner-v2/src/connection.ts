@@ -185,7 +185,7 @@ export class RunnerConnection {
       this.connected = false;
       this.features = new Set();
       if (this.ws === ws) this.ws = null;
-      if (was) this.deps.runs?.onLinkDown?.();
+      if (was) this.deps.runs?.onLinkDown();
       if (was) this.log(`disconnected (${code}${reason.length ? ` ${String(reason)}` : ''})`);
       const why = fatal ?? FATAL_CLOSES.get(code);
       if (why) {
@@ -342,7 +342,9 @@ export class RunnerConnection {
         // logged for it, never the host's text.
         if (typeof m.seq === 'number' && typeof m.runId === 'string') {
           this.deps.runs?.onUploadFrame(m);
-          this.log(`API error: ${typeof m.code === 'string' ? m.code.slice(0, 60) : ''}`.trim());
+          this.log(
+            `API error: ${typeof m.code === 'string' && /^[a-z0-9_]{1,64}$/.test(m.code) ? m.code : 'invalid'}`
+          );
           return;
         }
         this.log(
