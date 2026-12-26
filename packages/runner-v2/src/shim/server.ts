@@ -255,8 +255,34 @@ export class ApiShim {
   }
 }
 
+/**
+ * A callback an interceptor attaches to its answer: `sendResponse` runs it once, when the response has been written out
+ * (the connection is done with it) or the client is gone, so a held resource outlives the stream that carries it.
+ */
+export const responseDone = new WeakMap<Response, () => void>();
+
 /** Writes an interceptor's answer; stops (and releases the body) as soon as the client is gone. */
 export async function sendResponse(res: http.ServerResponse, r: Response): Promise<void> {
+  const done = responseDone.get(r);
+  if (done) {
+    let ran = false;
+    const once = () => {
+      if (ran) return;
+      ran = true;
+      try {
+        done();
+      } catch {
+        // a hook of the interceptor must not break the answer
+      }
+    };
+    // 'close' follows 'finish' (everything flushed) and also fires when the client goes away
+    if (res.destroyed || res.closed) once();
+    else res.once('close', once);
+  }
+  await write(res, r);
+}
+
+async function write(res: http.ServerResponse, r: Response): Promise<void> {
   if (res.destroyed) return void (await r.body?.cancel().catch(() => {}));
   res.statusCode = r.status;
   for (const [k, v] of r.headers) res.setHeader(k, v);

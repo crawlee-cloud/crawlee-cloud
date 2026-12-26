@@ -299,7 +299,7 @@ describe('records of the default store', () => {
 
   it('refuses a bad limit or exclusiveStartKey with 400', async () => {
     const r = await rig();
-    for (const q of ['limit=0', 'limit=abc', 'exclusiveStartKey=a%2Fb']) {
+    for (const q of ['limit=0', 'limit=abc', 'exclusiveStartKey=a%00b']) {
       const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/keys?${q}`);
       expect([q, res.status]).toEqual([q, 400]);
     }
@@ -550,6 +550,112 @@ describe('records of the default store', () => {
     expect(await ok.text()).toBe('hello');
     for (let i = 0; i < 50 && held.used !== 0; i++) await new Promise((o) => setTimeout(o, 20));
     expect(held.used).toBe(0);
+  });
+
+  it('gives the read slot and the charge back after over-budget and oversize refusals', async () => {
+    const held = new HeldBytes(1024 * 1024);
+    const r = await rig({ testing: { held, maxRecordBytes: 3 * 1024 * 1024 } });
+    await r.bucket.put(`${PREFIX}BIG`, Buffer.alloc(2 * 1024 * 1024, 1), 'text/plain');
+    await r.bucket.put(`${PREFIX}HUGE`, Buffer.alloc(4 * 1024 * 1024, 1), 'text/plain');
+    await r.bucket.put(`${PREFIX}ONE`, Buffer.from('x'), 'text/plain');
+    for (let i = 0; i < 8; i++) {
+      const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/BIG`);
+      expect(res.status).toBe(503);
+      await res.text();
+    }
+    const huge = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/HUGE`);
+    expect(huge.status).toBe(500);
+    await huge.text();
+    const one = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/ONE`);
+    expect(one.status).toBe(200);
+    expect(await one.text()).toBe('x');
+    for (let i = 0; i < 50 && held.used !== 0; i++) await new Promise((o) => setTimeout(o, 20));
+    expect(held.used).toBe(0);
+  });
+
+  it('keeps the budget and the read slot while the client has not read the body, until it disconnects', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held, maxReads: 1 } });
+    await r.bucket.put(`${PREFIX}BIG`, Buffer.alloc(9 * 1024 * 1024, 1), 'text/plain');
+    await r.bucket.put(`${PREFIX}ONE`, Buffer.from('x'), 'text/plain');
+    const u = new URL(r.base);
+    let stalled: IncomingMessage | undefined;
+    const req = request({
+      host: u.hostname,
+      port: u.port,
+      path: `/v2/key-value-stores/${KVS}/records/BIG`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    req.on('error', () => undefined);
+    await new Promise<void>((resolve) => {
+      req.on('response', (res) => {
+        res.pause();
+        stalled = res;
+        resolve();
+      });
+      req.end();
+    });
+    await new Promise((o) => setTimeout(o, 300));
+    expect(held.used).toBeGreaterThan(0);
+    const blocked = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/ONE`);
+    expect(blocked.status).toBe(503);
+    await blocked.text();
+    stalled?.destroy();
+    req.destroy();
+    for (let i = 0; i < 100 && held.used !== 0; i++) await new Promise((o) => setTimeout(o, 20));
+    expect(held.used).toBe(0);
+    const ok = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/ONE`);
+    expect(ok.status).toBe(200);
+    await ok.text();
+  });
+
+  it('releases the budget and the read slot once a full read has finished', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held, maxReads: 1 } });
+    await r.bucket.put(`${PREFIX}K`, Buffer.alloc(100_000, 2), 'text/plain');
+    for (let i = 0; i < 3; i++) {
+      const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/K`);
+      expect(res.status).toBe(200);
+      expect((await res.arrayBuffer()).byteLength).toBe(100_000);
+      for (let j = 0; j < 50 && held.used !== 0; j++) await new Promise((o) => setTimeout(o, 20));
+      expect(held.used).toBe(0);
+    }
+  });
+
+  it('answers 503 with retry-after for a record that grew between HEAD and GET', async () => {
+    const r0 = await rig();
+    await r0.bucket.put(`${PREFIX}G`, Buffer.alloc(100, 1), 'text/plain');
+    const r = await rig({
+      store: {
+        put: (k, b, c) => r0.bucket.put(k, b, c),
+        getObject: (k, o) => r0.bucket.getObject(k, o),
+        head: async (k) => ({ ...(await r0.bucket.head(k)), size: 10 }),
+        delete: (k) => r0.bucket.delete(k),
+        listPage: (p, o) => r0.bucket.listPage(p, o),
+      },
+    });
+    const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/G`);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).not.toBeNull();
+  });
+
+  it('continues from a start key that is not a record key (a stray key listed by the bucket)', async () => {
+    const r = await rig();
+    for (const k of ['a', 'c b', 'd'])
+      await r.bucket.put(`${PREFIX}${k}`, Buffer.from('x'), 'text/plain');
+    const base = `/v2/key-value-stores/${KVS}/keys`;
+    const p1 = (await (await raw(r, 'GET', `${base}?limit=2`)).json());
+    expect(p1.data.items.map((i: any) => i.key)).toEqual(['a']);
+    expect(p1.data.nextExclusiveStartKey).toBe('c b');
+    const p2 = await raw(
+      r,
+      'GET',
+      `${base}?exclusiveStartKey=${encodeURIComponent(p1.data.nextExclusiveStartKey)}`
+    );
+    expect(p2.status).toBe(200);
+    expect(((await p2.json())).data.items.map((i: any) => i.key)).toEqual(['d']);
+    for (const bad of ['a%00b', 'a%5Cb', '%2Fa'])
+      expect((await raw(r, 'GET', `${base}?exclusiveStartKey=${bad}`)).status).toBe(400);
   });
 
   it('answers 503 past the in-flight write cap', async () => {

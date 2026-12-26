@@ -36,7 +36,7 @@ import {
   unavailable,
   unescapeUnreserved,
 } from './datasetPush.js';
-import type { ShimInterceptor, ShimRequest } from './server.js';
+import { responseDone, type ShimInterceptor, type ShimRequest } from './server.js';
 
 /** The largest record. */
 export const MAX_RECORD_BYTES = 9 * 1024 * 1024;
@@ -288,6 +288,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       this.mine -= charged;
       this.reads--;
     };
+    let owned = false;
     try {
       const max = this.o.testing?.maxRecordBytes ?? MAX_RECORD_BYTES;
       const { size } = await store.head(key);
@@ -300,29 +301,37 @@ export class KvRecordsInterceptor implements ShimInterceptor {
         return unavailable(1, 'too many records are being read');
       charged = c;
       this.mine += c;
-      const obj = await store.getObject(key, { maxBytes: size });
-      // a view of the buffer, not a copy; the budget is released when the last read ends or the body is cancelled
+      let obj: { body: Buffer; contentType?: string };
+      try {
+        obj = await store.getObject(key, { maxBytes: size });
+      } catch (e) {
+        // the record grew after the size was read: the next read sees the new size
+        if (e instanceof BucketError && e.code === 'too_large')
+          return unavailable(1, 'the record changed while it was read');
+        throw e;
+      }
+      // a view of the buffer, not a copy
       const bytes = new Uint8Array(obj.body.buffer, obj.body.byteOffset, obj.body.length);
       let sent = false;
       const body = new ReadableStream<Uint8Array>({
         pull(ctl) {
-          if (sent) {
-            ctl.close();
-            release();
-            return;
-          }
+          if (sent) return ctl.close();
           sent = true;
           if (bytes.length > 0) ctl.enqueue(bytes);
         },
         cancel: release,
       });
-      return new Response(body, {
+      const response = new Response(body, {
         status: 200,
         headers: { 'content-type': safeType(obj.contentType), 'cache-control': 'no-store' },
       });
-    } catch (e) {
-      release();
-      throw e;
+      // the budget and the read slot are held until the answer has been written out or the client is gone (the
+      // server runs this), not until the stream is drained: the bytes may still sit in the socket's buffer
+      responseDone.set(response, release);
+      owned = true;
+      return response;
+    } finally {
+      if (!owned) release();
     }
   }
 
@@ -355,7 +364,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       lim = Math.min(Number(rawLimit), MAX_LIST_KEYS);
     }
     const start = params.get('exclusiveStartKey');
-    if (start !== null && start !== '' && !RECORD_KEY.test(start))
+    if (start !== null && start !== '' && !listedKey(start))
       return invalid('exclusiveStartKey is not a valid record key');
     const userPrefix = params.get('prefix') ?? '';
     if (userPrefix !== '' && !RECORD_KEY.test(userPrefix))
@@ -533,6 +542,20 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       );
     });
   }
+}
+
+/**
+ * A start key may be any key the bucket client accepts: a listing continues after the last key the bucket listed,
+ * which need not be a valid record key.
+ */
+function listedKey(k: string): boolean {
+  return (
+    Buffer.byteLength(k, 'utf8') <= 1024 - 256 &&
+    // eslint-disable-next-line no-control-regex
+    !/[\u0000-\u001f\u007f\\]/.test(k) &&
+    !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(k) &&
+    !k.startsWith('/')
+  );
 }
 
 /** A stored content type is answered only when it is plain printable text. */
