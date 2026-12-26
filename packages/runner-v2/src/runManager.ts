@@ -30,6 +30,7 @@ import {
   MAX_REPORT_REGISTRY_LENGTH,
   parseServerMessage,
   parseStorageMode,
+  PLAIN_ID_RE,
   pinnedRepository,
   validatePullReport,
   type JobSpecContainer,
@@ -119,7 +120,7 @@ export const LABEL_SEGMENTS = 'crawlee-cloud.segments';
 export const LABEL_DATASET = 'crawlee-cloud.dataset';
 /** The run's storage mode (`host`, `linked` or `private`): decided at the offer, kept for the epoch and across a restart. */
 export const LABEL_STORAGE = 'crawlee-cloud.storage';
-const SEGMENT_ID = /^[A-Za-z0-9]{1,64}$/;
+const SEGMENT_ID = PLAIN_ID_RE;
 /** The write path asks for the bucket to be tested again at most this often. */
 const RETEST_MIN_INTERVAL_MS = 60_000;
 /** How long a linked or private offer waits for the first bucket self-test before it is judged. */
@@ -416,6 +417,8 @@ export class RunManager {
   private storageDecline(spec: JobSpec): string | null {
     const mode = parseStorageMode(spec.storageMode);
     if (mode === null || mode === 'host') return null;
+    // the run id goes into file names and bucket keys: refused before any file is touched
+    if (!SEGMENT_ID.test(spec.runId)) return 'storage_unsupported';
     const listed = this.link.canSend?.('segment_upload') ?? false;
     if (mode === 'private') {
       const dataset = spec.env.APIFY_DEFAULT_DATASET_ID;

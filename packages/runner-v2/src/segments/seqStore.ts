@@ -5,9 +5,9 @@
  */
 import { open, mkdir, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { MAX_SEGMENT_SEQ } from '@crawlee-cloud/runner-protocol';
+import { MAX_SEGMENT_SEQ, PLAIN_ID_RE } from '@crawlee-cloud/runner-protocol';
 
-const FILE_ID = /^[A-Za-z0-9]{1,64}$/;
+const FILE_ID = PLAIN_ID_RE;
 
 /**
  * The run id and epoch go into a file name under the data dir: only a plain identifier and a non-negative integer

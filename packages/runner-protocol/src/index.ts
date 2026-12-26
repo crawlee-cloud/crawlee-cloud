@@ -106,6 +106,8 @@ export {
   MAX_BUCKET_REGION_LENGTH,
   MAX_BUCKET_ENDPOINT_LENGTH,
   classifyUploadError,
+  PLAIN_ID_RE,
+  isPlainId,
   type SegmentUpload,
   type SegmentUploadUrl,
   type SegmentUploadExpectation,

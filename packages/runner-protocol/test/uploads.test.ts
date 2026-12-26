@@ -14,6 +14,7 @@ import {
   parseWelcomeFeatures,
   validateSegmentReport,
   validateSegmentUpload,
+  isPlainId,
 } from '../src/index.js';
 
 const SHA = 'a'.repeat(64);
@@ -603,4 +604,16 @@ describe('segmentKey', () => {
     expect(segmentKey({ ...base, [field]: v })).not.toBe(segmentKey(base));
     expect(segmentKey({ ...base, [field]: v })).toContain(String(v));
   });
+});
+
+describe('isPlainId', () => {
+  it.each(['a', 'aB_9-xQ_r2-Zk7_mN3-pL', 'x'.repeat(64)])('accepts %j', (v) => {
+    expect(isPlainId(v)).toBe(true);
+  });
+  it.each(['', 'x'.repeat(65), 'a.b', 'a/b', 'a\\b', '../x', '..', 'a b', 5, null])(
+    'refuses %j',
+    (v) => {
+      expect(isPlainId(v)).toBe(false);
+    }
+  );
 });

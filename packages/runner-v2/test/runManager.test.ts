@@ -3019,10 +3019,10 @@ describe('RunManager: bucket storage modes', () => {
 
   it.each([
     [
-      'a dataset id with a dash',
+      'a dataset id with a dot',
       {
         APIFY_TOKEN: 'tok',
-        APIFY_DEFAULT_DATASET_ID: 'ds-1',
+        APIFY_DEFAULT_DATASET_ID: 'ds.1',
         APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
       },
     ],
@@ -3046,11 +3046,11 @@ describe('RunManager: bucket storage modes', () => {
   it.each([
     ['no key-value store id', { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' }],
     [
-      'a store id with a dash',
+      'a store id with a backslash',
       {
         APIFY_TOKEN: 'tok',
         APIFY_DEFAULT_DATASET_ID: 'ds1',
-        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'k-1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'k\\1',
       },
     ],
     [
@@ -3104,9 +3104,9 @@ describe('RunManager: bucket storage modes', () => {
     expect(sent.some((m) => m.type === 'decline')).toBe(false);
   });
 
-  it('a private offer whose run id is not plain letters and digits: storage_unsupported', () => {
+  it('a private offer whose run id is not a plain id: storage_unsupported', () => {
     const rm = rig();
-    rm.onOffer(offer(mode('private', { runId: 'run-1' })));
+    rm.onOffer(offer(mode('private', { runId: 'run.1' })));
     expect(declined()).toBe('storage_unsupported');
     nothingReserved(rm);
   });

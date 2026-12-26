@@ -2053,18 +2053,81 @@ describe('private records and INPUT through the bucket', () => {
     }
   );
 
-  it.each(['../x', 'a/b', '..', 'a-b'])(
+  it.each(['../x', 'a/b', 'a.b', 'a\\b', '', 'x'.repeat(65)])(
     'an offer with run id %j in a bucket mode is declined and touches no file',
     async (runId) => {
       for (const mode of ['linked', 'private'] as const) {
         const r = await rig();
-        r.rm.onOffer(offer(kvSpec({ runId, storageMode: mode })));
+        r.rm.onOffer(
+          offer(
+            kvSpec({
+              runId,
+              storageMode: mode,
+              container: {
+                image: `ghcr.io/acme/actor@${DIGEST}`,
+                networkMode: 'bridge',
+                mounts: [],
+              },
+            })
+          )
+        );
         await until(() => r.sent.some((m) => m.type === 'decline'));
         expect(await readdir(r.dataDir)).toEqual([]);
         expect(r.docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
       }
     }
   );
+
+  // nanoid-like ids ('_' and '-' are in the stock API's alphabet)
+  describe.each(['linked', 'private'] as const)('%s run with nanoid-like ids', (mode) => {
+    const RID = 'aB_9-xQ_r2-Zk7_mN3-pL';
+    const DS = 'dS_1-xQ_r2-Zk7_mN3-pL';
+    const KVID = 'kV_1-xQ_r2-Zk7_mN3-pL';
+    const nano = () =>
+      kvSpec({
+        runId: RID,
+        storageMode: mode,
+        env: {
+          APIFY_TOKEN: 'tok',
+          APIFY_DEFAULT_DATASET_ID: DS,
+          APIFY_DEFAULT_KEY_VALUE_STORE_ID: KVID,
+        },
+        container: { image: `ghcr.io/acme/actor@${DIGEST}`, networkMode: 'bridge', mounts: [] },
+      });
+
+    it('starts, writes its record, and writes segments at the documented keys', async () => {
+      const r = await rig();
+      r.host.datasetId = DS;
+      await r.start(nano());
+      expect(r.statuses()).not.toContain('FAILED');
+      const rec = JSON.parse(
+        await readFile(join(r.dataDir, 'uploads', `${RID}-1.storage.json`), 'utf8')
+      ) as { storage: string };
+      expect(rec.storage).toBe(mode);
+      await r.client().dataset(DS).pushItems(item(1));
+      await until(() => [...r.s3.objects.keys()].some((k) => k.includes('/datasets/')));
+      const keys = [...r.s3.objects.keys()].filter((k) => k.includes('/datasets/'));
+      expect(keys).toHaveLength(1);
+      expect(keys[0]).toMatch(new RegExp(`^ws1/datasets/${DS}/${RID}/1/[0-9]+\\.jsonl\\.gz$`));
+      if (mode === 'private')
+        expect(r.s3.objects.has(`ws1/key-value-stores/${KVID}/records/INPUT`)).toBe(true);
+    });
+
+    it('restores after a restart with its mode', async () => {
+      const r = await rig();
+      r.host.datasetId = DS;
+      await r.start(nano());
+      r.rm.dispose();
+      await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
+      r.make();
+      expect(await r.rm.recover()).toBe(1);
+      await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+      expect(r.statuses()).not.toContain('FAILED');
+      await r.client().dataset(DS).pushItems(item(2));
+      await until(() => [...r.s3.objects.keys()].some((k) => k.includes('/datasets/')));
+      expect(forwarded(r)).toEqual([]);
+    });
+  });
 
   it('private: a run with no bucket client fails its input and never reaches the API', async () => {
     const r = await rig();

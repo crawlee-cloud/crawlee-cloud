@@ -26,7 +26,15 @@ export const HOST_FRAME_CAP_BYTES = 80 * 1024;
 /** A runner keeps its own frames under this size. */
 export const RUNNER_FRAME_CAP_BYTES = 60_000;
 
-const ID_RE = /^[A-Za-z0-9]{1,64}$/;
+/**
+ * The one plain-id rule for run, dataset, key-value store and workspace ids in a file name or an object key: letters,
+ * digits, `_` and `-` (the alphabet of the stock API's nanoid ids), 1 to 64 characters. No `.`, `/` or `\\`, so an id is
+ * safe as one path segment and as one key segment.
+ */
+export const PLAIN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+/** True for a string that is a plain id (see {@link PLAIN_ID_RE}). */
+export const isPlainId = (v: unknown): v is string => typeof v === 'string' && PLAIN_ID_RE.test(v);
+const ID_RE = PLAIN_ID_RE;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const KEY_RE = /^[A-Za-z0-9/._-]+$/;
 const HEADER_NAME_RE = /^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$/;

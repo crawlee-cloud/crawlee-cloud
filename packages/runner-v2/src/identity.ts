@@ -15,7 +15,7 @@ import {
 } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CHALLENGE_CONTEXT } from '@crawlee-cloud/runner-protocol';
+import { CHALLENGE_CONTEXT, PLAIN_ID_RE } from '@crawlee-cloud/runner-protocol';
 import type { RunnerConfig } from './config.js';
 import { isRawKey } from './rawKey.js';
 import { retryAfterMs } from './retryAfter.js';
@@ -49,7 +49,7 @@ interface Stored {
 }
 
 /** The workspace id is the first segment of every bucket key the runner writes: plain, short, no separators. */
-const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const WORKSPACE_ID = PLAIN_ID_RE;
 
 export class EnrollError extends Error {
   constructor(
