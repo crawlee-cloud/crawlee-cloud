@@ -1,10 +1,12 @@
 import { generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import net from 'node:net';
 import { hostname } from 'node:os';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
 import type { Identity } from '../src/identity.js';
 import type { JobSpec } from '../src/jobSpec.js';
+import { BucketHealth, type SelfTestClient } from '../src/bucket/selfTest.js';
 import { LABEL_RUN, LABEL_RUNNER, LABEL_EPOCH, RunManager } from '../src/runManager.js';
 import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
 import { LABEL_PROXY, ProxySetupError, RunProxies } from '../src/proxy/runProxy.js';
@@ -251,6 +253,7 @@ describe('RunManager: a run', () => {
       'crawlee-cloud.memory-mb': '512',
       'crawlee-cloud.segments': '0',
       'crawlee-cloud.dataset': '',
+      'crawlee-cloud.storage': 'host',
     });
     expect(c.req.env).toEqual({ APIFY_TOKEN: 'tok' });
     expect(rm.capacity()).toEqual({ slots: 2, memoryMb: 1024 }); // total, not free
@@ -2845,3 +2848,541 @@ describe('a new life of a run (resurrect)', () => {
     expect(types()).not.toContain('accept');
   });
 });
+
+describe('RunManager: bucket storage modes', () => {
+  beforeEach(() => {
+    made = [];
+    shims = [];
+  });
+  const BUCKET_ENV = {
+    RUNNER_BUCKET_ENDPOINT: 'http://127.0.0.1:9',
+    RUNNER_BUCKET_NAME: 'my-bucket',
+    RUNNER_BUCKET_ACCESS_KEY_ID: 'fake-key-id',
+    RUNNER_BUCKET_SECRET_ACCESS_KEY: 'fake-secret-for-tests-only',
+  };
+  /** A run manager with the given link features, bucket health and config. */
+  const rig = (
+    o: {
+      features?: string[];
+      healthy?: boolean | (() => boolean);
+      env?: Record<string, string>;
+      bucket?: NonNullable<ConstructorParameters<typeof RunManager>[4]>['bucket'];
+    } = {}
+  ) => {
+    const features = new Set(o.features ?? ['segment_upload']);
+    const health = o.healthy ?? true;
+    const rm = new RunManager(
+      cfg({ RUNNER_API_SHIM: '1', ...(o.env ?? BUCKET_ENV) }),
+      id,
+      docker,
+      (m) => sent.push(m),
+      {
+        log: () => {},
+        timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
+        fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+        bucket: o.bucket ?? { ok: () => (typeof health === 'function' ? health() : health) },
+        inContainer: () => false,
+        proxyGateway: gw,
+        apiShim: shimmed,
+      }
+    );
+    rm.setLink({
+      connected: () => true,
+      congested: () => false,
+      canSend: (f) => features.has(f),
+    });
+    return rm;
+  };
+  const nothingReserved = (rm: RunManager) => {
+    expect(rm.leases()).toEqual([]);
+    expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
+  };
+  const mode = (m: string, over: Partial<JobSpec> = {}) =>
+    spec({
+      storageMode: m,
+      env: {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+      },
+      ...over,
+    });
+
+  it('a private offer on a runner with no bucket is declined no_bucket and nothing is reserved', () => {
+    const rm = rig({ env: {} });
+    rm.onOffer(offer(mode('private')));
+    expect(declined()).toBe('no_bucket');
+    nothingReserved(rm);
+  });
+
+  it('a linked offer on a runner with no bucket, feature listed: no_bucket', () => {
+    const rm = rig({ env: {} });
+    rm.onOffer(offer(mode('linked')));
+    expect(declined()).toBe('no_bucket');
+    nothingReserved(rm);
+  });
+
+  it.each([
+    ['the shim is off', { env: { ...BUCKET_ENV, RUNNER_API_SHIM: '0' } }, mode('private')],
+    [
+      'the container has no network',
+      {},
+      mode('private', {
+        container: { image: `ghcr.io/acme/actor@${DIGEST}`, networkMode: 'none' },
+      }),
+    ],
+    ['the run has no API token', {}, mode('private', { env: {} })],
+    ['the feature is not listed', { features: [] }, mode('private')],
+  ])('a private offer where %s: storage_unsupported, nothing reserved', (_n, o, s) => {
+    const rm = rig(o);
+    rm.onOffer(offer(s));
+    expect(declined()).toBe('storage_unsupported');
+    nothingReserved(rm);
+  });
+
+  it('storage_unsupported comes before no_bucket (a bucketless runner cannot serve it either way)', () => {
+    const rm = rig({ env: {}, features: [] });
+    rm.onOffer(offer(mode('private')));
+    expect(declined()).toBe('storage_unsupported');
+  });
+
+  it.each(['linked', 'private'])(
+    'a %s offer while the last self-test failed: bucket_unhealthy',
+    (m) => {
+      const rm = rig({ healthy: false });
+      rm.onOffer(offer(mode(m)));
+      expect(declined()).toBe('bucket_unhealthy');
+      nothingReserved(rm);
+    }
+  );
+
+  it('a healthy bucket accepts a private offer and a linked one', async () => {
+    const rm = rig({ env: { ...BUCKET_ENV, RUNNER_SLOTS: '2' } });
+    rm.onOffer(offer(mode('private', { runId: 'p1' })));
+    rm.onOffer(offer(mode('linked', { runId: 'l1' })));
+    await until(() => statuses().filter((x) => x === 'RUNNING').length === 2);
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it('a linked offer with the feature absent is accepted, bucket or no bucket', async () => {
+    for (const env of [BUCKET_ENV, {}]) {
+      sent = [];
+      const rm = rig({ features: [], healthy: false, env });
+      rm.onOffer(offer(mode('linked', { runId: `l-${Object.keys(env).length}` })));
+      await until(() => statuses().includes('RUNNING'));
+      expect(sent.some((m) => m.type === 'decline')).toBe(false);
+      rm.dispose();
+    }
+  });
+
+  it('a host-storage offer is unaffected by the bucket state', async () => {
+    for (const m of ['x', 'host', undefined]) {
+      sent = [];
+      const rm = rig({ env: {}, healthy: false, features: [] });
+      rm.onOffer(offer(spec({ runId: `h-${String(m)}`, ...(m ? { storageMode: m } : {}) })));
+      await until(() => statuses().includes('RUNNING'));
+      expect(sent.some((x) => x.type === 'decline')).toBe(false);
+      rm.dispose();
+    }
+  });
+
+  it('a malformed mode is spec_malformed, never read as host', () => {
+    const rm = rig();
+    rm.onOffer(offer(spec({ storageMode: 'Linked' })));
+    expect(declined()).toBe('spec_malformed');
+  });
+
+  it('after a failure, a passing re-test makes the next linked offer accepted', async () => {
+    const st = { ok: false };
+    const rm = rig({ healthy: () => st.ok });
+    rm.onOffer(offer(mode('linked', { runId: 'a1' })));
+    expect(declined()).toBe('bucket_unhealthy');
+    st.ok = true;
+    sent = [];
+    rm.onOffer(offer(mode('linked', { runId: 'a2' })));
+    await until(() => statuses().includes('RUNNING'));
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it('with no health dependency but a bucket configured, a bucket offer is bucket_unhealthy (none finished yet)', () => {
+    const rm = new RunManager(
+      cfg({ ...BUCKET_ENV, RUNNER_API_SHIM: '1' }),
+      id,
+      docker,
+      (m) => sent.push(m),
+      { log: () => {} }
+    );
+    rm.setLink({ connected: () => true, congested: () => false, canSend: () => true });
+    rm.onOffer(offer(mode('linked')));
+    expect(declined()).toBe('bucket_unhealthy');
+  });
+
+  it.each([
+    [
+      'a dataset id with a dot',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds.1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+      },
+    ],
+    ['no dataset id', { APIFY_TOKEN: 'tok' }],
+    [
+      'another ACTOR_DEFAULT_DATASET_ID',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        ACTOR_DEFAULT_DATASET_ID: 'ds2',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+      },
+    ],
+  ])('a private offer with %s: storage_unsupported, nothing reserved', (_n, env) => {
+    const rm = rig();
+    rm.onOffer(offer(mode('private', { env })));
+    expect(declined()).toBe('storage_unsupported');
+    nothingReserved(rm);
+  });
+
+  it.each([
+    ['no key-value store id', { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' }],
+    [
+      'a store id with a backslash',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'k\\1',
+      },
+    ],
+    [
+      'a dotted store id',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: '..',
+      },
+    ],
+    [
+      'another ACTOR_DEFAULT_KEY_VALUE_STORE_ID',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+        ACTOR_DEFAULT_KEY_VALUE_STORE_ID: 'kv2',
+      },
+    ],
+  ])('a private offer with %s: storage_unsupported, nothing reserved', (_n, env) => {
+    const rm = rig();
+    rm.onOffer(offer(mode('private', { env })));
+    expect(declined()).toBe('storage_unsupported');
+    nothingReserved(rm);
+  });
+
+  it('a private offer whose ACTOR_DEFAULT_KEY_VALUE_STORE_ID matches the store id is accepted', async () => {
+    const rm = rig();
+    rm.onOffer(
+      offer(
+        mode('private', {
+          env: {
+            APIFY_TOKEN: 'tok',
+            APIFY_DEFAULT_DATASET_ID: 'ds1',
+            APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+            ACTOR_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+          },
+        })
+      )
+    );
+    await until(() => statuses().includes('RUNNING'));
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it('a linked offer needs no key-value store id', async () => {
+    const rm = rig();
+    rm.onOffer(
+      offer(mode('linked', { env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' } }))
+    );
+    await until(() => statuses().includes('RUNNING'));
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it('a private offer whose run id is not a plain id: storage_unsupported', () => {
+    const rm = rig();
+    rm.onOffer(offer(mode('private', { runId: 'run.1' })));
+    expect(declined()).toBe('storage_unsupported');
+    nothingReserved(rm);
+  });
+
+  it('a private offer whose ACTOR_DEFAULT_DATASET_ID matches the dataset id is accepted', async () => {
+    const rm = rig();
+    rm.onOffer(
+      offer(
+        mode('private', {
+          env: {
+            APIFY_TOKEN: 'tok',
+            APIFY_DEFAULT_DATASET_ID: 'ds1',
+            ACTOR_DEFAULT_DATASET_ID: 'ds1',
+            APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+          },
+        })
+      )
+    );
+    await until(() => statuses().includes('RUNNING'));
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it.each(['linked', 'private'])(
+    'a %s offer for a refused image keeps image_not_allowed, whatever the bucket',
+    (m) => {
+      for (const o of [{ healthy: false }, { env: {} }, { features: [] }]) {
+        sent = [];
+        const rm = rig(o);
+        rm.onOffer(
+          offer(
+            mode(m, {
+              image: { ref: 'crawlee-cloud/nope', digest: DIGEST, source: 'registry' },
+              container: { image: `crawlee-cloud/nope@${DIGEST}` },
+            })
+          )
+        );
+        expect(declined()).toBe('image_not_allowed');
+      }
+    }
+  );
+
+  describe('before the first self-test finished', () => {
+    const waiting = () => {
+      const st: { ok: boolean; pending: boolean; release: (() => void) | null; asked: number[] } = {
+        ok: false,
+        pending: true,
+        release: null,
+        asked: [],
+      };
+      const bucket = {
+        ok: () => st.ok,
+        pending: () => st.pending,
+        settled: (ms: number) => {
+          st.asked.push(ms);
+          return new Promise<void>((r) => {
+            st.release = () => {
+              st.pending = false;
+              r();
+            };
+          });
+        },
+      };
+      return { st, bucket };
+    };
+
+    it.each(['linked', 'private'])(
+      'a %s offer waits for the first result (at most 8 s) and is accepted when it is healthy',
+      async (m) => {
+        const { st, bucket } = waiting();
+        const rm = rig({ bucket });
+        rm.onOffer(offer(mode(m)));
+        expect(sent.some((x) => x.type === 'decline')).toBe(false);
+        expect(st.asked).toHaveLength(1);
+        expect(st.asked[0]).toBeGreaterThan(7_500);
+        expect(st.asked[0]).toBeLessThanOrEqual(8_000);
+        nothingReserved(rm);
+        st.ok = true;
+        st.release?.();
+        await until(() => statuses().includes('RUNNING'));
+        expect(sent.some((x) => x.type === 'decline')).toBe(false);
+      }
+    );
+
+    it('is declined bucket_unhealthy when the first result is a failure', async () => {
+      const { st, bucket } = waiting();
+      const rm = rig({ bucket });
+      rm.onOffer(offer(mode('linked')));
+      st.release?.();
+      await until(() => declined() !== undefined);
+      expect(declined()).toBe('bucket_unhealthy');
+      nothingReserved(rm);
+    });
+
+    it('a real health with no answer: bucket_unhealthy after 8 s, not before', async () => {
+      vi.useFakeTimers();
+      try {
+        const h = new BucketHealth(
+          {
+            ...toggleClient({ fail: false }),
+            put: () => new Promise<void>(() => {}),
+          },
+          { workspaceId: 'ws1', runnerId: 'r1' }
+        );
+        h.start();
+        const rm = rig({ bucket: h });
+        rm.onOffer(offer(mode('private')));
+        await vi.advanceTimersByTimeAsync(7_900);
+        expect(declined()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(declined()).toBe('bucket_unhealthy');
+        h.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    describe('against the host offer timeout', () => {
+      /** A health whose first result arrives `at` ms after the start (on the fake clock). */
+      const lateHealth = (at: number, ok: boolean) => {
+        const st = { done: false, ok: false, waiters: [] as Array<() => void> };
+        setTimeout(() => {
+          st.done = true;
+          st.ok = ok;
+          for (const w of st.waiters.splice(0)) w();
+        }, at);
+        return {
+          st,
+          bucket: {
+            ok: () => st.ok,
+            pending: () => !st.done,
+            settled: (ms: number) =>
+              new Promise<void>((r) => {
+                if (st.done) return r();
+                st.waiters.push(r);
+                setTimeout(r, ms);
+              }),
+          },
+        };
+      };
+      const fake = async (f: () => Promise<void>) => {
+        vi.useFakeTimers();
+        try {
+          await f();
+        } finally {
+          vi.useRealTimers();
+        }
+      };
+
+      it('a first result at 12 s: declined at 8 s, and no accept is ever sent', async () =>
+        fake(async () => {
+          const { bucket } = lateHealth(12_000, true);
+          const rm = rig({ bucket });
+          rm.onOffer(offer(mode('linked')));
+          await vi.advanceTimersByTimeAsync(7_900);
+          expect(declined()).toBeUndefined();
+          await vi.advanceTimersByTimeAsync(200);
+          expect(declined()).toBe('bucket_unhealthy');
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(sent.some((x) => x.type === 'accept')).toBe(false);
+          nothingReserved(rm);
+        }));
+
+      it('a first result at 3 s is accepted', async () =>
+        fake(async () => {
+          const { bucket } = lateHealth(3_000, true);
+          const rm = rig({ bucket });
+          rm.onOffer(offer(mode('private')));
+          await vi.advanceTimersByTimeAsync(3_100);
+          for (let i = 0; i < 20 && !sent.some((x) => x.type === 'accept'); i++)
+            await vi.advanceTimersByTimeAsync(50);
+          expect(sent.some((x) => x.type === 'accept')).toBe(true);
+          expect(declined()).toBeUndefined();
+        }));
+
+      it('lease_revoked during the wait: no accept, no reservation, no decline later', async () =>
+        fake(async () => {
+          const { bucket } = lateHealth(3_000, true);
+          const rm = rig({ bucket });
+          rm.onOffer(offer(mode('private')));
+          await vi.advanceTimersByTimeAsync(1_000);
+          rm.onRevoked('run1', 1);
+          await vi.advanceTimersByTimeAsync(12_000);
+          expect(sent.some((x) => x.type === 'accept')).toBe(false);
+          expect(declined()).toBeUndefined();
+          nothingReserved(rm);
+        }));
+
+      it('the same offer sent again while waiting does not start a second wait', async () =>
+        fake(async () => {
+          const { bucket } = lateHealth(3_000, false);
+          const rm = rig({ bucket });
+          const o = offer(mode('linked'));
+          rm.onOffer(o);
+          rm.onOffer(o);
+          await vi.advanceTimersByTimeAsync(3_100);
+          expect(sent.filter((x) => x.type === 'decline')).toHaveLength(1);
+        }));
+    });
+
+    it('an offer that arrives while the runner is draining after the wait is not started', async () => {
+      const { st, bucket } = waiting();
+      const rm = rig({ bucket });
+      rm.onOffer(offer(mode('linked')));
+      rm.dispose();
+      st.ok = true;
+      st.release?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(statuses()).toEqual([]);
+    });
+  });
+
+  describe('with a real self-test health', () => {
+    it('a declined offer is accepted once the re-test passes (a shrunk failing interval)', async () => {
+      const state = { fail: true };
+      const health = new BucketHealth(
+        toggleClient(state),
+        { workspaceId: 'ws1', runnerId: 'r1' },
+        { failingMs: 20, healthyMs: 10_000 }
+      );
+      health.start();
+      const rm = rig({ bucket: health });
+      try {
+        rm.onOffer(offer(mode('linked', { runId: 'a1' })));
+        await until(() => declined() !== undefined);
+        expect(declined()).toBe('bucket_unhealthy');
+        state.fail = false;
+        await until(() => health.ok());
+        sent = [];
+        rm.onOffer(offer(mode('linked', { runId: 'a2' })));
+        await until(() => statuses().includes('RUNNING'));
+        expect(sent.some((m) => m.type === 'decline')).toBe(false);
+      } finally {
+        health.stop();
+      }
+    });
+
+    it('the object handed to the run manager can be re-tested by the caller', async () => {
+      const health = new BucketHealth(toggleClient({ fail: false }), {
+        workspaceId: 'ws1',
+        runnerId: 'r1',
+      });
+      const rm = rig({ bucket: health });
+      expect(typeof health.retest).toBe('function');
+      expect((await health.retest()).ok).toBe(true);
+      rm.onOffer(offer(mode('linked')));
+      await until(() => statuses().includes('RUNNING'));
+      health.stop();
+    });
+  });
+
+  it('main.ts hands one health object to both the run manager and the connection', () => {
+    const src = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+    expect(src.match(/new BucketHealth\(/g)).toHaveLength(1);
+    expect(src).toMatch(/\{ log, bucket\b/);
+    expect(src).toMatch(/new RunnerConnection\(cfg, id, \{ log, runs, bucket \}\)/);
+  });
+});
+
+function toggleClient(state: { fail: boolean }): SelfTestClient {
+  const store = new Map<string, Buffer>();
+  return {
+    endpoint: 'http://127.0.0.1:1',
+    bucket: 'b-x',
+    region: 'r',
+    pathStyle: true,
+    put: (k, b) => {
+      if (state.fail)
+        return Promise.reject(Object.assign(new Error('x'), { code: 'access_denied' }));
+      store.set(k, b);
+      return Promise.resolve();
+    },
+    get: (k) => Promise.resolve(store.get(k) ?? Buffer.alloc(0)),
+    getRange: (k, a, b) => Promise.resolve((store.get(k) ?? Buffer.alloc(0)).subarray(a, b + 1)),
+    delete: (k) => {
+      store.delete(k);
+      return Promise.resolve();
+    },
+  };
+}

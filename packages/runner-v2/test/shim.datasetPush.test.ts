@@ -93,6 +93,7 @@ async function rig(
     runId: 'run1',
     epoch: 1,
     datasetId: DS,
+    workspaceId: host.workspaceId,
     store: new SeqStore('/data', 'run1', 1, memOps()),
     allowLoopbackHttp: true,
     send: (f) => {
@@ -704,14 +705,9 @@ describe("dataset push: the host's push route", () => {
 });
 
 describe('dataset push: which paths', () => {
-  it('other spellings of the path are forwarded; an unreserved escape is taken', async () => {
+  it('other spellings (case, a suffix) are forwarded; an unreserved escape is taken', async () => {
     const r = await rig();
-    for (const p of [
-      `/v2/datasets/${DS}/items/`,
-      `/v2/datasets//${DS}/items`,
-      `/v2/datasets/DS1/items`,
-      `/v2/datasets/${DS};x/items`,
-    ]) {
+    for (const p of [`/v2/datasets/DS1/items`, `/v2/datasets/${DS};x/items`]) {
       const res = await fetch(`${r.base}${p}`, {
         method: 'POST',
         headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
@@ -1029,5 +1025,74 @@ describe('dataset push: the user~id and user%2Fid forms', () => {
       }
       expect(posts(r), name).toEqual([]);
     }
+  });
+});
+
+describe('dataset push: blockOthers (a private run)', () => {
+  const noRunId = (r: Rig) => r.api.seen.filter((x) => x.method === 'POST');
+  it('answers 503 to another dataset, another token, a run-id path and a last-run path; forwards nothing', async () => {
+    const r = await rig({ push: { blockOthers: true } });
+    const base = r.base;
+    const raw = (path: string, auth = `Bearer ${TOKEN}`) =>
+      fetch(base + path, {
+        method: 'POST',
+        headers: { authorization: auth, 'content-type': 'application/json' },
+        body: '[{"a":1}]',
+      });
+    expect((await raw('/v2/datasets/other/items')).status).toBe(503);
+    expect((await raw(`/v2/datasets/${DS}/items`, 'Bearer other')).status).toBe(503);
+    expect((await raw(`/v2/datasets/${DS}/items`, '')).status).toBe(503);
+    expect((await raw('/v2/actor-runs/run9/dataset/items')).status).toBe(503);
+    expect((await raw('/v2/acts/a~b/runs/last/dataset/items')).status).toBe(503);
+    expect((await raw('/v2/actor-tasks/t/runs/last/dataset/items')).status).toBe(503);
+    expect(noRunId(r)).toEqual([]);
+    expect(uploads(r)).toHaveLength(0);
+  });
+
+  it('still takes its own dataset, and forwards reads', async () => {
+    const r = await rig({ push: { blockOthers: true } });
+    expect((await post(r, '[{"a":1}]')).status).toBe(201);
+    expect(uploads(r)).toHaveLength(1);
+    const get = await fetch(`${r.base}/v2/datasets/other/items`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(get.status).toBe(200);
+  });
+
+  it('without blockOthers another dataset is forwarded, as before', async () => {
+    const r = await rig();
+    expect((await post(r, '[{"a":1}]', {}, 'other')).status).toBe(200);
+    expect(noRunId(r)).toHaveLength(1);
+  });
+
+  it.each([
+    `/v2/datasets/${DS}/items/`,
+    `/v2//datasets/${DS}/items`,
+    `/v2/datasets//${DS}/items//`,
+  ])('the odd spelling %s is the same route: taken over, not forwarded', async (path) => {
+    const r = await rig();
+    const res = await fetch(r.base + path, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: '[{"a":1}]',
+    });
+    expect(res.status).toBe(201);
+    expect(uploads(r)).toHaveLength(1);
+    expect(noRunId(r)).toEqual([]);
+  });
+
+  it.each([
+    '/v2/datasets/other/items/',
+    '/v2//datasets/other/items',
+    '/v2/actor-runs//x/dataset/items/',
+  ])('blockOthers: the odd spelling %s of another dataset is 503', async (path) => {
+    const r = await rig({ push: { blockOthers: true } });
+    const res = await fetch(r.base + path, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: '[{"a":1}]',
+    });
+    expect(res.status).toBe(503);
+    expect(noRunId(r)).toEqual([]);
   });
 });

@@ -5,12 +5,14 @@ import {
   type Server as TcpServer,
   type Socket,
 } from 'node:net';
+import { segmentKey } from '@crawlee-cloud/runner-protocol';
 import type * as RunnerProtocol from '@crawlee-cloud/runner-protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encodeSegment, type EncodedSegment } from '../src/segments/format.js';
 import { putSegment, type PutRequest, type PutResult } from '../src/segments/put.js';
 import { SeqStore, type SeqStoreOps } from '../src/segments/seqStore.js';
-import { SegmentUploader } from '../src/segments/uploader.js';
+import { BucketError } from '../src/bucket/client.js';
+import { SegmentUploader, type BucketTarget } from '../src/segments/uploader.js';
 import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
 
 // A real report cannot exceed the protocol frame cap (its block count is bounded), so the clamp is exercised by
@@ -102,6 +104,7 @@ async function rig(
     runId: o.runId ?? 'run1',
     epoch: 1,
     datasetId: 'ds1',
+    workspaceId: 'ws1',
     store,
     allowLoopbackHttp: true,
     send: (f) => {
@@ -1035,5 +1038,244 @@ describe('fix round 2', () => {
     } finally {
       protoCap.v = 0;
     }
+  });
+});
+
+describe('the granted key must be this run own layout', () => {
+  it("accepts exactly the protocol's segmentKey for the run", async () => {
+    const r = await rig();
+    r.host.grantKey = (g) =>
+      segmentKey({ workspaceId: 'ws1', datasetId: 'ds1', runId: 'run1', epoch: 1, seq: g.seq });
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+  });
+
+  const bad: Array<[string, (g: { seq: number }) => string]> = [
+    ['another workspace', (g) => `ws2/datasets/ds1/run1/1/${g.seq}.jsonl.gz`],
+    ['another dataset', (g) => `ws1/datasets/ds2/run1/1/${g.seq}.jsonl.gz`],
+    ['another run id', (g) => `ws1/datasets/ds1/run2/1/${g.seq}.jsonl.gz`],
+    ['the wrong epoch', (g) => `ws1/datasets/ds1/run1/2/${g.seq}.jsonl.gz`],
+    ['seq + 1', (g) => `ws1/datasets/ds1/run1/1/${g.seq + 1}.jsonl.gz`],
+    ['an older seq', (g) => `ws1/datasets/ds1/run1/1/${g.seq - 1}.jsonl.gz`],
+    ['no .jsonl.gz suffix', (g) => `ws1/datasets/ds1/run1/1/${g.seq}`],
+    ['an extra trailing segment', (g) => `ws1/datasets/ds1/run1/1/${g.seq}.jsonl.gz/x`],
+    [
+      'the self-test prefix',
+      () => 'ws1/runners/rn1/self-test/0b9f1c1e-2c1d-4c7e-9a43-6a1d2f3e4b5c',
+    ],
+  ];
+  for (const target of ['bucket', 'grant URL'] as const) {
+    it.each(bad)(`${target}: %s is refused before any write, nothing reported`, async (_n, mk) => {
+      const calls: string[] = [];
+      const deps =
+        target === 'bucket'
+          ? {
+              bucket: {
+                put: (k: string) => {
+                  calls.push(k);
+                  return Promise.resolve();
+                },
+              },
+            }
+          : {};
+      const r = await rig({ deps });
+      r.host.grantKey = mk;
+      expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'invalid_grant' });
+      expect(calls).toEqual([]);
+      expect(r.puts).toEqual([]);
+      expect(r.host.hits).toEqual([]);
+      expect(seqsOf(r, 'segment_report')).toHaveLength(0);
+    });
+  }
+});
+
+describe('bucket target (linked and private runs)', () => {
+  interface FakeBucket {
+    objects: Map<string, Buffer>;
+    calls: Array<{ key: string; type: string }>;
+    behave: (n: number) => Error | null;
+    permanent: string[];
+    target: BucketTarget;
+  }
+  const fakeBucket = (): FakeBucket => {
+    const b: FakeBucket = {
+      objects: new Map(),
+      calls: [],
+      behave: () => null,
+      permanent: [],
+      target: {
+        put: (key, body, type) => {
+          b.calls.push({ key, type });
+          const e = b.behave(b.calls.length);
+          if (e) return Promise.reject(e);
+          b.objects.set(key, body);
+          return Promise.resolve();
+        },
+        onPermanent: (c) => b.permanent.push(c),
+      },
+    };
+    return b;
+  };
+  const err = (code: string, status: number | null = null) =>
+    new BucketError(code as never, 'put', status);
+  const withBucket = async (b: FakeBucket) => {
+    const r = await rig({ deps: { bucket: b.target } });
+    r.host.bucketHas = (k) => b.objects.has(k);
+    return r;
+  };
+
+  it('PUTs the segment to the bucket at the granted key as ndjson, never to the grant URL, and reports', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    const out = await r.up.upload(r.seg);
+    expect(out).toMatchObject({ ok: true, created: true, itemCount: 2 });
+    const key = `ws1/datasets/ds1/run1/1/${seqsOf(r)[0]}.jsonl.gz`;
+    expect(b.calls).toEqual([{ key, type: 'application/x-ndjson' }]);
+    expect(b.objects.get(key)?.equals(r.seg.bytes)).toBe(true);
+    expect(r.host.hits).toEqual([]);
+    expect(r.puts).toEqual([]);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(1);
+  });
+
+  it('503 for 30 s then OK: retried under the same seq and reported', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    const start = r.clock.t;
+    b.behave = () => (r.clock.t < start + 30_000 ? err('put_failed', 503) : null);
+    const out = await r.up.upload(r.seg);
+    expect(out.ok).toBe(true);
+    expect(b.calls.length).toBeGreaterThan(1);
+    expect(new Set(b.calls.map((c) => c.key)).size).toBe(1);
+    expect(seqsOf(r)).toHaveLength(1);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(1);
+  });
+
+  it.each(['timeout', 'network_error'])('%s is retried', async (code) => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    b.behave = (n) => (n < 3 ? err(code) : null);
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+    expect(b.calls).toHaveLength(3);
+  });
+
+  it('an outage past the deadline: a fresh seq is requested and the upload is redone', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    const start = r.clock.t;
+    // down until well past the grant's 5-minute life
+    b.behave = () => (r.clock.t < start + 400_000 ? err('put_failed', 503) : null);
+    const out = await r.up.upload(r.seg);
+    expect(out.ok).toBe(true);
+    expect(seqsOf(r).length).toBeGreaterThanOrEqual(2);
+    expect(new Set(b.calls.map((c) => c.key)).size).toBeGreaterThanOrEqual(2);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(1);
+    expect(r.host.hits).toEqual([]);
+  });
+
+  it.each(['access_denied', 'no_such_bucket', 'redirect'])(
+    '%s is permanent: no retry, nothing reported, onPermanent called',
+    async (code) => {
+      const b = fakeBucket();
+      const r = await withBucket(b);
+      b.behave = () => err(code);
+      expect(await r.up.upload(r.seg)).toEqual({ ok: false, code });
+      expect(b.calls).toHaveLength(1);
+      expect(seqsOf(r, 'segment_report')).toHaveLength(0);
+      expect(b.permanent).toEqual([code]);
+      expect(r.host.hits).toEqual([]);
+    }
+  );
+
+  it('a bad key from the bucket client is permanent and never retried', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    b.behave = () => err('bad_request');
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'bad_key' });
+    expect(b.calls).toHaveLength(1);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(0);
+  });
+
+  it('a store that answers HTTP 400 failed the write (put_failed), it is not a bad key', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    b.behave = () => err('bad_request', 400);
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'put_failed' });
+    expect(b.calls).toHaveLength(1);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(0);
+  });
+
+  it('every bucket write gets the close signal and a time limit that never passes the grant deadline', async () => {
+    const b = fakeBucket();
+    const opts: Array<{ signal?: AbortSignal; timeoutMs?: number } | undefined> = [];
+    const r = await withBucket(b);
+    const start = r.clock.t;
+    const put = b.target.put;
+    b.target.put = (k, body, t, o) => {
+      opts.push(o);
+      return put(k, body, t, o);
+    };
+    // down until 20 s before the grant's deadline, then up
+    b.behave = () => (r.clock.t < start + 270_000 ? err('put_failed', 503) : null);
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+    expect(opts.length).toBeGreaterThan(2);
+    for (const o of opts) {
+      expect(o?.signal).toBeInstanceOf(AbortSignal);
+      expect(o?.timeoutMs).toBeGreaterThanOrEqual(1);
+      expect(o?.timeoutMs).toBeLessThanOrEqual(120_000);
+    }
+    // the first write has the full client time; the last ones only what is left of the grant's life
+    expect(opts[0]?.timeoutMs).toBe(120_000);
+    expect(opts.at(-1)?.timeoutMs).toBeLessThan(40_000);
+  });
+
+  it('close() during a slow bucket write aborts it and settles closed, nothing reported', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    let aborted = false;
+    b.target.put = (_k, _body, _t, o) =>
+      new Promise((_res, rej) => {
+        o?.signal?.addEventListener('abort', () => {
+          aborted = true;
+          rej(err('timeout'));
+        });
+      });
+    const p = r.up.upload(r.seg);
+    await tick();
+    await tick();
+    r.up.close();
+    expect(await p).toEqual({ ok: false, code: 'closed' });
+    expect(aborted).toBe(true);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(0);
+  });
+
+  it('a throwing onPermanent does not change the outcome', async () => {
+    const b = fakeBucket();
+    b.target.onPermanent = () => {
+      throw new Error('boom');
+    };
+    const r = await withBucket(b);
+    b.behave = () => err('access_denied');
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'access_denied' });
+  });
+
+  it('the grant URL and its headers are ignored: the bucket write carries neither', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    await r.up.upload(r.seg);
+    expect(b.calls[0].type).toBe('application/x-ndjson');
+    expect(JSON.stringify(b.calls)).not.toContain('/put/');
+  });
+
+  it('a lease lost before the report: the object stays in the bucket and nothing is deleted', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    const put = b.target.put;
+    b.target.put = async (k, body, t) => {
+      await put(k, body, t);
+      r.host.leaseEpoch = 2; // the epoch changes mid-upload
+    };
+    const out = await r.up.upload(r.seg);
+    expect(out).toMatchObject({ ok: false, leaseLost: true });
+    expect(b.objects.size).toBe(1);
+    expect(b.calls).toHaveLength(1);
   });
 });

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 /** Entry point: read the settings, enroll once (or load the saved identity), then stay connected until stopped. */
+import { BucketClient } from './bucket/client.js';
+import { BucketHealth } from './bucket/selfTest.js';
 import { ConfigError, loadConfig } from './config.js';
 import { RunnerConnection } from './connection.js';
 import { SocketDocker } from './docker.js';
@@ -31,6 +33,10 @@ async function main(): Promise<number> {
   for (;;) {
     try {
       const id = await loadOrEnroll(cfg, fetch, log);
+      // the runner's own bucket: tested now and again on a timer, in parallel with connecting
+      const client = cfg.bucket ? new BucketClient(cfg.bucket) : null;
+      const bucket = new BucketHealth(client, id, { log });
+      bucket.start();
       let runs: RunManager | undefined;
       if (cfg.slots > 0) {
         // runs are opt-in (RUNNER_SLOTS). Containers started before a restart are taken back first, so `hello` lists
@@ -42,7 +48,7 @@ async function main(): Promise<number> {
             pullTimeoutMs: cfg.pullTimeoutSecs * 1000,
           }),
           () => {},
-          { log }
+          { log, bucket, ...(client ? { bucketClient: client } : {}) }
         );
         const n = await runs.recover().catch((e: unknown) => {
           throw new ConfigError(
@@ -53,9 +59,12 @@ async function main(): Promise<number> {
           `running up to ${cfg.slots} run(s) at a time${n ? `; recovered ${n} from before the restart` : ''}`
         );
       }
-      const conn = new RunnerConnection(cfg, id, { log, runs });
+      const conn = new RunnerConnection(cfg, id, { log, runs, bucket });
       for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => conn.stop());
-      const end = await conn.start();
+      const end = await conn.start().finally(() => {
+        bucket.stop();
+        client?.destroy();
+      });
       if (!end?.permanent) runs?.dispose();
       if (end?.permanent) {
         // told to go away for good: nothing this runner started may keep running

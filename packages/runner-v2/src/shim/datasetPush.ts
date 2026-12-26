@@ -30,6 +30,7 @@ import { MAX_ITEMS, classifyUploadError } from '@crawlee-cloud/runner-protocol';
 import { encodeSegments, type EncodeLimits } from '../segments/format.js';
 import type { UploadOutcome } from '../segments/uploader.js';
 import { bodyDecoder, limit } from './forward.js';
+import { onSocketClose } from './socketClose.js';
 import { errorBody, type ShimInterceptor, type ShimRequest } from './server.js';
 
 /** The decoded body limit of one push. */
@@ -75,6 +76,21 @@ export class HeldBytes {
 }
 export const processHeld = new HeldBytes();
 
+/**
+ * The chunks as one buffer: a single chunk is used as it is. The copy is not charged a second time: the chunks are
+ * garbage once joined, so the extra memory is brief (at most one body's worth per push, transient), and charging it
+ * would make two full-size pushes not fit one run's budget.
+ */
+export function joinChunks(chunks: Buffer[]): Buffer {
+  if (chunks.length === 1) return chunks[0]!;
+  return Buffer.concat(chunks);
+}
+
+/** What one run holds, across its dataset pushes and its record requests: one counter per run. */
+export class RunHeld {
+  used = 0;
+}
+
 export interface DatasetPushOptions {
   /** The run's default dataset: the only one taken over. */
   datasetId: string;
@@ -84,12 +100,19 @@ export interface DatasetPushOptions {
   token: string;
   /** A blocked run: every push path answers 503 whatever the token, nothing is uploaded or forwarded. */
   blockAll?: boolean;
+  /**
+   * A private run: a dataset-items push this interceptor does not take over (another dataset or run, a named dataset,
+   * another or no token) answers 503 instead of being forwarded to the API.
+   */
+  blockOthers?: boolean;
   /** The run's uploader. */
   uploader: { upload(segment: ReturnType<typeof encodeSegments>[number]): Promise<UploadOutcome> };
   /** Whether the host connection can send a segment now (connected, feature listed). */
   canSend(): boolean;
   /** An upload found the lease gone: the run is no longer this runner's. */
   onLeaseLost?: () => void;
+  /** All segments of a push were stored and reported: the push's items, in order (for a preview of the first ones). */
+  onStored?: (items: object[]) => void;
   /** An upload failed for a reason on this side (not the Actor's input, not the host's answer): for logging. */
   onFault?: (code: string) => void;
   /** @internal Tests only. */
@@ -102,6 +125,8 @@ export interface DatasetPushOptions {
     held?: HeldBytes;
     maxHeldPerRun?: number;
   };
+  /** The run's counter, shared with its record interceptor (default: one of its own). */
+  runHeld?: RunHeld;
 }
 
 /** What a scan of a body found before it is parsed. */
@@ -151,7 +176,7 @@ function brotliWindowBits(first: number): number | 'large' {
 }
 
 /** Fails a brotli stream whose first byte asks for a window past the limit, before any of it is decoded. */
-function brotliWindowGuard(): Transform {
+export function brotliWindowGuard(): Transform {
   let checked = false;
   return new Transform({
     transform(chunk: Buffer, _enc, cb) {
@@ -169,7 +194,7 @@ function brotliWindowGuard(): Transform {
   });
 }
 
-const json = (
+export const json = (
   status: number,
   type: string,
   message: string,
@@ -179,8 +204,8 @@ const json = (
     status,
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers },
   });
-const invalid = (message: string) => json(400, 'invalid-input', message);
-const unavailable = (retryAfter: number, message: string) =>
+export const invalid = (message: string) => json(400, 'invalid-input', message);
+export const unavailable = (retryAfter: number, message: string) =>
   json(503, 'service-unavailable', message, { 'retry-after': String(retryAfter) });
 const stopping = () => unavailable(5, 'the run is being stopped');
 
@@ -199,6 +224,9 @@ const TRY_AGAIN = new Set([
 /** The "last run" forms of the push route: they name no run, so the host decides what they mean. */
 const DATASET_PUSH_PATH = /^\/v2\/datasets\/([^/]+)\/items$/;
 const LAST_RUN_PATH = /^\/v2\/(?:acts|actor-tasks)\/[^/]+\/runs\/last\/dataset\/items$/;
+/** Any route that pushes dataset items (a private run may use none the interceptor does not take over). */
+const ANY_PUSH_PATH =
+  /^\/v2\/(?:datasets\/[^/]+\/items|actor-runs\/[^/]+\/dataset\/items|(?:acts|actor-tasks)\/[^/]+\/runs\/[^/]+\/dataset\/items)$/;
 
 const digest = (v: string) => createHash('sha256').update(v).digest();
 
@@ -207,7 +235,7 @@ const digest = (v: string) => createHash('sha256').update(v).digest();
  * APIs (any-case scheme, query beside a non-Bearer header): it only decides whether a push is the run's own, and the
  * caller must hold that run's token either way.
  */
-function requestToken(headers: ShimRequest['headers'], query: string): string | undefined {
+export function requestToken(headers: ShimRequest['headers'], query: string): string | undefined {
   const auth = (headers.authorization ?? '').trim();
   if (auth) {
     const bearer = /^bearer\s+(\S+)$/i.exec(auth);
@@ -219,7 +247,7 @@ function requestToken(headers: ShimRequest['headers'], query: string): string | 
 }
 
 /** Unreserved characters (RFC 3986, section 2.3) written as escapes mean the same as the characters. */
-function unescapeUnreserved(path: string): string {
+export function unescapeUnreserved(path: string): string {
   return path.replace(/%([0-9a-f]{2})/gi, (m, h: string) => {
     const c = String.fromCharCode(parseInt(h, 16));
     return /[A-Za-z0-9\-._~]/.test(c) ? c : m;
@@ -241,14 +269,15 @@ export class DatasetPushInterceptor implements ShimInterceptor {
   private readonly wantRun: string;
   private readonly tokenDigest: Buffer;
   private readonly held: HeldBytes;
-  /** Bytes this run's pushes hold. */
-  private mine = 0;
+  /** Bytes this run's pushes (and records) hold. */
+  private readonly run: RunHeld;
 
   constructor(private readonly o: DatasetPushOptions) {
     this.want = `/v2/datasets/${o.datasetId}/items`;
     this.wantRun = `/v2/actor-runs/${o.runId}/dataset/items`;
     this.tokenDigest = digest(o.token);
     this.held = o.testing?.held ?? processHeld;
+    this.run = o.runHeld ?? new RunHeld();
   }
 
   /** @internal Tests: waiters left behind by finished pushes. */
@@ -289,16 +318,31 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     if (req.method !== 'POST') return undefined;
     const q = req.url.indexOf('?');
     const path = q < 0 ? req.url : req.url.slice(0, q);
-    const decoded = unescapeUnreserved(path);
+    // `/v2//datasets/x/items/` is the same route to the API's router as the plain form
+    const decoded = unescapeUnreserved(path)
+      .replace(/\/{2,}/g, '/')
+      .replace(/(.)\/$/, '$1');
     const own = decoded === this.want || decoded === this.wantRun || this.namedOwn(decoded);
     const last = LAST_RUN_PATH.test(decoded);
-    if (!own && !last) return undefined;
+    if (!own && !last) {
+      if (this.o.blockOthers && ANY_PUSH_PATH.test(decoded)) {
+        this.drop(req.body as IncomingMessage);
+        return stopping();
+      }
+      return undefined;
+    }
     const raw = req.body as IncomingMessage;
     if (this.o.blockAll) {
       this.drop(raw);
       return stopping();
     }
-    if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) return undefined;
+    if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) {
+      if (this.o.blockOthers) {
+        this.drop(raw);
+        return stopping();
+      }
+      return undefined;
+    }
     if (last) {
       this.drop(raw);
       return unavailable(
@@ -322,13 +366,20 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     let release: () => void = () => {};
     this.tail = new Promise<void>((r) => (release = r));
     let charged = 0;
+    const giveBack = (n: number): boolean => {
+      this.held.sub(n);
+      this.run.used -= n;
+      charged -= n;
+      return true;
+    };
     try {
       const read = await this.read(raw, req.headers['content-encoding'], deadline, (n) => {
+        if (n < 0) return giveBack(-n);
         const c = n + CHUNK_OVERHEAD;
-        if (this.mine + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN)) return false;
+        if (this.run.used + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN)) return false;
         if (!this.held.tryAdd(c)) return false;
         charged += c;
-        this.mine += c;
+        this.run.used += c;
         return true;
       });
       if (!read.ok) {
@@ -364,10 +415,12 @@ export class DatasetPushInterceptor implements ShimInterceptor {
         const out = await this.o.uploader.upload(seg);
         if (!out.ok) return this.refusal(out);
       }
+      // every segment of this push is stored: the items count for the preview
+      this.tell(() => this.o.onStored?.(parsed));
       return created();
     } finally {
       this.held.sub(charged);
-      this.mine -= charged;
+      this.run.used -= charged;
       // the next push goes on only when the one ahead is through, however this one ended
       void before.then(() => {
         release();
@@ -546,7 +599,9 @@ export class DatasetPushInterceptor implements ShimInterceptor {
           done = true;
           clearTimeout(idle);
           clearTimeout(cut);
-          if (!e) return resolve({ ok: true, body: Buffer.concat(chunks) });
+          if (!e) {
+            return resolve({ ok: true, body: joinChunks(chunks) });
+          }
           if (busy)
             return resolve({
               ok: false,
@@ -577,23 +632,35 @@ export class DatasetPushInterceptor implements ShimInterceptor {
 
   /** The rest of an unread body is read and dropped for a short while, so the answer reaches a client still sending. */
   private drop(req: IncomingMessage): void {
-    if (req.complete || req.destroyed) return;
-    let dropped = 0;
-    const sock = req.socket;
-    const cut = () => {
-      clearTimeout(t);
-      sock.destroy();
-    };
-    const t = setTimeout(cut, DRAIN_MS);
-    t.unref();
-    req.on('data', (c: Buffer) => {
-      dropped += c.length;
-      if (dropped > DRAIN_BYTES) cut();
-    });
-    req.once('end', () => clearTimeout(t));
-    sock.once('close', () => clearTimeout(t));
-    req.resume();
+    dropBody(req);
   }
+}
+
+/** The rest of an unread body is read and dropped for a short while, so the answer reaches a client still sending. */
+export function dropBody(req: IncomingMessage): void {
+  if (req.complete || req.destroyed) return;
+  let dropped = 0;
+  const sock = req.socket;
+  let offSock = () => {};
+  const stop = () => {
+    clearTimeout(t);
+    offSock();
+  };
+  const cut = () => {
+    stop();
+    sock.destroy();
+  };
+  const t = setTimeout(cut, DRAIN_MS);
+  t.unref();
+  req.on('data', (c: Buffer) => {
+    dropped += c.length;
+    if (dropped > DRAIN_BYTES) cut();
+  });
+  // a keep-alive socket outlives the request: nothing of this drain stays on it
+  req.once('end', stop);
+  req.once('close', stop);
+  offSock = onSocketClose(sock, stop);
+  req.resume();
 }
 
 const lateOrClosed = (t: 'late' | 'closed'): Response =>
@@ -603,6 +670,6 @@ function created(): Response {
   return new Response(null, { status: 201, headers: { 'cache-control': 'no-store' } });
 }
 
-function tooLarge(): Response {
+export function tooLarge(): Response {
   return json(413, 'payload-too-large', 'the request body is too large');
 }

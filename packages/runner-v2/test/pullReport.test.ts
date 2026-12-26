@@ -71,7 +71,9 @@ describe('classifyPullError', () => {
     for (const status of [undefined, 401, 500]) {
       const e = status === undefined ? new Error(m) : new DockerError(m, status);
       const r = classifyPullError(e);
-      expect(r.detail).toMatch(/^(registry refused the pull|the docker daemon returned \d{3}|pull failed)$/);
+      expect(r.detail).toMatch(
+        /^(registry refused the pull|the docker daemon returned \d{3}|pull failed)$/
+      );
     }
   });
 });
@@ -98,9 +100,8 @@ describe('classifyPullError: registry wording only (I1, I2)', () => {
         classifyPullError(new DockerError('pull x: unauthorized: authentication required', s))
       ).toEqual({ outcome: 'denied', detail: 'registry refused the pull' });
       expect(
-        classifyPullError(
-          new DockerError('denied: requested access to the resource is denied', s)
-        ).outcome
+        classifyPullError(new DockerError('denied: requested access to the resource is denied', s))
+          .outcome
       ).toBe('denied');
     }
   );
