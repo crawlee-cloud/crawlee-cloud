@@ -781,7 +781,7 @@ describe('records of the default store', () => {
       await new Promise((o) => setTimeout(o, 200));
       expect(held.used).toBe(0);
       expect((r.kv as any).reads).toBe(0);
-      expect((r.kv as any).mine).toBe(0);
+      expect((r.kv as any).run.used).toBe(0);
       expect(after).toBe(0);
     });
   }

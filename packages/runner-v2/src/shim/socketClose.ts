@@ -8,6 +8,17 @@ const pending = new WeakMap<Socket, { fns: Set<() => void>; fire: () => void }>(
  * Returns the release function.
  */
 export function onSocketClose(sock: Socket, fn: () => void): () => void {
+  // already closed (or during the close event itself, when a callback adds another): 'close' will not come again
+  if (sock.destroyed) {
+    queueMicrotask(() => {
+      try {
+        fn();
+      } catch {
+        // as for the others: a callback must not break its caller
+      }
+    });
+    return () => {};
+  }
   let e = pending.get(sock);
   if (!e) {
     const fns = new Set<() => void>();

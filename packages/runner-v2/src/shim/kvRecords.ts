@@ -26,6 +26,8 @@ import { bodyDecoder, limit } from './forward.js';
 import type { HeldBytes } from './datasetPush.js';
 import {
   MAX_HELD_PER_RUN,
+  RunHeld,
+  joinChunks,
   brotliWindowGuard,
   dropBody,
   invalid,
@@ -47,24 +49,35 @@ export const MAX_RECORD_WRITES = 8;
 const BODY_IDLE_MS = 60_000;
 const BODY_DEADLINE_MS = 5 * 60_000;
 const CHUNK_OVERHEAD = 64;
-/** Record keys: 1..256 characters of letters, digits and `!-_.'()`. */
 /** Extra bucket pages one key listing reads past stray objects before it answers 503. */
 const MAX_SKIP_PAGES = 5;
+/** What a key listing is charged per key it may return, and on top of that, until its answer is written. */
+const LIST_KEY_ESTIMATE = 1024;
+const LIST_BASE_ESTIMATE = 64 * 1024;
+/** Record keys: 1..256 characters of letters, digits and `!-_.'()`. */
 const RECORD_KEY = /^[a-zA-Z0-9!\-_.'()]{1,256}$/;
 const PRINTABLE = /^[\x20-\x7e]{1,200}$/;
 
 /** What the interceptor needs of the bucket. */
 export interface RecordStore {
-  put(key: string, body: Buffer, contentType?: string): Promise<void>;
+  put(
+    key: string,
+    body: Buffer,
+    contentType?: string,
+    opts?: { signal?: AbortSignal }
+  ): Promise<void>;
   getObject(
     key: string,
-    opts?: { maxBytes?: number }
+    opts?: { maxBytes?: number; signal?: AbortSignal }
   ): Promise<{ body: Buffer; contentType?: string }>;
-  head(key: string): Promise<{ size: number; contentType?: string }>;
-  delete(key: string): Promise<void>;
+  head(
+    key: string,
+    opts?: { signal?: AbortSignal }
+  ): Promise<{ size: number; contentType?: string }>;
+  delete(key: string, opts?: { signal?: AbortSignal }): Promise<void>;
   listPage(
     prefix: string,
-    opts?: { limit?: number; startAfter?: string }
+    opts?: { limit?: number; startAfter?: string; signal?: AbortSignal }
   ): Promise<{ items: { key: string; size: number }[]; truncated: boolean }>;
 }
 
@@ -81,6 +94,8 @@ export interface KvRecordsOptions {
   store?: RecordStore | undefined;
   /** Every record and key route of the run answers 503, whatever the token. */
   blockAll?: boolean;
+  /** The run's held-bytes counter, shared with its dataset push interceptor (default: one of its own). */
+  runHeld?: RunHeld;
   /** The bucket answered with a permanent refusal (credentials, bucket, redirect): the owner may retest it. */
   onPermanent?: (code: string) => void;
   /** @internal Tests only. */
@@ -123,7 +138,8 @@ type Read = { ok: true; body: Buffer } | { ok: false; answer: Response };
 export class KvRecordsInterceptor implements ShimInterceptor {
   private readonly tokenDigest: Buffer;
   private readonly held: HeldBytes;
-  private mine = 0;
+  private readonly run: RunHeld;
+  private readonly abort = new AbortController();
   private writes = 0;
   private reads = 0;
   private closed = false;
@@ -133,11 +149,14 @@ export class KvRecordsInterceptor implements ShimInterceptor {
   constructor(private readonly o: KvRecordsOptions) {
     this.tokenDigest = digest(o.token);
     this.held = o.testing?.held ?? processHeld;
+    this.run = o.runHeld ?? new RunHeld();
   }
 
   /** The shim is closing: every answer still unwritten gives its charge and slot back. */
   close(): void {
     this.closed = true;
+    // calls to the bucket still in flight stop, and nothing more lands from them
+    this.abort.abort();
     for (const r of [...this.open]) r();
   }
 
@@ -225,9 +244,10 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       case 'DELETE':
         dropBody(raw);
         return this.guard(async () => {
+          const signal = this.abort.signal;
           // a missing record is a 404, as on the API
-          await store.head(objectKey);
-          await store.delete(objectKey);
+          await store.head(objectKey, { signal });
+          await store.delete(objectKey, { signal });
           return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
         });
       case 'PUT':
@@ -295,43 +315,22 @@ export class KvRecordsInterceptor implements ShimInterceptor {
    * either, or past the run's concurrent reads), and released once the answer is sent or the client is gone.
    */
   private async get(store: RecordStore, key: string): Promise<Response> {
-    if (this.reads >= (this.o.testing?.maxReads ?? MAX_RECORD_WRITES))
-      return unavailable(1, 'too many records are being read');
-    this.reads++;
-    let charged = 0;
-    let released = false;
-    let slot = true;
-    const release = () => {
-      if (slot) {
-        slot = false;
-        this.reads--;
-      }
-      released = true;
-      this.held.sub(charged);
-      this.mine -= charged;
-      charged = 0;
-      this.open.delete(release);
-    };
-    this.open.add(release);
+    const lease = this.lease();
+    if (!lease) return unavailable(1, 'too many records are being read');
+    const { release } = lease;
     // after any await: the shim closed or the answer was given up, so nothing more is charged
-    const gone = () => released || this.closed;
+    const gone = lease.gone;
     let owned = false;
     try {
       const max = this.o.testing?.maxRecordBytes ?? MAX_RECORD_BYTES;
-      const { size } = await store.head(key);
+      const { size } = await store.head(key, { signal: this.abort.signal });
       if (gone()) return stopping();
       if (size > max) return json(500, 'internal-error', 'the record could not be read');
-      const c = size + CHUNK_OVERHEAD;
-      if (
-        this.mine + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN) ||
-        !this.held.tryAdd(c)
-      )
+      if (!lease.charge(size + CHUNK_OVERHEAD))
         return unavailable(1, 'too many records are being read');
-      charged = c;
-      this.mine += c;
       let obj: { body: Buffer; contentType?: string };
       try {
-        obj = await store.getObject(key, { maxBytes: size });
+        obj = await store.getObject(key, { maxBytes: size, signal: this.abort.signal });
       } catch (e) {
         if (gone()) return stopping();
         // the record grew after the size was read: the next read sees the new size
@@ -365,9 +364,46 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     }
   }
 
+  /**
+   * A read slot of the run (503 past `maxReads`) and the means to charge bytes to the run's and the process's held
+   * budgets. `release` gives back the slot and every byte charged; it is safe to call again.
+   */
+  private lease():
+    | { charge: (n: number) => boolean; release: () => void; gone: () => boolean }
+    | undefined {
+    if (this.reads >= (this.o.testing?.maxReads ?? MAX_RECORD_WRITES)) return undefined;
+    this.reads++;
+    let charged = 0;
+    let released = false;
+    let slot = true;
+    const release = () => {
+      if (slot) {
+        slot = false;
+        this.reads--;
+      }
+      released = true;
+      this.held.sub(charged);
+      this.run.used -= charged;
+      charged = 0;
+      this.open.delete(release);
+    };
+    this.open.add(release);
+    const charge = (n: number): boolean => {
+      if (
+        this.run.used + n > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN) ||
+        !this.held.tryAdd(n)
+      )
+        return false;
+      charged += n;
+      this.run.used += n;
+      return true;
+    };
+    return { charge, release, gone: () => released || this.closed };
+  }
+
   private async head(store: RecordStore, key: string): Promise<Response> {
     try {
-      const h = await store.head(key);
+      const h = await store.head(key, { signal: this.abort.signal });
       return new Response(null, {
         status: 200,
         headers: {
@@ -400,7 +436,15 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     if (userPrefix !== '' && !RECORD_KEY.test(userPrefix))
       return invalid('prefix is not a valid record key prefix');
     const prefix = this.prefix();
-    return this.guard(async () => {
+    // the answer is held (as a record read is) until it has been written out: a fixed estimate of its size
+    const lease = this.lease();
+    if (!lease) return unavailable(1, 'too many records are being read');
+    if (!lease.charge(lim * LIST_KEY_ESTIMATE + LIST_BASE_ESTIMATE)) {
+      lease.release();
+      return unavailable(1, 'too many records are being read');
+    }
+    let owned = false;
+    const answer = await this.guard(async () => {
       const items: { key: string; size: number }[] = [];
       let after = start ? prefix + start : undefined;
       let next: string | null = null;
@@ -408,6 +452,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       // a start key for the bucket), so the listing never claims to be complete while records remain
       for (let extra = 0; ; extra++) {
         const page = await store.listPage(prefix + userPrefix, {
+          signal: this.abort.signal,
           limit: lim,
           ...(after !== undefined ? { startAfter: after } : {}),
         });
@@ -429,12 +474,14 @@ export class KvRecordsInterceptor implements ShimInterceptor {
         }
         if (next !== null) break;
         const last = page.items[page.items.length - 1];
-        if (!last) break;
+        // a truncated page with nothing on it cannot be continued: never claim the listing is complete
+        if (!last) return unavailable(5, 'the listing could not be completed right now');
         if (extra >= MAX_SKIP_PAGES)
           return unavailable(5, 'the listing could not be completed right now');
         after = last.key;
       }
-      return new Response(
+      if (lease.gone()) return stopping();
+      const response = new Response(
         JSON.stringify({
           data: {
             items,
@@ -450,7 +497,12 @@ export class KvRecordsInterceptor implements ShimInterceptor {
           headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
         }
       );
+      responseDone.set(response, lease.release);
+      owned = true;
+      return response;
     });
+    if (!owned) lease.release();
+    return answer;
   }
 
   private async put(store: RecordStore, key: string, req: ShimRequest): Promise<Response> {
@@ -475,11 +527,17 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     let charged = 0;
     try {
       const read = await this.read(raw, req.headers['content-encoding'], (n) => {
+        if (n < 0) {
+          this.held.sub(-n);
+          this.run.used += n;
+          charged += n;
+          return true;
+        }
         const c = n + CHUNK_OVERHEAD;
-        if (this.mine + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN)) return false;
+        if (this.run.used + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN)) return false;
         if (!this.held.tryAdd(c)) return false;
         charged += c;
-        this.mine += c;
+        this.run.used += c;
         return true;
       });
       if (!read.ok) {
@@ -487,14 +545,14 @@ export class KvRecordsInterceptor implements ShimInterceptor {
         return read.answer;
       }
       try {
-        await store.put(key, read.body, type);
+        await store.put(key, read.body, type, { signal: this.abort.signal });
       } catch (e) {
         return this.failure(e);
       }
       return new Response(null, { status: 201, headers: { 'cache-control': 'no-store' } });
     } finally {
       this.held.sub(charged);
-      this.mine -= charged;
+      this.run.used -= charged;
       this.writes--;
     }
   }
@@ -561,7 +619,14 @@ export class KvRecordsInterceptor implements ShimInterceptor {
           done = true;
           clearTimeout(idle);
           clearTimeout(cut);
-          if (!e) return resolve({ ok: true, body: Buffer.concat(chunks) });
+          if (!e) {
+            const body = joinChunks(chunks, hold);
+            return resolve(
+              body
+                ? { ok: true, body }
+                : { ok: false, answer: unavailable(1, 'too many records are being written') }
+            );
+          }
           if (busy)
             return resolve({
               ok: false,

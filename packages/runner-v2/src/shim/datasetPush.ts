@@ -76,6 +76,29 @@ export class HeldBytes {
 }
 export const processHeld = new HeldBytes();
 
+/**
+ * The chunks as one buffer: a single chunk is used as it is; otherwise the copy is charged (a second time over) while
+ * it exists. `hold(n)` charges `n` (plus the per-chunk overhead) and `hold(-m)` gives `m` back exactly; undefined when
+ * the copy does not fit.
+ */
+export function joinChunks(chunks: Buffer[], hold: (n: number) => boolean): Buffer | undefined {
+  if (chunks.length === 1) return chunks[0]!;
+  if (chunks.length === 0) return Buffer.alloc(0);
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  if (!hold(total)) return undefined;
+  try {
+    return Buffer.concat(chunks, total);
+  } finally {
+    hold(-(total + CHUNK_OVERHEAD));
+  }
+}
+
+/** What one run holds, across its dataset pushes and its record requests: one counter per run. */
+export class RunHeld {
+  used = 0;
+}
+
 export interface DatasetPushOptions {
   /** The run's default dataset: the only one taken over. */
   datasetId: string;
@@ -110,6 +133,8 @@ export interface DatasetPushOptions {
     held?: HeldBytes;
     maxHeldPerRun?: number;
   };
+  /** The run's counter, shared with its record interceptor (default: one of its own). */
+  runHeld?: RunHeld;
 }
 
 /** What a scan of a body found before it is parsed. */
@@ -252,14 +277,15 @@ export class DatasetPushInterceptor implements ShimInterceptor {
   private readonly wantRun: string;
   private readonly tokenDigest: Buffer;
   private readonly held: HeldBytes;
-  /** Bytes this run's pushes hold. */
-  private mine = 0;
+  /** Bytes this run's pushes (and records) hold. */
+  private readonly run: RunHeld;
 
   constructor(private readonly o: DatasetPushOptions) {
     this.want = `/v2/datasets/${o.datasetId}/items`;
     this.wantRun = `/v2/actor-runs/${o.runId}/dataset/items`;
     this.tokenDigest = digest(o.token);
     this.held = o.testing?.held ?? processHeld;
+    this.run = o.runHeld ?? new RunHeld();
   }
 
   /** @internal Tests: waiters left behind by finished pushes. */
@@ -348,13 +374,20 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     let release: () => void = () => {};
     this.tail = new Promise<void>((r) => (release = r));
     let charged = 0;
+    const giveBack = (n: number): boolean => {
+      this.held.sub(n);
+      this.run.used -= n;
+      charged -= n;
+      return true;
+    };
     try {
       const read = await this.read(raw, req.headers['content-encoding'], deadline, (n) => {
+        if (n < 0) return giveBack(-n);
         const c = n + CHUNK_OVERHEAD;
-        if (this.mine + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN)) return false;
+        if (this.run.used + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN)) return false;
         if (!this.held.tryAdd(c)) return false;
         charged += c;
-        this.mine += c;
+        this.run.used += c;
         return true;
       });
       if (!read.ok) {
@@ -395,7 +428,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
       return created();
     } finally {
       this.held.sub(charged);
-      this.mine -= charged;
+      this.run.used -= charged;
       // the next push goes on only when the one ahead is through, however this one ended
       void before.then(() => {
         release();
@@ -574,7 +607,14 @@ export class DatasetPushInterceptor implements ShimInterceptor {
           done = true;
           clearTimeout(idle);
           clearTimeout(cut);
-          if (!e) return resolve({ ok: true, body: Buffer.concat(chunks) });
+          if (!e) {
+            const body = joinChunks(chunks, hold);
+            return resolve(
+              body
+                ? { ok: true, body }
+                : { ok: false, answer: unavailable(1, 'too many pushes are waiting') }
+            );
+          }
           if (busy)
             return resolve({
               ok: false,

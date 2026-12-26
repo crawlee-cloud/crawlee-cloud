@@ -352,7 +352,7 @@ export class BucketClient {
   }
 
   /** Size and content type of an object (a stored content encoding is refused), or throws `not_found`. */
-  async head(key: string): Promise<{ size: number; contentType?: string }> {
+  async head(key: string, opts: CallOptions = {}): Promise<{ size: number; contentType?: string }> {
     checkKey('head', key);
     return this.send(
       'head',
@@ -367,11 +367,12 @@ export class BucketClient {
           ...(out.ContentType ? { contentType: out.ContentType } : {}),
         };
       },
-      BUCKET_TIMEOUT_MS
+      BUCKET_TIMEOUT_MS,
+      opts
     );
   }
 
-  async delete(key: string): Promise<void> {
+  async delete(key: string, opts: CallOptions = {}): Promise<void> {
     checkKey('delete', key);
     await this.send(
       'delete',
@@ -379,7 +380,8 @@ export class BucketClient {
         this.s3.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }), {
           abortSignal: signal,
         }),
-      BUCKET_TIMEOUT_MS
+      BUCKET_TIMEOUT_MS,
+      opts
     );
   }
 
@@ -411,7 +413,7 @@ export class BucketClient {
    */
   async listPage(
     prefix: string,
-    opts: { limit?: number; startAfter?: string } = {}
+    opts: { limit?: number; startAfter?: string; signal?: AbortSignal } = {}
   ): Promise<{ items: { key: string; size: number }[]; truncated: boolean }> {
     checkKey('list', prefix, true);
     // a start key may be a key the bucket itself listed, including a folder-like `x/` object
@@ -439,7 +441,8 @@ export class BucketClient {
           truncated: out.IsTruncated === true,
         };
       },
-      BUCKET_TIMEOUT_MS
+      BUCKET_TIMEOUT_MS,
+      opts.signal ? { signal: opts.signal } : {}
     );
   }
 

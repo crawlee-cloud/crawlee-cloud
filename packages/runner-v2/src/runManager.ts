@@ -53,7 +53,7 @@ import {
   type ProxyHandle,
 } from './proxy/runProxy.js';
 import { LABEL_SHIM, RunShims, type ShimFactory, type ShimHandle } from './shim/runShim.js';
-import { DatasetPushInterceptor } from './shim/datasetPush.js';
+import { DatasetPushInterceptor, RunHeld } from './shim/datasetPush.js';
 import { KvRecordsInterceptor, type RecordStore } from './shim/kvRecords.js';
 import { BucketError } from './bucket/client.js';
 import type { ShimInterceptor } from './shim/server.js';
@@ -1265,6 +1265,14 @@ export class RunManager {
     }
   }
 
+  /** One held-bytes counter per run, shared by its dataset push and record interceptors. */
+  private readonly runHeld = new WeakMap<Run, RunHeld>();
+  private heldFor(run: Run): RunHeld {
+    let h = this.runHeld.get(run);
+    if (!h) this.runHeld.set(run, (h = new RunHeld()));
+    return h;
+  }
+
   /** The record routes of a private run's default store, served from the bucket; none for another mode. */
   private recordsFor(
     run: Run,
@@ -1287,10 +1295,10 @@ export class RunManager {
     const store: RecordStore | undefined =
       usable && c?.getObject && c.head && c.delete && c.listPage
         ? {
-            put: (k, b, t) => c.put(k, b, t),
+            put: (k, b, t, o) => c.put(k, b, t, o),
             getObject: (k, o) => c.getObject!(k, o),
-            head: (k) => c.head!(k),
-            delete: (k) => c.delete!(k),
+            head: (k, o) => c.head!(k, o),
+            delete: (k, o) => c.delete!(k, o),
             listPage: (p, o) => c.listPage!(p, o),
           }
         : undefined;
@@ -1301,6 +1309,7 @@ export class RunManager {
         workspaceId: this.id.workspaceId,
         token: token ?? '',
         store,
+        runHeld: this.heldFor(run),
         blockAll: !store,
         onPermanent: () => this.retestBucket(),
       }),
@@ -2008,6 +2017,7 @@ export class RunManager {
       datasetId,
       runId: run.runId,
       token,
+      runHeld: this.heldFor(run),
       ...(run.storage === 'private' ? { blockOthers: true } : {}),
       uploader: tracked,
       canSend: () => this.link.connected() && (this.link.canSend?.('segment_upload') ?? false),
