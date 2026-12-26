@@ -77,21 +77,13 @@ export class HeldBytes {
 export const processHeld = new HeldBytes();
 
 /**
- * The chunks as one buffer: a single chunk is used as it is; otherwise the copy is charged (a second time over) while
- * it exists. `hold(n)` charges `n` (plus the per-chunk overhead) and `hold(-m)` gives `m` back exactly; undefined when
- * the copy does not fit.
+ * The chunks as one buffer: a single chunk is used as it is. The copy is not charged a second time: the chunks are
+ * garbage once joined, so the extra memory is brief (at most one body's worth per push, transient), and charging it
+ * would make two full-size pushes not fit one run's budget.
  */
-export function joinChunks(chunks: Buffer[], hold: (n: number) => boolean): Buffer | undefined {
+export function joinChunks(chunks: Buffer[]): Buffer {
   if (chunks.length === 1) return chunks[0]!;
-  if (chunks.length === 0) return Buffer.alloc(0);
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  if (!hold(total)) return undefined;
-  try {
-    return Buffer.concat(chunks, total);
-  } finally {
-    hold(-(total + CHUNK_OVERHEAD));
-  }
+  return Buffer.concat(chunks);
 }
 
 /** What one run holds, across its dataset pushes and its record requests: one counter per run. */
@@ -608,12 +600,7 @@ export class DatasetPushInterceptor implements ShimInterceptor {
           clearTimeout(idle);
           clearTimeout(cut);
           if (!e) {
-            const body = joinChunks(chunks, hold);
-            return resolve(
-              body
-                ? { ok: true, body }
-                : { ok: false, answer: unavailable(1, 'too many pushes are waiting') }
-            );
+            return resolve({ ok: true, body: joinChunks(chunks) });
           }
           if (busy)
             return resolve({

@@ -23,6 +23,9 @@ export interface FakeS3 {
   overrides: number[];
   /** Answer every PUT with this status while set. */
   always: number | null;
+  /** Send object bodies in pieces of `chunk` bytes, `gapMs` apart (a slow download); `sent` counts the bytes written. */
+  slowGet: { chunk: number; gapMs: number } | null;
+  sent: number;
   /** Answer every PUT with 503 until this time (epoch ms). */
   downUntil: number;
   puts(): S3Seen[];
@@ -39,6 +42,8 @@ export async function startFakeS3(bucket: string): Promise<FakeS3> {
     overrides: [],
     always: null,
     downUntil: 0,
+    slowGet: null,
+    sent: 0,
     puts: () => s3.seen.filter((s) => s.method === 'PUT'),
     close: async () => {},
   };
@@ -114,7 +119,21 @@ export async function startFakeS3(bucket: string): Promise<FakeS3> {
           'content-type': s3.types.get(key) ?? 'binary/octet-stream',
         };
         if (req.method === 'HEAD') res.writeHead(200, h).end();
-        else res.writeHead(200, h).end(o);
+        else if (s3.slowGet) {
+          const { chunk, gapMs } = s3.slowGet;
+          res.writeHead(200, h);
+          let at = 0;
+          const tick = (): void => {
+            if (res.destroyed) return;
+            if (at >= o.length) return void res.end();
+            const piece = o.subarray(at, at + chunk);
+            at += piece.length;
+            s3.sent += piece.length;
+            res.write(piece);
+            setTimeout(tick, gapMs);
+          };
+          tick();
+        } else res.writeHead(200, h).end(o);
         return;
       }
       if (req.method === 'DELETE') {

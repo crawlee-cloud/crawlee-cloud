@@ -249,6 +249,49 @@ describe('close() aborts what is in flight', () => {
   });
 });
 
+describe('the real bucket client honours the abort signal on a read', () => {
+  it('aborting mid-body rejects at once and nothing more is read', async () => {
+    const r = await rig();
+    r.s3.objects.set(`${PREFIX}SLOW`, Buffer.alloc(200_000, 7));
+    r.s3.slowGet = { chunk: 1000, gapMs: 20 };
+    const ctl = new AbortController();
+    const t0 = Date.now();
+    const p = r.bucket.getObject(`${PREFIX}SLOW`, { maxBytes: 200_000, signal: ctl.signal });
+    const settled = p.then(
+      () => 'ok',
+      () => 'rejected'
+    );
+    await until(() => r.s3.sent >= 3000);
+    ctl.abort();
+    expect(await settled).toBe('rejected');
+    expect(Date.now() - t0).toBeLessThan(2000);
+    const at = r.s3.sent;
+    await sleep(150);
+    expect(r.s3.sent - at).toBeLessThanOrEqual(2000);
+    expect(r.s3.sent).toBeLessThan(200_000);
+  });
+
+  it('closing the interceptor mid-GET aborts the request', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held } });
+    r.s3.objects.set(`${PREFIX}SLOW`, Buffer.alloc(200_000, 7));
+    r.s3.slowGet = { chunk: 1000, gapMs: 20 };
+    const p = call(r.base, 'GET', `/v2/key-value-stores/${KVS}/records/SLOW`).catch(
+      () => undefined
+    );
+    await until(() => r.s3.sent >= 3000);
+    r.kv.close();
+    await sleep(100);
+    const at = r.s3.sent;
+    await sleep(150);
+    expect(r.s3.sent - at).toBeLessThanOrEqual(2000);
+    expect(r.s3.sent).toBeLessThan(200_000);
+    await p;
+    await until(() => held.used === 0);
+    expect(held.used).toBe(0);
+  });
+});
+
 describe('the body copy is charged', () => {
   const put = (base: string, parts: Buffer[], gap: number) =>
     new Promise<number>((resolve, reject) => {
@@ -287,22 +330,90 @@ describe('the body copy is charged', () => {
     expect(held.used).toBe(0);
   });
 
-  it('several chunks are charged twice over while they are joined, then given back', async () => {
+  it('several chunks are charged once while they are joined (the copy is not charged), then given back', async () => {
     const held = new HeldBytes();
     const r = await rig({ testing: { held } });
     const parts = [Buffer.alloc(5000, 1), Buffer.alloc(5000, 2)];
     expect(await put(r.base, parts, 80)).toBe(201);
-    expect(held.peak).toBeGreaterThanOrEqual(2 * 10_000);
+    expect(held.peak).toBeLessThan(2 * 10_000);
     expect(held.used).toBe(0);
     expect((await r.bucket.getObject(`${PREFIX}C`)).body.length).toBe(10_000);
   });
 
-  it('503 when the copy does not fit, and nothing stays held', async () => {
-    const held = new HeldBytes(15_000);
+  it('503 when the chunks do not fit, and nothing stays held', async () => {
+    const held = new HeldBytes(8_000);
     const r = await rig({ testing: { held } });
     const parts = [Buffer.alloc(5000, 1), Buffer.alloc(5000, 2)];
     expect(await put(r.base, parts, 80)).toBe(503);
     expect(held.used).toBe(0);
+  });
+
+  it('two concurrent full 9 MiB dataset pushes both fit the run budget', async () => {
+    const runHeld = new RunHeld();
+    const held = new HeldBytes();
+    const never = new Promise<never>(() => {});
+    const push = new DatasetPushInterceptor({
+      datasetId: 'ds1',
+      runId: 'run1',
+      token: TOKEN,
+      uploader: { upload: () => never },
+      canSend: () => true,
+      runHeld,
+      testing: { held, deadlineMs: 20_000 },
+    });
+    const r = await rig(
+      { runHeld, testing: { held } },
+      (b) => b,
+      () => [push]
+    );
+    const body = Buffer.from(JSON.stringify([{ a: 'x'.repeat(9 * 1024 * 1024 - 100) }]));
+    const statuses: number[] = [];
+    const send = () =>
+      new Promise<void>((resolve) => {
+        const u = new URL(r.base);
+        const req = request(
+          {
+            host: u.hostname,
+            port: u.port,
+            method: 'POST',
+            path: '/v2/datasets/ds1/items',
+            headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+          },
+          (res) => {
+            statuses.push(res.statusCode ?? 0);
+            res.resume();
+            resolve();
+          }
+        );
+        req.on('error', () => resolve());
+        void (async () => {
+          for (let i = 0; i < body.length; i += 256 * 1024) {
+            req.write(body.subarray(i, i + 256 * 1024));
+            await sleep(1);
+          }
+          req.end();
+        })();
+      });
+    void send();
+    void send();
+    await until(() => runHeld.used > 17 * 1024 * 1024 || statuses.length > 0, 15_000);
+    await sleep(300);
+    expect(statuses).toEqual([]);
+    expect(runHeld.used).toBeGreaterThan(17 * 1024 * 1024);
+    expect(runHeld.used).toBeLessThanOrEqual(20 * 1024 * 1024);
+  }, 30_000);
+
+  it('a record read holds exactly its size, and the body is intact', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held } });
+    const big = Buffer.alloc(3 * 1024 * 1024);
+    for (let i = 0; i < big.length; i++) big[i] = i % 251;
+    await r.bucket.put(`${PREFIX}R`, big, 'application/octet-stream');
+    const res = await call(r.base, 'GET', `/v2/key-value-stores/${KVS}/records/R`);
+    expect(res.status).toBe(200);
+    expect(Buffer.from(await res.arrayBuffer()).equals(big)).toBe(true);
+    await until(() => held.used === 0);
+    expect(held.peak).toBe(big.length + 64);
   });
 });
 

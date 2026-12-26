@@ -620,12 +620,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
           clearTimeout(idle);
           clearTimeout(cut);
           if (!e) {
-            const body = joinChunks(chunks, hold);
-            return resolve(
-              body
-                ? { ok: true, body }
-                : { ok: false, answer: unavailable(1, 'too many records are being written') }
-            );
+            return resolve({ ok: true, body: joinChunks(chunks) });
           }
           if (busy)
             return resolve({

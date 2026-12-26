@@ -103,7 +103,7 @@ export interface BucketClientOptions {
   httpAgent?: HttpAgent;
 }
 
-export interface GetOptions {
+export interface GetOptions extends CallOptions {
   /** Refuse an object (or a body) larger than this: `too_large`. */
   maxBytes?: number;
 }
@@ -329,25 +329,34 @@ export class BucketClient {
           }
         }
         const limit = span ?? (range ? end - start + 1 : max);
+        // with a known size the body is copied piece by piece into one buffer allocated up front: the pieces are not
+        // kept, so held memory never doubles (a body past the size is refused)
+        const cap = limit !== undefined ? Math.min(limit, out.ContentLength ?? limit) : undefined;
         const chunks: Buffer[] = [];
+        const whole = cap !== undefined ? Buffer.allocUnsafe(cap) : undefined;
         let n = 0;
         if (out.Body)
           for await (const c of out.Body as Readable) {
             const buf = Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array);
-            n += buf.length;
-            if (limit !== undefined && n > limit)
+            if (limit !== undefined && n + buf.length > limit)
               return refuse(range ? 'range_ignored' : 'too_large', status);
-            chunks.push(buf);
+            if (whole) {
+              if (n + buf.length > whole.length)
+                return refuse(range ? 'range_ignored' : 'too_large', status);
+              buf.copy(whole, n);
+            } else chunks.push(buf);
+            n += buf.length;
           }
         // a 206 body must be exactly the span its Content-Range names
         if (span !== null && n !== span) return refuse('range_ignored', status);
         return {
-          body: Buffer.concat(chunks),
+          body: whole ? whole.subarray(0, n) : Buffer.concat(chunks),
           partial: status === 206,
           ...(out.ContentType ? { contentType: out.ContentType } : {}),
         };
       },
-      timeoutFor(expected)
+      timeoutFor(expected),
+      opts
     );
   }
 
