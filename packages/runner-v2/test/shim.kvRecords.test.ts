@@ -1,6 +1,6 @@
 /** The shim serves a private run's default-store records and key listing from the bucket. */
 import { createServer, request, type IncomingMessage, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import { ApifyClient } from 'apify-client';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -47,6 +47,7 @@ interface Rig {
   client: ApifyClient;
   bucket: BucketClient;
   permanent: string[];
+  close: () => Promise<void>;
 }
 
 async function rig(o: Partial<KvRecordsOptions> = {}): Promise<Rig> {
@@ -83,6 +84,7 @@ async function rig(o: Partial<KvRecordsOptions> = {}): Promise<Rig> {
     client: new ApifyClient({ baseUrl: base, token: TOKEN, maxRetries: 0 }),
     bucket,
     permanent,
+    close: () => shim.close(),
   };
 }
 
@@ -607,6 +609,59 @@ describe('records of the default store', () => {
     const ok = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/ONE`);
     expect(ok.status).toBe(200);
     await ok.text();
+  });
+
+  it('gives everything back when a connection with pipelined reads is dropped', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held, maxReads: 2 } });
+    await r.bucket.put(`${PREFIX}BIG`, Buffer.alloc(9 * 1024 * 1024, 1), 'text/plain');
+    await r.bucket.put(`${PREFIX}ONE`, Buffer.from('x'), 'text/plain');
+    const u = new URL(r.base);
+    const sock = connect(Number(u.port), u.hostname);
+    sock.on('error', () => undefined);
+    await new Promise<void>((ok) => sock.once('connect', ok));
+    sock.pause();
+    const g = (k: string) =>
+      `GET /v2/key-value-stores/${KVS}/records/${k} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${TOKEN}\r\n\r\n`;
+    sock.write(g('BIG') + g('ONE'));
+    for (let i = 0; i < 100 && held.used === 0; i++) await new Promise((o) => setTimeout(o, 20));
+    await new Promise((o) => setTimeout(o, 300));
+    expect(held.used).toBeGreaterThan(0);
+    sock.destroy();
+    for (let i = 0; i < 100 && held.used !== 0; i++) await new Promise((o) => setTimeout(o, 20));
+    expect(held.used).toBe(0);
+    const two = await Promise.all([
+      raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/ONE`),
+      raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/ONE`),
+    ]);
+    expect(two.map((x) => x.status)).toEqual([200, 200]);
+    await Promise.all(two.map((x) => x.text()));
+  });
+
+  it('releases an unfinished read when the shim closes', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held, maxReads: 1 } });
+    await r.bucket.put(`${PREFIX}BIG`, Buffer.alloc(9 * 1024 * 1024, 1), 'text/plain');
+    const u = new URL(r.base);
+    const req = request({
+      host: u.hostname,
+      port: u.port,
+      path: `/v2/key-value-stores/${KVS}/records/BIG`,
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    req.on('error', () => undefined);
+    await new Promise<void>((resolve) => {
+      req.on('response', (res) => {
+        res.pause();
+        resolve();
+      });
+      req.end();
+    });
+    await new Promise((o) => setTimeout(o, 200));
+    expect(held.used).toBeGreaterThan(0);
+    await r.close();
+    expect(held.used).toBe(0);
+    req.destroy();
   });
 
   it('releases the budget and the read slot once a full read has finished', async () => {

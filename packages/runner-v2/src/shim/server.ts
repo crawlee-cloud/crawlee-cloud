@@ -32,6 +32,8 @@ export interface ShimRequest {
 export interface ShimInterceptor {
   /** A response to answer with instead of forwarding, or `undefined` to let the request through. */
   beforeForward(req: ShimRequest): Response | undefined | Promise<Response | undefined>;
+  /** The shim is closing: whatever the interceptor still holds for unfinished answers is given back. */
+  close?(): void;
 }
 
 export interface ShimOptions {
@@ -171,6 +173,13 @@ export class ApiShim {
     for (const s of this.sockets) s.destroy();
     this.sockets.clear();
     this.agent.destroy();
+    for (const i of this.o.interceptors ?? []) {
+      try {
+        i.close?.();
+      } catch {
+        // one interceptor's failure must not keep the others from releasing
+      }
+    }
     // a start() still pending would otherwise leave its listener behind
     await this.starting?.catch(() => undefined);
     await new Promise<void>((r) => (this.server.listening ? this.server.close(() => r()) : r()));
@@ -265,19 +274,28 @@ export const responseDone = new WeakMap<Response, () => void>();
 export async function sendResponse(res: http.ServerResponse, r: Response): Promise<void> {
   const done = responseDone.get(r);
   if (done) {
+    const sock = res.socket;
     let ran = false;
     const once = () => {
       if (ran) return;
       ran = true;
+      res.off('finish', once);
+      res.off('close', once);
+      sock?.off('close', once);
       try {
         done();
       } catch {
         // a hook of the interceptor must not break the answer
       }
     };
-    // 'close' follows 'finish' (everything flushed) and also fires when the client goes away
-    if (res.destroyed || res.closed) once();
-    else res.once('close', once);
+    // the first of the response finishing or closing and the connection closing (a queued, pipelined response may
+    // see only the latter)
+    if (res.destroyed || res.closed || !sock || sock.destroyed) once();
+    else {
+      res.once('finish', once);
+      res.once('close', once);
+      sock.once('close', once);
+    }
   }
   await write(res, r);
 }
@@ -299,10 +317,12 @@ async function write(res: http.ServerResponse, r: Response): Promise<void> {
           const wake = () => {
             res.off('drain', wake);
             res.off('close', wake);
+            res.socket?.off('close', wake);
             ok();
           };
           res.once('drain', wake);
           res.once('close', wake);
+          res.socket?.once('close', wake);
         });
     }
   } finally {

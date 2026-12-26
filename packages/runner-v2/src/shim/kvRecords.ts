@@ -124,10 +124,17 @@ export class KvRecordsInterceptor implements ShimInterceptor {
   private mine = 0;
   private writes = 0;
   private reads = 0;
+  /** Releases of the answers not yet written out. */
+  private readonly open = new Set<() => void>();
 
   constructor(private readonly o: KvRecordsOptions) {
     this.tokenDigest = digest(o.token);
     this.held = o.testing?.held ?? processHeld;
+  }
+
+  /** The shim is closing: every answer still unwritten gives its charge and slot back. */
+  close(): void {
+    for (const r of [...this.open]) r();
   }
 
   private ownRequest(req: ShimRequest, query: string): boolean {
@@ -287,7 +294,9 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       this.held.sub(charged);
       this.mine -= charged;
       this.reads--;
+      this.open.delete(release);
     };
+    this.open.add(release);
     let owned = false;
     try {
       const max = this.o.testing?.maxRecordBytes ?? MAX_RECORD_BYTES;
