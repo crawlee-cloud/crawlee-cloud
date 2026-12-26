@@ -749,7 +749,12 @@ export class RunManager {
     for (const c of found) {
       const runId = c.labels[LABEL_RUN];
       const epoch = Number(c.labels[LABEL_EPOCH]);
-      if (!runId || !Number.isInteger(epoch)) continue;
+      if (!runId) continue;
+      if (!Number.isSafeInteger(epoch) || epoch < 0) {
+        // not an epoch this runner wrote: left alone, and no other run's recovery depends on it
+        this.log(`recover: container ${c.id} has an unusable epoch label; left alone`);
+        continue;
+      }
       const have = this.runs.get(runId);
       if (have) {
         // another epoch of a run already taken back: only one can be the lease, the other must not keep running

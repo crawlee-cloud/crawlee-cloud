@@ -95,7 +95,7 @@ describe('StorageModeStore.read', () => {
     expect(await s.read()).toBe('missing');
     await s.write('private');
     expect(await s.read()).toBe('private');
-    for (const bad of ['not json', '{"storage":3}', '{}', '{"storage":"missing"}'])
+    for (const bad of ['not json', '{"storage":3}', '{}', '{"storage":"missing"}', '{"storage":"host"}', '{"storage":"bogus"}'])
       for (const k of o.files.keys()) {
         o.files.set(k, bad);
         expect(await s.read()).toBe('unreadable');

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import type { Identity } from '../src/identity.js';
 import type { JobSpec } from '../src/jobSpec.js';
-import { LABEL_DATASET, LABEL_SEGMENTS, RunManager } from '../src/runManager.js';
+import { LABEL_DATASET, LABEL_EPOCH, LABEL_SEGMENTS, RunManager } from '../src/runManager.js';
 import { ModeStore } from '../src/segments/modeStore.js';
 import { nodeSeqOps } from '../src/segments/seqStore.js';
 import { ApiShim, type ShimOptions } from '../src/shim/server.js';
@@ -1998,6 +1998,53 @@ describe('private records and INPUT through the bucket', () => {
     expect(await shimCall(r, '/v2/datasets/ds1/items')).toBe(201);
     expect(forwarded(r)).toEqual([]);
   });
+
+  it.each(['host', 'bogus'])(
+    'recover: a linked run whose storage record names %j counts as unreadable: private and blocked',
+    async (word) => {
+      const r = await rig();
+      await r.start(kvSpec({ storageMode: 'linked' }));
+      await writeFile(
+        join(r.dataDir, 'uploads', 'run1-1.storage.json'),
+        JSON.stringify({ storage: word })
+      );
+      r.rm.dispose();
+      r.make();
+      expect(await r.rm.recover()).toBe(1);
+      await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+      expect(await shimCall(r, '/v2/datasets/other/items')).toBe(503);
+      expect(forwarded(r)).toEqual([]);
+    }
+  );
+
+  it.each(['-1', '9007199254740993', '1.5', 'x'])(
+    'recover: a container with epoch label %j is skipped and left alone; a valid run still recovers',
+    async (bad) => {
+      const r = await rig();
+      await r.start();
+      await pause(3100);
+      const s2 = spec({
+        runId: 'run2',
+        container: {
+          image: `ghcr.io/acme/actor@${DIGEST}`,
+          networkMode: 'bridge',
+          mounts: [{ type: 'volume', source: 'ccrun-run2-1-data', target: '/data' }],
+        },
+      });
+      r.rm.onOffer(offer(s2));
+      await until(() => r.sent.some((m) => m.runId === 'run2' && m.status === 'RUNNING'));
+      r.rm.onAck('run2', 1);
+      await until(() => r.docker.calls.filter((c) => c.startsWith('startContainer')).length === 2);
+      r.rm.dispose();
+      const ids = [...r.docker.containers.keys()];
+      const c2 = r.docker.containers.get(ids[1]);
+      if (c2) c2.req.labels[LABEL_EPOCH] = bad;
+      r.make();
+      await expect(r.rm.recover()).resolves.toBe(1);
+      expect(r.rm.leases()).toEqual([{ runId: 'run1', epoch: 1 }]);
+      expect(r.docker.calls.some((c) => c.startsWith('removeContainer'))).toBe(false);
+    }
+  );
 
   it('recover: an unreadable record with no bucket answers the record PUT 503 and forwards nothing', async () => {
     const r = await rig();

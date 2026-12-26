@@ -97,7 +97,8 @@ export class StorageModeStore {
       const raw = await this.ops.readFile(this.file);
       if (raw === null) return 'missing';
       const v = (JSON.parse(raw) as { storage?: unknown }).storage;
-      return typeof v === 'string' && v !== 'missing' && v !== 'unreadable' ? v : 'unreadable';
+      // only a mode a runner ever writes counts: anything else is as good as unreadable (private)
+      return v === 'linked' || v === 'private' ? v : 'unreadable';
     } catch {
       return 'unreadable';
     }
