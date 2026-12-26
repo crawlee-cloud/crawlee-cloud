@@ -10,9 +10,11 @@
  *    `!-_.'()`), so a host-supplied or hostile key cannot reach another object.
  *  - A record body is decoded (gzip, br, deflate) and stored as identity bytes with the request's content type as
  *    object metadata; at most 9 MiB.
- *  - The "latest run" forms (`/v2/acts|actor-tasks/<id>/runs/<id>/key-value-store/...`) cannot be resolved here and
- *    answer 503; they are never forwarded. A request for another store or run, and every metadata route, returns
- *    `undefined` before the body is read and goes to the API untouched (which answers a private run's records 409).
+ *  - The `/v2/acts|actor-tasks/<id>/runs/<id>/key-value-store/...` forms cannot be resolved here and answer 503 for
+ *    any run id; they are never forwarded. Every other record route (`.../records/<key>` of another store or run)
+ *    answers 503 locally, for any method, before the body is read: a private run's records never reach the API.
+ *    Metadata routes (the store itself, its `records` list, other stores' `keys`) return `undefined` and go to the
+ *    API untouched.
  *    With `blockAll` (no usable bucket) every record and key route of the run answers 503.
  *  - Answers carry fixed texts: never a credential, a signed URL, an object key or a bucket's own message.
  */
@@ -93,6 +95,9 @@ const STORE_RECORD = /^\/v2\/key-value-stores\/([^/]+)\/records\/([^/]+)$/;
 const STORE_KEYS = /^\/v2\/key-value-stores\/([^/]+)\/keys$/;
 const RUN_RECORD = /^\/v2\/actor-runs\/([^/]+)\/key-value-store\/records\/([^/]+)$/;
 const RUN_KEYS = /^\/v2\/actor-runs\/([^/]+)\/key-value-store\/keys$/;
+/** Any record route of any store or run: the ones this run does not own are never forwarded. */
+const ANY_RECORD =
+  /^\/v2\/(?:key-value-stores\/[^/]+|actor-runs\/[^/]+\/key-value-store|(?:acts|actor-tasks)\/[^/]+\/runs\/[^/]+\/key-value-store)\/records\/[^/]+$/;
 const LAST_RUN =
   /^\/v2\/(?:acts|actor-tasks)\/[^/]+\/runs\/[^/]+\/key-value-store\/(?:records\/[^/]+|keys)$/;
 
@@ -107,6 +112,7 @@ type Target =
   | { kind: 'keys' }
   | { kind: 'badKey' }
   | { kind: 'last' }
+  | { kind: 'other' }
   | undefined;
 
 type Read = { ok: true; body: Buffer } | { ok: false; answer: Response };
@@ -127,7 +133,10 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     return t !== undefined && timingSafeEqual(digest(t), this.tokenDigest);
   }
 
-  /** `<name>~<id>` and `<name>%2F<id>` reach store `<id>` through the API. */
+  /**
+   * `<name>~<id>` reaches store `<id>` through the API, so it is served here. (`<name>%2F<id>` is refused by the
+   * server and never reaches it; here it is not the own store.)
+   */
   private ownStore(seg: string): boolean {
     let id: string;
     try {
@@ -150,7 +159,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     if (run && run[1] === this.o.runId) return this.recordTarget(run[2]!);
     const runKeys = RUN_KEYS.exec(decoded);
     if (runKeys && runKeys[1] === this.o.runId) return { kind: 'keys' };
-    return undefined;
+    return ANY_RECORD.test(decoded) ? { kind: 'other' } : undefined;
   }
 
   private recordTarget(seg: string): Target {
@@ -173,7 +182,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     const target = this.target(decoded);
     if (!target) return undefined;
     const raw = req.body as IncomingMessage;
-    if (target.kind === 'last' || this.o.blockAll || !this.o.store) {
+    if (target.kind === 'last' || target.kind === 'other' || this.o.blockAll || !this.o.store) {
       dropBody(raw);
       return stopping();
     }
@@ -203,6 +212,8 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       case 'DELETE':
         dropBody(raw);
         return this.guard(async () => {
+          // a missing record is a 404, as on the API
+          await store.head(objectKey);
           await store.delete(objectKey);
           return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
         });

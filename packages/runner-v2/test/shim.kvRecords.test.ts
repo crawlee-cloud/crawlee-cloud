@@ -228,9 +228,13 @@ describe('records of the default store', () => {
     await kv.deleteRecord('D');
     expect(r.s3.objects.size).toBe(0);
     expect(await kv.getRecord('D')).toBeUndefined();
-    // deleting what is not there is not an error
+    // deleting what is not there is a 404, as on the API
     const again = await raw(r, 'DELETE', `/v2/key-value-stores/${KVS}/records/D`);
-    expect(again.status).toBe(204);
+    expect(again.status).toBe(404);
+    expect(((await again.json()) as { error: { type: string } }).error.type).toBe(
+      'record-not-found'
+    );
+    expect(r.api.seen).toEqual([]);
   });
 
   it('paginates listKeys with exclusiveStartKey', async () => {
@@ -314,20 +318,38 @@ describe('records of the default store', () => {
     expect(r.api.seen).toEqual([]);
   });
 
-  it('forwards another store, another run and the metadata routes untouched', async () => {
+  it('answers 503 locally to record routes of another store or run, and forwards metadata routes', async () => {
     const r = await rig();
+    for (const method of ['GET', 'HEAD', 'PUT', 'POST', 'DELETE']) {
+      for (const p of [
+        '/v2/key-value-stores/other/records/OUTPUT',
+        '/v2/key-value-stores/other/records/a%2Fb',
+        '/v2/actor-runs/run2/key-value-store/records/OUTPUT',
+        '/v2/acts/a1/runs/run2/key-value-store/records/OUTPUT',
+        '/v2/actor-tasks/t1/runs/last/key-value-store/records/OUTPUT',
+        '/v2/key-value-stores/other/records/OUTPUT/',
+      ]) {
+        const res = await raw(r, method, p, ['PUT', 'POST'].includes(method) ? { body: 'x' } : {});
+        expect([method, p, res.status]).toEqual([method, p, 503]);
+      }
+    }
+    // even without the run's token
+    const noToken = await fetch(`${r.base}/v2/key-value-stores/other/records/OUTPUT`, {
+      method: 'PUT',
+      body: 'x',
+    });
+    expect(noToken.status).toBe(503);
+    expect(r.api.seen).toEqual([]);
+    expect(r.s3.seen).toHaveLength(0);
     for (const [method, p] of [
-      ['GET', '/v2/key-value-stores/other/records/OUTPUT'],
-      ['PUT', '/v2/key-value-stores/other/records/OUTPUT'],
       ['GET', '/v2/key-value-stores/other/keys'],
-      ['GET', '/v2/actor-runs/run2/key-value-store/records/OUTPUT'],
       ['GET', `/v2/key-value-stores/${KVS}`],
       ['GET', `/v2/key-value-stores/${KVS}/records`],
     ] as const) {
-      const res = await raw(r, method, p, method === 'PUT' ? { body: 'x' } : {});
+      const res = await raw(r, method, p);
       expect([p, res.status]).toEqual([p, 200]);
     }
-    expect(r.api.seen).toHaveLength(6);
+    expect(r.api.seen).toHaveLength(3);
     expect(r.s3.seen).toHaveLength(0);
   });
 
