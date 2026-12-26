@@ -85,6 +85,7 @@ export interface KvRecordsOptions {
   testing?: {
     maxRecordBytes?: number;
     maxWrites?: number;
+    maxReads?: number;
     bodyIdleMs?: number;
     held?: HeldBytes;
     maxHeldPerRun?: number;
@@ -122,6 +123,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
   private readonly held: HeldBytes;
   private mine = 0;
   private writes = 0;
+  private reads = 0;
 
   constructor(private readonly o: KvRecordsOptions) {
     this.tokenDigest = digest(o.token);
@@ -269,14 +271,59 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     }
   }
 
+  /**
+   * The record's size is charged to the run's and the process's held budgets before it is buffered (503 past
+   * either, or past the run's concurrent reads), and released once the answer is sent or the client is gone.
+   */
   private async get(store: RecordStore, key: string): Promise<Response> {
-    const obj = await store.getObject(key, {
-      maxBytes: this.o.testing?.maxRecordBytes ?? MAX_RECORD_BYTES,
-    });
-    return new Response(new Uint8Array(obj.body), {
-      status: 200,
-      headers: { 'content-type': safeType(obj.contentType), 'cache-control': 'no-store' },
-    });
+    if (this.reads >= (this.o.testing?.maxReads ?? MAX_RECORD_WRITES))
+      return unavailable(1, 'too many records are being read');
+    this.reads++;
+    let charged = 0;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.held.sub(charged);
+      this.mine -= charged;
+      this.reads--;
+    };
+    try {
+      const max = this.o.testing?.maxRecordBytes ?? MAX_RECORD_BYTES;
+      const { size } = await store.head(key);
+      if (size > max) return json(500, 'internal-error', 'the record could not be read');
+      const c = size + CHUNK_OVERHEAD;
+      if (
+        this.mine + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN) ||
+        !this.held.tryAdd(c)
+      )
+        return unavailable(1, 'too many records are being read');
+      charged = c;
+      this.mine += c;
+      const obj = await store.getObject(key, { maxBytes: size });
+      // a view of the buffer, not a copy; the budget is released when the last read ends or the body is cancelled
+      const bytes = new Uint8Array(obj.body.buffer, obj.body.byteOffset, obj.body.length);
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(ctl) {
+          if (sent) {
+            ctl.close();
+            release();
+            return;
+          }
+          sent = true;
+          if (bytes.length > 0) ctl.enqueue(bytes);
+        },
+        cancel: release,
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': safeType(obj.contentType), 'cache-control': 'no-store' },
+      });
+    } catch (e) {
+      release();
+      throw e;
+    }
   }
 
   private async head(store: RecordStore, key: string): Promise<Response> {

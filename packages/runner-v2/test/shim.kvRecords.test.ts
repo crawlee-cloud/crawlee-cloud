@@ -443,6 +443,76 @@ describe('records of the default store', () => {
     expect(held.peak).toBeGreaterThan(0);
   });
 
+  it('charges a record read to the held budgets: concurrent 9 MiB GETs past the budget answer 503, then it is 0', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held } });
+    const big = Buffer.alloc(9 * 1024 * 1024, 1);
+    await r.bucket.put(`${PREFIX}BIG`, big, 'application/octet-stream');
+    const res = await Promise.all(
+      Array.from({ length: 6 }, () => raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/BIG`))
+    );
+    const codes = res.map((x) => x.status).sort();
+    expect(codes.filter((c) => c === 200).length).toBeLessThanOrEqual(2);
+    expect(codes.filter((c) => c === 503).length).toBeGreaterThanOrEqual(4);
+    for (const x of res)
+      if (x.status === 200) expect((await x.arrayBuffer()).byteLength).toBe(big.length);
+    for (let i = 0; i < 50 && held.used !== 0; i++) await new Promise((o) => setTimeout(o, 20));
+    expect(held.used).toBe(0);
+    expect(held.peak).toBeLessThanOrEqual(2 * (big.length + 64));
+  });
+
+  it('answers 503 for a read past the process-wide budget, and releases when the client disconnects', async () => {
+    const held = new HeldBytes(10 * 1024 * 1024);
+    const r = await rig({ testing: { held } });
+    await r.bucket.put(`${PREFIX}BIG`, Buffer.alloc(9 * 1024 * 1024, 1), 'text/plain');
+    expect(held.tryAdd(5 * 1024 * 1024)).toBe(true);
+    const b = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/BIG`);
+    expect(b.status).toBe(503);
+    expect(held.used).toBe(5 * 1024 * 1024);
+    held.sub(5 * 1024 * 1024);
+    const u = new URL(r.base);
+    await new Promise<void>((resolve) => {
+      const req = request(
+        {
+          host: u.hostname,
+          port: u.port,
+          path: `/v2/key-value-stores/${KVS}/records/BIG`,
+          headers: { authorization: `Bearer ${TOKEN}` },
+        },
+        (res) => {
+          res.destroy();
+          resolve();
+        }
+      );
+      req.on('error', () => resolve());
+      req.end();
+    });
+    for (let i = 0; i < 50 && held.used !== 0; i++) await new Promise((o) => setTimeout(o, 20));
+    expect(held.used).toBe(0);
+  });
+
+  it('answers 503 past the concurrent record read cap', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held, maxReads: 0 } });
+    await r.bucket.put(`${PREFIX}K`, Buffer.from('x'), 'text/plain');
+    const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/K`);
+    expect(res.status).toBe(503);
+    expect(held.used).toBe(0);
+  });
+
+  it('releases the held bytes after a failed read', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held } });
+    const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/MISSING`);
+    expect(res.status).toBe(404);
+    expect(held.used).toBe(0);
+    await r.bucket.put(`${PREFIX}K`, Buffer.from('hello'), 'text/plain');
+    const ok = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/K`);
+    expect(await ok.text()).toBe('hello');
+    for (let i = 0; i < 50 && held.used !== 0; i++) await new Promise((o) => setTimeout(o, 20));
+    expect(held.used).toBe(0);
+  });
+
   it('answers 503 past the in-flight write cap', async () => {
     const r = await rig({ testing: { maxWrites: 0 } });
     const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/H`, { body: 'x' });
