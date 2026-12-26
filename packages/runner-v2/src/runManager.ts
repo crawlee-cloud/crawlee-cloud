@@ -1978,7 +1978,7 @@ export class RunManager {
 
   /**
    * A restarted runner brings back what the container's labels say, not what the host lists now, and only when the
-   * mode record it wrote agrees. A label with no matching record is never forwarded: that run's pushes answer 503.
+   * mode record it wrote agrees. A label with no matching record is never forwarded for a private run: its pushes answer 503. A linked run takes the best-effort API path.
    */
   private async restoredSegments(run: Run, c: ContainerInfo): Promise<ShimInterceptor[]> {
     const dataset = c.labels[LABEL_DATASET];
