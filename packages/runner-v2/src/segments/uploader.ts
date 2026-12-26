@@ -69,7 +69,12 @@ export type UploadOutcome =
 
 /** The runner's own bucket as a write target (linked and private storage). */
 export interface BucketTarget {
-  put(key: string, body: Buffer, contentType: string): Promise<void>;
+  put(
+    key: string,
+    body: Buffer,
+    contentType: string,
+    opts?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<void>;
   /** A permanent bucket error met on the write path (`access_denied`, `no_such_bucket`, `redirect`, `bad_endpoint`). */
   onPermanent?(code: string): void;
 }
@@ -397,9 +402,15 @@ export class SegmentUploader {
    * One write to the runner's bucket, as a `PutResult`: 201 stored, `network` for what is worth trying again
    * (timeout, transport, 5xx, 429). Anything else is permanent and ends the upload with the bucket's error code.
    */
-  private async bucketPut(b: BucketTarget, key: string, body: Buffer): Promise<PutResult> {
+  private async bucketPut(
+    b: BucketTarget,
+    key: string,
+    body: Buffer,
+    timeoutMs: number
+  ): Promise<PutResult> {
     try {
-      await b.put(key, body, BUCKET_CONTENT_TYPE);
+      // the close signal and the grant's deadline end a slow write too
+      await b.put(key, body, BUCKET_CONTENT_TYPE, { signal: this.closeAc.signal, timeoutMs });
       return { kind: 'status', status: 201, retryAfterMs: null };
     } catch (e) {
       if (!(e instanceof BucketError)) throw new Permanent('bucket_error');
@@ -415,7 +426,14 @@ export class SegmentUploader {
           // a hook of the owner must not change the outcome
         }
       }
-      throw new Permanent(e.code === 'bad_request' ? 'bad_key' : e.code);
+      // only the client's own key guard (no HTTP status) is a bad key; a store that answers 400 failed the write
+      throw new Permanent(
+        e.code === 'bad_request' && e.status === null
+          ? 'bad_key'
+          : e.code === 'bad_request'
+            ? 'put_failed'
+            : e.code
+      );
     }
   }
 
@@ -499,7 +517,12 @@ export class SegmentUploader {
       this.checkOpen();
       if (d.now() >= deadline) throw new Restart();
       const r = d.bucket
-        ? await this.bucketPut(d.bucket, grant.key, seg.bytes)
+        ? await this.bucketPut(
+            d.bucket,
+            grant.key,
+            seg.bytes,
+            Math.max(1, Math.min(d.putTimeoutMs ?? PUT_TIMEOUT_MS, deadline - d.now()))
+          )
         : await d.put({
             url: grant.url,
             headers: grant.headers,

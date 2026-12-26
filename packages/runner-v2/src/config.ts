@@ -50,6 +50,11 @@ export interface RunnerConfig {
    */
   apiShim: boolean;
   /**
+   * Whether a private run sends the host a dataset preview (`RUNNER_PRIVATE_PREVIEW`, on by default; `0` sends none): at
+   * most 100 items and 128 KiB of what the run pushed, once, before the terminal status.
+   */
+  privatePreview: boolean;
+  /**
    * Where each run's network gets its /24 (`RUNNER_NETWORK_POOL`, an IPv4 CIDR from /16 to /24, default
    * 10.213.0.0/16). Pick one that no network, VPN or host route of this machine uses.
    */
@@ -229,6 +234,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     apifyProxyUpstream = { hostname: m[1].replace(/^\[|\]$/g, ''), port };
   }
 
+  const privatePreview = env.RUNNER_PRIVATE_PREVIEW?.trim() || '1';
+  if (privatePreview !== '0' && privatePreview !== '1')
+    throw new ConfigError('RUNNER_PRIVATE_PREVIEW must be 0 or 1.');
+
   const networkPool = env.RUNNER_NETWORK_POOL?.trim() || DEFAULT_NETWORK_POOL;
   try {
     parseNetworkPool(networkPool);
@@ -255,6 +264,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     jobSpecSigningKey: specKey,
     selfContainer: self,
     apiShim: env.RUNNER_API_SHIM?.trim() === '1',
+    privatePreview: privatePreview === '1',
     networkPool,
     apifyProxyUpstream,
     bucket: loadBucketConfig(env),

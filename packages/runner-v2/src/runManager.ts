@@ -118,6 +118,8 @@ export const LABEL_DATASET = 'crawlee-cloud.dataset';
 /** The run's storage mode (`host`, `linked` or `private`): decided at the offer, kept for the epoch and across a restart. */
 export const LABEL_STORAGE = 'crawlee-cloud.storage';
 const SEGMENT_ID = /^[A-Za-z0-9]{1,64}$/;
+/** The write path asks for the bucket to be tested again at most this often. */
+const RETEST_MIN_INTERVAL_MS = 60_000;
 /** How long a linked or private offer waits for the first bucket self-test before it is judged. */
 const FIRST_SELF_TEST_WAIT_MS = 15_000;
 /** An offer is answered this long before the host's offer timeout. */
@@ -249,6 +251,8 @@ export class RunManager {
   private watchdog: NodeJS.Timeout | null = null;
   /** The process is ending or the API let go of everything: no status goes out and no timer starts any more. */
   private disposed = false;
+  private retestAt = -Infinity;
+  private retesting: Promise<void> | null = null;
   /** Offers waiting for the first self-test, as `runId:epoch`. */
   private readonly waitingOffers = new Map<string, symbol>();
   private readonly proxies: RunProxies;
@@ -279,7 +283,14 @@ export class RunManager {
         retest?: () => Promise<unknown>;
       };
       /** The runner's own bucket: where the segments of a linked or private run are written. Never the grant URL. */
-      bucketClient?: { put: (key: string, body: Buffer, contentType?: string) => Promise<void> };
+      bucketClient?: {
+        put: (
+          key: string,
+          body: Buffer,
+          contentType?: string,
+          opts?: { signal?: AbortSignal; timeoutMs?: number }
+        ) => Promise<void>;
+      };
       /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
       inContainer?: () => boolean;
       /** @internal Tests only: the uploader's own knobs (never from config or a frame). */
@@ -1814,6 +1825,23 @@ export class RunManager {
     };
   }
 
+  /** A bucket that refuses writes may have changed: test it again, so offers follow the truth. At most once a minute. */
+  private retestBucket(): void {
+    const now = (this.deps.now ?? Date.now)();
+    if (this.retesting || now - this.retestAt < RETEST_MIN_INTERVAL_MS) return;
+    try {
+      const p = this.deps.bucket?.retest?.();
+      if (!p) return;
+      this.retestAt = now;
+      const done = (): void => {
+        this.retesting = null;
+      };
+      this.retesting = p.then(done, done);
+    } catch {
+      // the test of the bucket is not the write path's business
+    }
+  }
+
   private makeSegments(run: Run, datasetId: string, token: string): ShimInterceptor {
     const t = this.deps.segmentTesting;
     // the write target is fixed here, from the run's recorded storage mode, and never changes for the run: a linked
@@ -1826,15 +1854,17 @@ export class RunManager {
     const bucket =
       run.storage !== 'host' && client
         ? {
-            put: (key: string, body: Buffer, contentType: string) =>
-              client.put(key, body, contentType),
-            onPermanent: () => {
-              // a bucket that refuses writes may have changed: test it again now, so offers follow the truth
-              void this.deps.bucket?.retest?.()?.catch(() => {});
-            },
+            put: (
+              key: string,
+              body: Buffer,
+              contentType: string,
+              opts?: { signal?: AbortSignal; timeoutMs?: number }
+            ) => client.put(key, body, contentType, opts),
+            onPermanent: () => this.retestBucket(),
           }
         : undefined;
-    const previews = run.storage === 'private' ? new PreviewCollector() : null;
+    const previews =
+      run.storage === 'private' && this.cfg.privatePreview ? new PreviewCollector() : null;
     const uploader = new SegmentUploader({
       runId: run.runId,
       epoch: run.epoch,
@@ -1952,6 +1982,11 @@ export class RunManager {
    */
   private async restoredSegments(run: Run, c: ContainerInfo): Promise<ShimInterceptor[]> {
     const dataset = c.labels[LABEL_DATASET];
+    if (run.storage === 'linked' && !this.deps.bucketClient) {
+      // the same best effort as a new linked run: with no bucket its pushes take the API path
+      this.log(`run ${run.runId}: no bucket to write to; its dataset pushes go to the API`);
+      return [];
+    }
     if (c.labels[LABEL_SEGMENTS] !== '1') {
       // a private run was never forwarded: without segment mode its pushes were blocked, and still are
       return run.storage === 'private'
@@ -2027,25 +2062,33 @@ export class RunManager {
       run.finalizing = false;
       if (this.disposed) return;
       if (run.revoked) return this.forget(run);
-      if (drained === null) {
-        // private runs only: the preview goes before the terminal status, and never changes the outcome
-        if (!this.previewDue(run, seg)) return this.finishNow(run, status, message);
-        run.finalizing = true;
-        return void this.sendPreview(run, seg).then(() => {
-          run.finalizing = false;
-          if (this.disposed) return;
-          if (run.revoked) return this.forget(run);
-          this.finishNow(run, status, message);
-        });
-      }
-      const why = `dataset items could not be stored (${drained.replace(/[^a-z0-9_]/g, '').slice(0, 40) || 'refused'})`;
-      if (status === 'SUCCEEDED') return this.finishNow(run, 'FAILED', why);
-      this.finishNow(
-        run,
-        status,
-        status === 'FAILED' ? message : message ? `${message}; ${why}` : why
-      );
+      // private runs only: the preview of what was stored goes before the terminal status, whether or not the drain was
+      // clean, and never changes the outcome
+      if (!this.previewDue(run, seg)) return this.settleDrain(run, status, message, drained);
+      run.finalizing = true;
+      return void this.sendPreview(run, seg).then(() => {
+        run.finalizing = false;
+        if (this.disposed) return;
+        if (run.revoked) return this.forget(run);
+        this.settleDrain(run, status, message, drained);
+      });
     });
+  }
+
+  private settleDrain(
+    run: Run,
+    status: Status,
+    message: string | undefined,
+    drained: string | null
+  ): void {
+    if (drained === null) return this.finishNow(run, status, message);
+    const why = `dataset items could not be stored (${drained.replace(/[^a-z0-9_]/g, '').slice(0, 40) || 'refused'})`;
+    if (status === 'SUCCEEDED') return this.finishNow(run, 'FAILED', why);
+    this.finishNow(
+      run,
+      status,
+      status === 'FAILED' ? message : message ? `${message}; ${why}` : why
+    );
   }
 
   /**
@@ -2055,6 +2098,7 @@ export class RunManager {
   private previewDue(run: Run, seg: SegmentMode): boolean {
     return (
       run.storage === 'private' &&
+      this.cfg.privatePreview &&
       (seg.previews?.items().length ?? 0) > 0 &&
       this.link.connected() &&
       (this.link.canSend?.('dataset_preview') ?? false)

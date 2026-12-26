@@ -30,6 +30,13 @@ export const LARGE_PUT_TIMEOUT_MS = 120_000;
 export const MAX_KEY_BYTES = 1024;
 
 /** Time allowed for a transfer of this size (as for a PUT: long over 1 MiB). */
+/** Limits a caller can put on one call, on top of the client's own: an abort signal and a shorter time limit. */
+export interface CallOptions {
+  signal?: AbortSignal;
+  /** Never longer than this, whatever the size-based timeout says. */
+  timeoutMs?: number;
+}
+
 export const timeoutFor = (bytes: number | null): number =>
   bytes !== null && bytes > LARGE_PUT_BYTES ? LARGE_PUT_TIMEOUT_MS : BUCKET_TIMEOUT_MS;
 
@@ -168,14 +175,20 @@ export class BucketClient {
   private async send<T>(
     op: BucketOp,
     run: (signal: AbortSignal, rearm: (ms: number) => void) => Promise<T>,
-    ms: number
+    ms: number,
+    extra: CallOptions = {}
   ) {
     const ctl = new AbortController();
-    let timer = setTimeout(() => ctl.abort(), this.timeoutMs ?? ms);
+    const cap = (n: number): number =>
+      extra.timeoutMs === undefined ? n : Math.max(1, Math.min(n, extra.timeoutMs));
+    const abort = (): void => ctl.abort();
+    if (extra.signal?.aborted) abort();
+    else extra.signal?.addEventListener('abort', abort, { once: true });
+    let timer = setTimeout(abort, cap(this.timeoutMs ?? ms));
     // a transfer whose size is learnt from the headers gets the time for that size, counted from now
     const rearm = (next: number) => {
       clearTimeout(timer);
-      timer = setTimeout(() => ctl.abort(), this.timeoutMs ?? next);
+      timer = setTimeout(abort, cap(this.timeoutMs ?? next));
     };
     try {
       return await run(ctl.signal, rearm);
@@ -183,6 +196,7 @@ export class BucketClient {
       throw this.toError(op, e, ctl.signal.aborted);
     } finally {
       clearTimeout(timer);
+      extra.signal?.removeEventListener('abort', abort);
     }
   }
 
@@ -218,7 +232,12 @@ export class BucketClient {
     return new BucketError('network_error', op, status);
   }
 
-  async put(key: string, body: Buffer, contentType?: string): Promise<void> {
+  async put(
+    key: string,
+    body: Buffer,
+    contentType?: string,
+    opts: CallOptions = {}
+  ): Promise<void> {
     checkKey('put', key);
     const ms = timeoutFor(body.length);
     await this.send(
@@ -234,7 +253,8 @@ export class BucketClient {
           }),
           { abortSignal: signal }
         ),
-      ms
+      ms,
+      opts
     );
   }
 
