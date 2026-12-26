@@ -166,6 +166,16 @@ describe('config: API shim', () => {
     expect(loadConfig({ ...base, RUNNER_API_SHIM: '1' }).apiShim).toBe(true);
     expect(loadConfig({ ...base, RUNNER_API_SHIM: ' 1 ' }).apiShim).toBe(true);
   });
+
+  it('RUNNER_PRIVATE_PREVIEW is on by default, off with 0, and refuses anything else', () => {
+    expect(loadConfig(base).privatePreview).toBe(true);
+    expect(loadConfig({ ...base, RUNNER_PRIVATE_PREVIEW: '' }).privatePreview).toBe(true);
+    expect(loadConfig({ ...base, RUNNER_PRIVATE_PREVIEW: '1' }).privatePreview).toBe(true);
+    expect(loadConfig({ ...base, RUNNER_PRIVATE_PREVIEW: ' 0 ' }).privatePreview).toBe(false);
+    expect(() => loadConfig({ ...base, RUNNER_PRIVATE_PREVIEW: 'no' })).toThrow(
+      /RUNNER_PRIVATE_PREVIEW/
+    );
+  });
 });
 
 describe('config: machine id', () => {

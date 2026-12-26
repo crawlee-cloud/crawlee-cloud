@@ -88,6 +88,12 @@ interface Opts {
   dataDir?: string;
   answerTimeoutMs?: number;
   keepMs?: number;
+  /** A runner with no bucket client (the bucket is not configured or could not be built). */
+  noBucket?: boolean;
+  /** RUNNER_PRIVATE_PREVIEW=0. */
+  noPreview?: boolean;
+  /** Cloudflare Access service token headers on the runner's own requests. */
+  access?: boolean;
 }
 interface Rig {
   docker: FakeDocker;
@@ -109,6 +115,12 @@ interface Rig {
   previewStatus: number;
   /** How many times the run manager asked for the bucket to be tested again. */
   retests: { n: number };
+  /** Added to the run manager's clock (ms); the retest rate limit counts on it. */
+  skew: { ms: number };
+  /** The retest answers when this resolves (a retest still running). */
+  retestGate: Promise<void> | null;
+  /** Do not deliver segment_report frames to the host (the runner stops before they arrive). */
+  holdReports: boolean;
   /** Makes the next shims fail to start (a restore that throws). */
   shimFails?: boolean;
   /** Delay for the next `segment_reported` answers, in ms. */
@@ -168,6 +180,9 @@ async function rig(o: Opts = {}): Promise<Rig> {
     fetches: [] as Array<{ url: string; init: RequestInit }>,
     previewStatus: 200,
     retests: { n: 0 },
+    skew: { ms: 0 },
+    retestGate: null,
+    holdReports: false,
     reportDelay: { ms: 0 },
   } as unknown as Rig;
   const current: { rm: RunManager | null } = { rm: null };
@@ -194,12 +209,16 @@ async function rig(o: Opts = {}): Promise<Rig> {
       RUNNER_BUCKET_SECRET_ACCESS_KEY: 'fake-secret-for-tests-only',
       ...(x.shim === false ? {} : { RUNNER_API_SHIM: '1' }),
       ...(x.shim === false ? { RUNNER_API_SHIM: '0' } : {}),
+      ...(x.noPreview ? { RUNNER_PRIVATE_PREVIEW: '0' } : {}),
+      ...(x.access
+        ? { CF_ACCESS_CLIENT_ID: 'access-id-xyz', CF_ACCESS_CLIENT_SECRET: 'access-secret-xyz' }
+        : {}),
     });
   r.make = (x: Opts = o) => {
     const gw = (g: GatewayOptions) => new ProxyGateway({ ...g, host: '127.0.0.1' });
     const cfg = cfgFor(x);
-    const bucketClient = new BucketClient(cfg.bucket);
-    cleanup.push(() => Promise.resolve(bucketClient.destroy()));
+    const bucketClient = x.noBucket ? undefined : new BucketClient(cfg.bucket);
+    if (bucketClient) cleanup.push(() => Promise.resolve(bucketClient.destroy()));
     const rm = new RunManager(
       cfg,
       id,
@@ -209,7 +228,7 @@ async function rig(o: Opts = {}): Promise<Rig> {
         if (m.type === 'run_status') r.events.push(`run_status ${String(m.status)}`);
         if (m.type === 'segment_upload' || m.type === 'segment_report') {
           r.events.push(`send ${String(m.type)}`);
-          host.handle(m);
+          if (!(m.type === 'segment_report' && r.holdReports)) host.handle(m);
         }
       },
       {
@@ -218,10 +237,11 @@ async function rig(o: Opts = {}): Promise<Rig> {
           ok: () => true,
           retest: () => {
             r.retests.n++;
-            return Promise.resolve();
+            return r.retestGate ?? Promise.resolve();
           },
         },
-        bucketClient,
+        now: () => Date.now() + r.skew.ms,
+        ...(bucketClient ? { bucketClient } : {}),
         timing: {
           secondMs: 20,
           logFlushMs: 10,
@@ -1341,7 +1361,14 @@ describe('bucket writes through the run manager', () => {
       r.host.grantKey = key;
       await r.start(priv());
       const res = await post(r, '[{"a":1}]');
-      expect([403, 503]).toContain(res.status);
+      // the protocol parser refuses the grant frame itself, so the push is answered as "not stored right now"
+      expect(res.status).toBe(503);
+      expect(JSON.parse(res.text)).toEqual({
+        error: {
+          type: 'service-unavailable',
+          message: 'dataset items could not be stored right now',
+        },
+      });
       expect(r.s3.seen).toEqual([]);
       expect(r.host.hits).toEqual([]);
       expect(reports(r)).toHaveLength(0);
@@ -1412,6 +1439,184 @@ describe('bucket writes through the run manager', () => {
     expect(uploads(r)).toHaveLength(0);
     expect(r.host.hits).toEqual([]);
   });
+
+  it('a granted key outside the run layout is a local fault (invalid_grant, 503): nothing written, nothing reported', async () => {
+    const r = await rig();
+    r.host.grantKey = ({ seq }) => `ws9/datasets/ds1/run1/1/${seq}.jsonl.gz`;
+    await r.start(priv());
+    const res = await post(r, '[{"a":1}]');
+    expect(res.status).toBe(503);
+    expect(r.logs.join('\n')).toContain('invalid_grant');
+    expect(r.logs.join('\n')).not.toContain('ws9');
+    expect(r.s3.seen).toEqual([]);
+    expect(reports(r)).toHaveLength(0);
+  });
+
+  // M3: the write path asks for a retest at most once a minute
+  describe('retests from the write path', () => {
+    it('are limited to one a minute, and allowed again after it', async () => {
+      const r = await rig();
+      await r.start(priv());
+      r.s3.always = 403;
+      for (let i = 0; i < 3; i++) expect((await post(r, '[{"a":1}]')).status).toBe(403);
+      expect(r.retests.n).toBe(1);
+      r.skew.ms = 59_000;
+      expect((await post(r, '[{"a":1}]')).status).toBe(403);
+      expect(r.retests.n).toBe(1);
+      r.skew.ms = 61_000;
+      expect((await post(r, '[{"a":1}]')).status).toBe(403);
+      expect(r.retests.n).toBe(2);
+    });
+
+    it('join a retest that is still running, even after a minute', async () => {
+      const r = await rig();
+      let release = (): void => {};
+      r.retestGate = new Promise<void>((res) => {
+        release = res;
+      });
+      await r.start(priv());
+      r.s3.always = 403;
+      await post(r, '[{"a":1}]');
+      r.skew.ms = 120_000;
+      await post(r, '[{"a":1}]');
+      expect(r.retests.n).toBe(1);
+      release();
+      await pause(10);
+      r.skew.ms = 240_000;
+      await post(r, '[{"a":1}]');
+      expect(r.retests.n).toBe(2);
+    });
+  });
+
+  // M4: a restored run without a bucket client
+  describe('a restart with no bucket client', () => {
+    it('a linked run goes on best effort: its pushes take the API path', async () => {
+      const r = await rig();
+      await r.start(spec({ storageMode: 'linked' }));
+      r.rm.dispose();
+      r.make({ noBucket: true });
+      expect(await r.rm.recover()).toBe(1);
+      await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+      const before = r.s3.seen.length;
+      await r.client().dataset('ds1').pushItems(item(1));
+      expect(forwarded0(r)).toHaveLength(1);
+      expect(r.s3.seen).toHaveLength(before);
+      expect(uploads(r)).toHaveLength(0);
+      expect(r.logs.some((l) => l.includes('no bucket to write to'))).toBe(true);
+    });
+
+    it('a private run stays blocked: 503, nothing forwarded, nothing written', async () => {
+      const r = await rig();
+      await r.start(priv());
+      r.rm.dispose();
+      r.make({ noBucket: true });
+      expect(await r.rm.recover()).toBe(1);
+      await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+      const res = await post(r, '[{"a":1}]');
+      expect(res.status).toBe(503);
+      expect(forwarded0(r)).toEqual([]);
+      expect(r.s3.seen).toEqual([]);
+      expect(uploads(r)).toHaveLength(0);
+    });
+  });
+
+  // M5: the preview of what was stored, also when the drain was not clean
+  describe('the private preview and an unclean drain', () => {
+    it('the host refuses the last push (storage_limit): the run fails, the preview of the stored items still goes first', async () => {
+      const r = await rig();
+      await r.start(priv());
+      const c = r.client();
+      await c.dataset('ds1').pushItems([{ a: 1 }]);
+      await c.dataset('ds1').pushItems([{ a: 2 }]);
+      r.host.storageLimit = true;
+      await expect(c.dataset('ds1').pushItems([{ a: 3 }])).rejects.toBeTruthy();
+      const order: string[] = [];
+      const push = r.fetches.push.bind(r.fetches);
+      r.fetches.push = (...a) => {
+        order.push(`preview(${String(r.statuses().at(-1))})`);
+        return push(...a);
+      };
+      r.docker.finish(r.docker.first, 0);
+      await until(() => r.statuses().some((s) => s === 'FAILED' || s === 'SUCCEEDED'));
+      expect(lastStatus(r)).toMatchObject({ status: 'FAILED' });
+      expect(order).toEqual(['preview(RUNNING)']);
+      const body = JSON.parse(String(previewCalls(r)[0].init.body)) as { items: unknown[] };
+      expect(body.items).toEqual([{ a: 1 }, { a: 2 }]);
+    });
+
+    it('RUNNER_PRIVATE_PREVIEW=0: a private run sends no preview, whatever it pushed', async () => {
+      const r = await rig({ noPreview: true });
+      await r.start(priv());
+      await r.client().dataset('ds1').pushItems(item(1));
+      await finishOk(r);
+      expect(previewCalls(r)).toEqual([]);
+      expect(r.s3.puts()).toHaveLength(1);
+      expect(reports(r)).toHaveLength(1);
+    });
+  });
+
+  // M6
+  it('a restart between the bucket PUT and the report: the retry is stored and reported once, nothing is lost', async () => {
+    const r = await rig();
+    await r.start(spec({ storageMode: 'linked' }));
+    await r.client().dataset('ds1').pushItems(item(1));
+    expect(reports(r)).toHaveLength(1);
+    // the second push reaches the bucket, then the runner stops before the host sees its report
+    r.holdReports = true;
+    const inflight = r.client().dataset('ds1').pushItems(item(2));
+    inflight.catch(() => {});
+    await until(() => reports(r).length === 2);
+    expect(r.s3.puts()).toHaveLength(2);
+    r.rm.dispose();
+    await expect(inflight).rejects.toBeTruthy();
+    r.holdReports = false;
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    await r.client().dataset('ds1').pushItems(item(2)); // the client's own retry
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().includes('SUCCEEDED'));
+    const reported = r.host.received.filter((f) => f.type === 'segment_report');
+    const keys = reported.map((f) => String(f.key));
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys).toHaveLength(2);
+    const { gunzipSync } = await import('node:zlib');
+    const text = keys.map((k) => gunzipSync(r.s3.objects.get(k) ?? Buffer.alloc(0)).toString());
+    expect(text.join('')).toContain('"n":1');
+    expect(text.join('')).toContain('"n":2');
+    expect(r.host.hits).toEqual([]);
+  });
+
+  it('the bucket secret, the run token and the access headers never reach a log line, a frame or the preview body', async () => {
+    const r = await rig({ access: true });
+    await r.start(priv());
+    r.s3.overrides.push(503); // a retried write
+    await r.client().dataset('ds1').pushItems(item(1));
+    r.s3.always = 403; // a refused write
+    await post(r, '[{"a":2}]');
+    r.s3.always = null;
+    r.docker.finish(r.docker.first, 0);
+    // the refused push was never stored, so the run ends FAILED; the preview of the stored item goes first
+    await until(() => r.statuses().some((x) => x === 'FAILED' || x === 'SUCCEEDED'));
+    expect(previewCalls(r)).toHaveLength(1);
+    const surface = [
+      r.logs.join('\n'),
+      JSON.stringify(r.sent),
+      r.fetches.map((f) => `${f.url} ${String(f.init.body)}`).join('\n'),
+    ].join('\n');
+    for (const secret of [
+      'fake-secret-for-tests-only',
+      'fake-key-id',
+      'access-id-xyz',
+      'access-secret-xyz',
+    ])
+      expect(surface).not.toContain(secret);
+    // the run token goes only where it belongs: the preview's Authorization header
+    expect(surface).not.toContain('Bearer tok');
+    expect(surface).not.toContain('"tok"');
+    expect(surface).not.toMatch(/\btok\b/);
+    expect(r.logs.some((l) => l.includes('/put/'))).toBe(false);
+  }, 20_000);
 });
 
 /** Dataset POSTs the fake API saw (forward mode): none is expected when segments carry the push. */

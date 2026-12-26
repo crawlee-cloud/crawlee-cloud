@@ -531,3 +531,60 @@ describe('console guard (basics)', () => {
     expect(findLeak([['nothing']])).toBeNull();
   });
 });
+
+describe('bucket client: per-call limits on a PUT', () => {
+  it('a caller time limit shorter than the client one ends a hung PUT as timeout', async () => {
+    handler = () => {};
+    const t0 = Date.now();
+    await expect(
+      make({}, { timeoutMs: 30_000 }).put('k', Buffer.from('x'), 'text/plain', { timeoutMs: 150 })
+    ).rejects.toMatchObject({ code: 'timeout' });
+    expect(Date.now() - t0).toBeLessThan(3000);
+  });
+
+  it('the caller time limit never lengthens the client one', async () => {
+    handler = () => {};
+    const t0 = Date.now();
+    await expect(
+      make({}, { timeoutMs: 150 }).put('k', Buffer.from('x'), 'text/plain', { timeoutMs: 60_000 })
+    ).rejects.toMatchObject({ code: 'timeout' });
+    expect(Date.now() - t0).toBeLessThan(3000);
+  });
+
+  it('an abort signal ends a hung PUT', async () => {
+    handler = () => {};
+    const ac = new AbortController();
+    const p = make({}, { timeoutMs: 30_000 }).put('k', Buffer.from('x'), 'text/plain', {
+      signal: ac.signal,
+    });
+    const settled = p.then(
+      () => 'ok',
+      (e: BucketError) => e.code
+    );
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    ac.abort();
+    expect(['timeout', 'network_error']).toContain(await settled);
+  });
+
+  it('a signal that is already aborted sends nothing that succeeds', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      make().put('k', Buffer.from('x'), 'text/plain', { signal: ac.signal })
+    ).rejects.toBeInstanceOf(BucketError);
+  });
+
+  it('a store answering 400 is bad_request with its status; the local key guard has none', async () => {
+    handler = (_r, res) => res.writeHead(400).end();
+    await expect(make().put('k', Buffer.from('x'))).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+    const n = seen.length;
+    await expect(make().put('../k', Buffer.from('x'))).rejects.toMatchObject({
+      code: 'bad_request',
+      status: null,
+    });
+    expect(seen).toHaveLength(n);
+  });
+});

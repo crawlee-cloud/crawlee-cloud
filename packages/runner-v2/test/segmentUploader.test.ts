@@ -1186,6 +1186,59 @@ describe('bucket target (linked and private runs)', () => {
     expect(seqsOf(r, 'segment_report')).toHaveLength(0);
   });
 
+  it('a store that answers HTTP 400 failed the write (put_failed), it is not a bad key', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    b.behave = () => err('bad_request', 400);
+    expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'put_failed' });
+    expect(b.calls).toHaveLength(1);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(0);
+  });
+
+  it('every bucket write gets the close signal and a time limit that never passes the grant deadline', async () => {
+    const b = fakeBucket();
+    const opts: Array<{ signal?: AbortSignal; timeoutMs?: number } | undefined> = [];
+    const r = await withBucket(b);
+    const start = r.clock.t;
+    const put = b.target.put;
+    b.target.put = (k, body, t, o) => {
+      opts.push(o);
+      return put(k, body, t, o);
+    };
+    // down until 20 s before the grant's deadline, then up
+    b.behave = () => (r.clock.t < start + 270_000 ? err('put_failed', 503) : null);
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+    expect(opts.length).toBeGreaterThan(2);
+    for (const o of opts) {
+      expect(o?.signal).toBeInstanceOf(AbortSignal);
+      expect(o?.timeoutMs).toBeGreaterThanOrEqual(1);
+      expect(o?.timeoutMs).toBeLessThanOrEqual(120_000);
+    }
+    // the first write has the full client time; the last ones only what is left of the grant's life
+    expect(opts[0]?.timeoutMs).toBe(120_000);
+    expect(opts.at(-1)?.timeoutMs).toBeLessThan(40_000);
+  });
+
+  it('close() during a slow bucket write aborts it and settles closed, nothing reported', async () => {
+    const b = fakeBucket();
+    const r = await withBucket(b);
+    let aborted = false;
+    b.target.put = (_k, _body, _t, o) =>
+      new Promise((_res, rej) => {
+        o?.signal?.addEventListener('abort', () => {
+          aborted = true;
+          rej(err('timeout'));
+        });
+      });
+    const p = r.up.upload(r.seg);
+    await tick();
+    await tick();
+    r.up.close();
+    expect(await p).toEqual({ ok: false, code: 'closed' });
+    expect(aborted).toBe(true);
+    expect(seqsOf(r, 'segment_report')).toHaveLength(0);
+  });
+
   it('a throwing onPermanent does not change the outcome', async () => {
     const b = fakeBucket();
     b.target.onPermanent = () => {

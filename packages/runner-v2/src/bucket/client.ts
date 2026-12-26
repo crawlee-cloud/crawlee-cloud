@@ -29,7 +29,6 @@ export const LARGE_PUT_TIMEOUT_MS = 120_000;
 
 export const MAX_KEY_BYTES = 1024;
 
-/** Time allowed for a transfer of this size (as for a PUT: long over 1 MiB). */
 /** Limits a caller can put on one call, on top of the client's own: an abort signal and a shorter time limit. */
 export interface CallOptions {
   signal?: AbortSignal;
@@ -37,6 +36,7 @@ export interface CallOptions {
   timeoutMs?: number;
 }
 
+/** Time allowed for a transfer of this size (as for a PUT: long over 1 MiB). */
 export const timeoutFor = (bytes: number | null): number =>
   bytes !== null && bytes > LARGE_PUT_BYTES ? LARGE_PUT_TIMEOUT_MS : BUCKET_TIMEOUT_MS;
 

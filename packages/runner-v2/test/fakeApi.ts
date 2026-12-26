@@ -279,7 +279,7 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
                 seq,
                 datasetId: String(f.datasetId),
                 runId: String(f.runId),
-                epoch: f.epoch as number,
+                epoch: f.epoch,
               })
             : host.grantKey;
         const key =
