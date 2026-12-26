@@ -1,6 +1,6 @@
 /** Dataset segments through the run manager: the shim takes the Actor's pushes, the uploader sends them to the host. */
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtemp, readdir, rm as rmDir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm as rmDir, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -1815,6 +1815,131 @@ describe('private records and INPUT through the bucket', () => {
     expect(await r.rm.recover()).toBe(1);
     await until(() => r.shims.length === 2 && r.shims[1].address !== null);
     r.rm.onMetamorph(metamorph(other({ storageMode: 'private' })));
+    await until(() => r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2);
+    expect(r.statuses()).not.toContain('FAILED');
+  });
+
+  it('a private metamorph with another ACTOR_DEFAULT_DATASET_ID is refused: spec_storage_changed', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    r.rm.onMetamorph(
+      metamorph(
+        other({
+          storageMode: 'private',
+          env: { ...kvSpec().env, ACTOR_DEFAULT_DATASET_ID: 'ds2' },
+        })
+      )
+    );
+    await until(() => r.statuses().includes('FAILED'));
+    expect(String(lastStatus(r)?.statusMessage)).toMatch(/spec_storage_changed/);
+    expect(r.docker.calls.filter((c) => c.startsWith('createContainer'))).toHaveLength(1);
+  });
+
+  it('a recovered private run refuses a metamorph with another ACTOR_DEFAULT_DATASET_ID, and accepts its own', async () => {
+    for (const [id, ok] of [
+      ['ds2', false],
+      ['ds1', true],
+    ] as const) {
+      const r = await rig();
+      await r.start(kvSpec({ storageMode: 'private' }));
+      r.rm.dispose();
+      r.make();
+      expect(await r.rm.recover()).toBe(1);
+      await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+      r.rm.onMetamorph(
+        metamorph(
+          other({ storageMode: 'private', env: { ...kvSpec().env, ACTOR_DEFAULT_DATASET_ID: id } })
+        )
+      );
+      if (ok) {
+        await until(
+          () => r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2
+        );
+        expect(r.statuses()).not.toContain('FAILED');
+      } else {
+        await until(() => r.statuses().includes('FAILED'));
+        expect(String(lastStatus(r)?.statusMessage)).toMatch(/spec_storage_changed/);
+      }
+    }
+  });
+
+  // a recovered run's storage mode, probed by a metamorph to the expected mode: only a run in that mode accepts it
+  it.each([
+    ['a baked label (linked) with no record', 'linked', 'rm', {}, 'host'],
+    ['a baked label (private) with no record', 'private', 'rm', {}, 'host'],
+    ['a linked record and a linked label', 'linked', 'keep', {}, 'linked'],
+    ['a private record and a private label', 'private', 'keep', {}, 'private'],
+    [
+      'a private record and a host label',
+      'private',
+      'keep',
+      { 'crawlee-cloud.storage': 'host' },
+      'private',
+    ],
+    [
+      'a private record and a linked label',
+      'private',
+      'keep',
+      { 'crawlee-cloud.storage': 'linked' },
+      'private',
+    ],
+    [
+      'a private record and no label',
+      'private',
+      'keep',
+      { 'crawlee-cloud.storage': '' },
+      'private',
+    ],
+    [
+      'a linked record and a private label',
+      'linked',
+      'keep',
+      { 'crawlee-cloud.storage': 'private' },
+      'host',
+    ],
+    [
+      'a linked record and a host label',
+      'linked',
+      'keep',
+      { 'crawlee-cloud.storage': 'host' },
+      'host',
+    ],
+  ] as const)(
+    'recover: %s gives the mode it should (see the table)',
+    async (_n, start, record, labels, want) => {
+      const r = await rig();
+      await r.start(kvSpec({ storageMode: start }));
+      r.rm.dispose();
+      const file = join(r.dataDir, 'uploads', 'run1-1.storage.json');
+      expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ storage: start });
+      if (record === 'rm') await rmDir(file);
+      Object.assign(r.docker.containers.get(r.docker.first).req.labels, labels);
+      r.make();
+      expect(await r.rm.recover()).toBe(1);
+      await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+      r.rm.onMetamorph(
+        metamorph(other({ ...(want === 'host' ? {} : { storageMode: want }), env: kvSpec().env }))
+      );
+      await until(
+        () =>
+          r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2 ||
+          r.statuses().includes('FAILED')
+      );
+      expect(r.statuses()).not.toContain('FAILED');
+    }
+  );
+
+  it('recover: a container with no storage record at all (an older runner) is host storage', async () => {
+    const r = await rig();
+    await r.start(spec());
+    r.rm.dispose();
+    Object.assign(r.docker.containers.get(r.docker.first).req.labels, {
+      'crawlee-cloud.storage': 'private',
+    });
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await pause(100);
+    r.rm.onMetamorph(metamorph(other()));
     await until(() => r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2);
     expect(r.statuses()).not.toContain('FAILED');
   });

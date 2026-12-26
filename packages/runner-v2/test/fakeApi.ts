@@ -25,6 +25,8 @@ export interface FakeApi {
   dropAnswers: number;
   /** Raw base64 key the enroll answer pins for job specs (null: an older API that sends none). */
   jobSpecSigningKey: string | null;
+  /** The workspace id the enroll answer carries. */
+  workspaceId: string;
   /** The `features` field of the next welcomes (anything; undefined: the field is left out). */
   welcomeFeatures?: unknown;
   close(): Promise<void>;
@@ -47,10 +49,11 @@ export async function startFakeApi(): Promise<FakeApi> {
     spendTokens: false,
     dropAnswers: 0,
     jobSpecSigningKey: null,
+    workspaceId: 'ws_test',
     close: async () => {},
   };
   const enrollData = (runnerId: string) => ({
-    workspaceId: 'ws_test',
+    workspaceId: api.workspaceId,
     runnerId,
     ...(api.jobSpecSigningKey ? { jobSpecSigningKey: api.jobSpecSigningKey } : {}),
   });

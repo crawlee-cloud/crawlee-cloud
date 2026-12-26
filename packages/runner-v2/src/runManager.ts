@@ -61,7 +61,7 @@ import { SegmentUploader, defaultSleep, type UploadOutcome } from './segments/up
 import { putSegment } from './segments/put.js';
 import { PreviewCollector, uploadPreview } from './segments/preview.js';
 import { SeqStore } from './segments/seqStore.js';
-import { ModeStore } from './segments/modeStore.js';
+import { ModeStore, StorageModeStore } from './segments/modeStore.js';
 
 export type Send = (m: Record<string, unknown>) => void;
 /** Sends a frame only the host's `welcome.features` allows; the connection drops it otherwise. */
@@ -804,7 +804,7 @@ export class RunManager {
         segments: null,
         segmentFiles: c.labels[LABEL_SEGMENTS] === '1',
         segmentDataset: c.labels[LABEL_DATASET] ?? '',
-        storage: parseStorageMode(c.labels[LABEL_STORAGE]) ?? 'host',
+        storage: await this.restoredStorage(runId, epoch, c.labels[LABEL_STORAGE]),
         kvStoreId: c.env?.APIFY_DEFAULT_KEY_VALUE_STORE_ID ?? '',
       };
       this.runs.set(runId, run);
@@ -1608,6 +1608,14 @@ export class RunManager {
           spec.env.ACTOR_DEFAULT_KEY_VALUE_STORE_ID !== run.kvStoreId))
     )
       return refuse('spec_storage_changed');
+    // and so is its dataset: the same rule as for the store id (the id the run was given at its start)
+    if (run.storage === 'private') {
+      const ownDataset =
+        run.segments?.datasetId || run.segmentDataset || spec.env.APIFY_DEFAULT_DATASET_ID;
+      const otherDataset = spec.env.ACTOR_DEFAULT_DATASET_ID;
+      if (otherDataset !== undefined && otherDataset !== ownDataset)
+        return refuse('spec_storage_changed');
+    }
     const repo = pinnedRepository(spec.container.image);
     if (!repo) return refuse('image_not_pinned');
     const check = checkJobSpec(spec.container, [repo], {
@@ -2044,6 +2052,24 @@ export class RunManager {
     return push;
   }
 
+  /**
+   * The storage mode of a recovered run: the container's label counts only where the runner's own record of the epoch
+   * agrees (an image can bake a label in). A `private` record always wins (fail closed); a container with no record
+   * (started by an older runner) and any other disagreement are host storage.
+   */
+  private async restoredStorage(
+    runId: string,
+    epoch: number,
+    label: string | undefined
+  ): Promise<StorageMode> {
+    const rec = parseStorageMode(
+      (await new StorageModeStore(this.cfg.dataDir, runId, epoch).read()) ?? undefined
+    );
+    if (rec === 'private') return 'private';
+    if (rec === 'linked' && parseStorageMode(label) === 'linked') return 'linked';
+    return 'host';
+  }
+
   /** The decision for a new epoch: see the README, "Dataset segments". It is recorded beside the seq file. */
   private async segmentsFor(
     run: Run,
@@ -2053,11 +2079,21 @@ export class RunManager {
     const dataset = spec.env.APIFY_DEFAULT_DATASET_ID;
     // a private run never falls back to the API: every dataset push of it answers 503 instead
     const priv = run.storage === 'private';
+    // the mode is recorded before the container exists: a restart takes its storage label back only with this record
+    let recorded = true;
+    if (run.storage !== 'host') {
+      try {
+        await new StorageModeStore(this.cfg.dataDir, run.runId, run.epoch).write(run.storage);
+      } catch {
+        recorded = false;
+      }
+    }
     const fallback = (why: string): ShimInterceptor[] => {
       if (!priv) return [];
       this.log(`run ${run.runId}: ${why}; its dataset pushes are refused (private storage)`);
       return [this.blocker(run, dataset ?? '', token ?? '')];
     };
+    if (!recorded && priv) return fallback('could not record the storage mode');
     if (
       !token ||
       !this.cfg.apiShim ||
@@ -2294,6 +2330,7 @@ export class RunManager {
     if (run.segments) await run.segments.uploader.forget().catch(() => {});
     else await new SeqStore(this.cfg.dataDir, run.runId, run.epoch).remove().catch(() => {});
     await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).remove().catch(() => {});
+    await new StorageModeStore(this.cfg.dataDir, run.runId, run.epoch).remove().catch(() => {});
   }
 
   private forget(run: Run): void {

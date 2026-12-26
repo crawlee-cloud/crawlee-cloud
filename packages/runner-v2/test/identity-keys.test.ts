@@ -1,4 +1,4 @@
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -85,3 +85,33 @@ it('ignores a malformed key in the enroll answer', async () => {
   const id = await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
   expect(id.jobSpecSigningKey).toBeUndefined();
 });
+
+it.each([
+  ['a slash', 'ws/1'],
+  ['a dot', 'ws.1'],
+  ['an empty id', ''],
+  ['65 characters', 'a'.repeat(65)],
+  ['a dot-dot', '..'],
+])('enrollment refuses a workspace id with %s, and nothing is stored', async (_n, id) => {
+  api.workspaceId = id;
+  await expect(loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }))).rejects.toThrow(/workspace id/);
+  await expect(readFile(identityPath(dir), 'utf8')).rejects.toThrow();
+});
+
+it.each(['ws_test', 'A-b_9', 'a'.repeat(64)])(
+  'a valid workspace id (%s) enrolls and reloads',
+  async (id) => {
+    api.workspaceId = id;
+    expect((await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }))).workspaceId).toBe(id);
+    expect((await loadOrEnroll(cfg())).workspaceId).toBe(id);
+  }
+);
+
+it.each(['ws/1', 'ws.1', 'a'.repeat(65)])(
+  'loading an identity file with workspace id %s is refused',
+  async (id) => {
+    await loadOrEnroll(cfg({ RUNNER_ENROLL_TOKEN: 't' }));
+    await writeFile(identityPath(dir), JSON.stringify({ ...(await stored()), workspaceId: id }));
+    await expect(loadOrEnroll(cfg())).rejects.toThrow(/workspace id/);
+  }
+);

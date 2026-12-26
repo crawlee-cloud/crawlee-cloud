@@ -48,6 +48,9 @@ interface Stored {
   enrolledAt: string;
 }
 
+/** The workspace id is the first segment of every bucket key the runner writes: plain, short, no separators. */
+const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
 export class EnrollError extends Error {
   constructor(
     message: string,
@@ -162,7 +165,7 @@ export async function loadOrEnroll(
     data?: { workspaceId?: string; runnerId?: string; jobSpecSigningKey?: string };
     error?: { type?: string; message?: string };
   } | null;
-  if (res.status !== 201 || !out?.data?.workspaceId || !out.data.runnerId) {
+  if (res.status !== 201 || !out?.data?.runnerId) {
     const why = out?.error?.message ?? `HTTP ${res.status}`;
     // refusals that leave the token unspent: retry the same token instead of asking for a new one
     if (res.status === 429) {
@@ -182,6 +185,11 @@ export async function loadOrEnroll(
       res.status < 500
     );
   }
+  if (typeof out.data.workspaceId !== 'string' || !WORKSPACE_ID.test(out.data.workspaceId))
+    throw new EnrollError(
+      'Enrollment refused: the workspace id the API sent is not 1 to 64 letters, digits, "_" or "-". The runner will not use it.',
+      true
+    );
   const s: Stored = {
     v: 1,
     apiUrl: cfg.apiUrl,
@@ -320,6 +328,11 @@ async function readStored(path: string): Promise<Stored | null> {
     !s.enrolledAt
   )
     throw damagedError(path);
+  if (typeof s.workspaceId !== 'string' || !WORKSPACE_ID.test(s.workspaceId))
+    throw new EnrollError(
+      `${path} names a workspace id that is not 1 to 64 letters, digits, "_" or "-". The runner will not use it.`,
+      true
+    );
   return s as Stored;
 }
 

@@ -56,3 +56,53 @@ export class ModeStore {
     await this.ops.rm(`${this.file}.tmp`);
   }
 }
+
+/**
+ * The record of a run epoch's storage mode (`linked` or `private`), kept beside the mode record:
+ * `<dataDir>/uploads/<runId>-<epoch>.storage.json` holding `{ "storage": ... }`. A restarted runner trusts the
+ * container's storage label only where this record agrees; no record means host storage.
+ */
+export class StorageModeStore {
+  private readonly file: string;
+
+  constructor(
+    dataDir: string,
+    runId: string,
+    epoch: number,
+    private readonly ops: SeqStoreOps = nodeSeqOps
+  ) {
+    this.file = path.join(dataDir, 'uploads', `${runId}-${epoch}.storage.json`);
+  }
+
+  async write(storage: string): Promise<void> {
+    const tmp = `${this.file}.tmp`;
+    const dir = path.dirname(this.file);
+    try {
+      await this.ops.mkdir(dir);
+      await this.ops.writeFile(tmp, JSON.stringify({ storage }));
+      await this.ops.fsync(tmp);
+      await this.ops.rename(tmp, this.file);
+      await this.ops.fsyncDir(dir);
+    } catch (e) {
+      await this.remove().catch(() => {});
+      throw e;
+    }
+  }
+
+  /** The recorded mode, or null when there is no (readable) record. */
+  async read(): Promise<string | null> {
+    try {
+      const raw = await this.ops.readFile(this.file);
+      if (raw === null) return null;
+      const v = (JSON.parse(raw) as { storage?: unknown }).storage;
+      return typeof v === 'string' ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async remove(): Promise<void> {
+    await this.ops.rm(this.file);
+    await this.ops.rm(`${this.file}.tmp`);
+  }
+}
