@@ -644,7 +644,7 @@ describe('records of the default store', () => {
     for (const k of ['a', 'c b', 'd'])
       await r.bucket.put(`${PREFIX}${k}`, Buffer.from('x'), 'text/plain');
     const base = `/v2/key-value-stores/${KVS}/keys`;
-    const p1 = (await (await raw(r, 'GET', `${base}?limit=2`)).json());
+    const p1 = await (await raw(r, 'GET', `${base}?limit=2`)).json();
     expect(p1.data.items.map((i: any) => i.key)).toEqual(['a']);
     expect(p1.data.nextExclusiveStartKey).toBe('c b');
     const p2 = await raw(
@@ -653,7 +653,7 @@ describe('records of the default store', () => {
       `${base}?exclusiveStartKey=${encodeURIComponent(p1.data.nextExclusiveStartKey)}`
     );
     expect(p2.status).toBe(200);
-    expect(((await p2.json())).data.items.map((i: any) => i.key)).toEqual(['d']);
+    expect((await p2.json()).data.items.map((i: any) => i.key)).toEqual(['d']);
     for (const bad of ['a%00b', 'a%5Cb', '%2Fa'])
       expect((await raw(r, 'GET', `${base}?exclusiveStartKey=${bad}`)).status).toBe(400);
   });

@@ -3018,7 +3018,14 @@ describe('RunManager: bucket storage modes', () => {
   });
 
   it.each([
-    ['a dataset id with a dash', { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds-1', APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1' }],
+    [
+      'a dataset id with a dash',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds-1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+      },
+    ],
     ['no dataset id', { APIFY_TOKEN: 'tok' }],
     [
       'another ACTOR_DEFAULT_DATASET_ID',
