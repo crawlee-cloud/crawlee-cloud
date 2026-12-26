@@ -422,7 +422,8 @@ export class KvRecordsInterceptor implements ShimInterceptor {
         if (next !== null) break;
         const last = page.items[page.items.length - 1];
         if (!last) break;
-        if (extra >= MAX_SKIP_PAGES) return unavailable(5, 'the listing could not be completed right now');
+        if (extra >= MAX_SKIP_PAGES)
+          return unavailable(5, 'the listing could not be completed right now');
         after = last.key;
       }
       return new Response(

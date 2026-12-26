@@ -823,7 +823,8 @@ describe('records of the default store', () => {
   it('answers 503, not a short listing, past a run of stray keys longer than the bound', async () => {
     const r = await rig();
     await r.bucket.put(`${PREFIX}a`, Buffer.from('x'), 'text/plain');
-    for (let i = 0; i < 12; i++) r.s3.objects.set(`${PREFIX}s${String(i).padStart(2, '0')}/`, Buffer.from('x'));
+    for (let i = 0; i < 12; i++)
+      r.s3.objects.set(`${PREFIX}s${String(i).padStart(2, '0')}/`, Buffer.from('x'));
     r.s3.objects.set(`${PREFIX}z`, Buffer.from('x'));
     const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/keys?limit=1&exclusiveStartKey=a`);
     expect(res.status).toBe(503);
