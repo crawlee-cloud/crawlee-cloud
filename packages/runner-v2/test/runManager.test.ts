@@ -2900,7 +2900,11 @@ describe('RunManager: bucket storage modes', () => {
   const mode = (m: string, over: Partial<JobSpec> = {}) =>
     spec({
       storageMode: m,
-      env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' },
+      env: {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+      },
       ...over,
     });
 
@@ -3027,6 +3031,67 @@ describe('RunManager: bucket storage modes', () => {
     nothingReserved(rm);
   });
 
+  it.each([
+    ['no key-value store id', { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' }],
+    [
+      'a store id with a dash',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'k-1',
+      },
+    ],
+    [
+      'a dotted store id',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: '..',
+      },
+    ],
+    [
+      'another ACTOR_DEFAULT_KEY_VALUE_STORE_ID',
+      {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+        ACTOR_DEFAULT_KEY_VALUE_STORE_ID: 'kv2',
+      },
+    ],
+  ])('a private offer with %s: storage_unsupported, nothing reserved', (_n, env) => {
+    const rm = rig();
+    rm.onOffer(offer(mode('private', { env })));
+    expect(declined()).toBe('storage_unsupported');
+    nothingReserved(rm);
+  });
+
+  it('a private offer whose ACTOR_DEFAULT_KEY_VALUE_STORE_ID matches the store id is accepted', async () => {
+    const rm = rig();
+    rm.onOffer(
+      offer(
+        mode('private', {
+          env: {
+            APIFY_TOKEN: 'tok',
+            APIFY_DEFAULT_DATASET_ID: 'ds1',
+            APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+            ACTOR_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
+          },
+        })
+      )
+    );
+    await until(() => statuses().includes('RUNNING'));
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it('a linked offer needs no key-value store id', async () => {
+    const rm = rig();
+    rm.onOffer(
+      offer(mode('linked', { env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' } }))
+    );
+    await until(() => statuses().includes('RUNNING'));
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
   it('a private offer whose run id is not plain letters and digits: storage_unsupported', () => {
     const rm = rig();
     rm.onOffer(offer(mode('private', { runId: 'run-1' })));
@@ -3043,6 +3108,7 @@ describe('RunManager: bucket storage modes', () => {
             APIFY_TOKEN: 'tok',
             APIFY_DEFAULT_DATASET_ID: 'ds1',
             ACTOR_DEFAULT_DATASET_ID: 'ds1',
+            APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kv1',
           },
         })
       )

@@ -214,6 +214,8 @@ interface Run {
   segmentDataset: string;
   /** The storage mode of the offer (a container with no label is `host`). */
   storage: StorageMode;
+  /** The run's default key-value store id (fixed for the epoch; a recovered run reads it from its container). */
+  kvStoreId: string;
 }
 
 type StorageMode = 'host' | 'linked' | 'private';
@@ -418,6 +420,8 @@ export class RunManager {
     if (mode === 'private') {
       const dataset = spec.env.APIFY_DEFAULT_DATASET_ID;
       const other = spec.env.ACTOR_DEFAULT_DATASET_ID;
+      const store = spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID;
+      const otherStore = spec.env.ACTOR_DEFAULT_KEY_VALUE_STORE_ID;
       // a private run's dataset pushes may only ever go to the bucket, so segment mode must be certain
       const segments =
         this.cfg.apiShim &&
@@ -427,7 +431,11 @@ export class RunManager {
         dataset !== undefined &&
         SEGMENT_ID.test(dataset) &&
         SEGMENT_ID.test(spec.runId) &&
-        (other === undefined || other === dataset);
+        (other === undefined || other === dataset) &&
+        // the records of a private run go to the bucket under one store id, which must be certain too
+        store !== undefined &&
+        SEGMENT_ID.test(store) &&
+        (otherStore === undefined || otherStore === store);
       if (!segments) return 'storage_unsupported';
     }
     // linked without the feature: pushes take the API path, no bucket needed
@@ -594,6 +602,7 @@ export class RunManager {
       segmentFiles: false,
       segmentDataset: '',
       storage: parseStorageMode(spec.storageMode) ?? 'host',
+      kvStoreId: spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID ?? '',
     };
     this.runs.set(runId, run);
     this.ensureWatchdog();
@@ -796,6 +805,7 @@ export class RunManager {
         segmentFiles: c.labels[LABEL_SEGMENTS] === '1',
         segmentDataset: c.labels[LABEL_DATASET] ?? '',
         storage: parseStorageMode(c.labels[LABEL_STORAGE]) ?? 'host',
+        kvStoreId: c.env?.APIFY_DEFAULT_KEY_VALUE_STORE_ID ?? '',
       };
       this.runs.set(runId, run);
       this.ensureWatchdog();
@@ -1581,6 +1591,14 @@ export class RunManager {
     if ((parseStorageMode(spec.storageMode) ?? 'host') !== run.storage)
       return refuse('spec_storage_changed');
     if (run.storage === 'private' && !run.shim) return refuse('spec_storage_changed');
+    // a private run's records live under its store id: another one would read and write somewhere else
+    if (
+      run.storage === 'private' &&
+      (spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID !== run.kvStoreId ||
+        (spec.env.ACTOR_DEFAULT_KEY_VALUE_STORE_ID !== undefined &&
+          spec.env.ACTOR_DEFAULT_KEY_VALUE_STORE_ID !== run.kvStoreId))
+    )
+      return refuse('spec_storage_changed');
     const repo = pinnedRepository(spec.container.image);
     if (!repo) return refuse('image_not_pinned');
     const check = checkJobSpec(spec.container, [repo], {

@@ -51,7 +51,11 @@ const spec = (over: Partial<JobSpec> = {}): JobSpec => ({
   },
   memoryMb: 512,
   timeoutSecs: null,
-  env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' },
+  env: {
+    APIFY_TOKEN: 'tok',
+    APIFY_DEFAULT_DATASET_ID: 'ds1',
+    APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kvs1',
+  },
   input: null,
   storageMode: 'x',
   ...over,
@@ -1286,6 +1290,7 @@ describe('bucket writes through the run manager', () => {
         env: {
           APIFY_TOKEN: 'tok',
           APIFY_DEFAULT_DATASET_ID: 'ds1',
+          APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kvs1',
           APIFY_API_BASE_URL: 'http://evil.example:9',
         },
       })
@@ -1731,24 +1736,88 @@ describe('private records and INPUT through the bucket', () => {
   });
 
   it.each(['..', '.', 'a/b', 'a\\b', ''])(
-    'private: store id %j with an input fails the run, no bucket request, no API record call',
+    'private: store id %j is declined at the offer (storage_unsupported), no bucket request, no API record call',
     async (bad) => {
       const r = await rig();
-      await offerFails(
-        r,
-        kvSpec({
-          storageMode: 'private',
-          env: {
-            APIFY_TOKEN: 'tok',
-            APIFY_DEFAULT_DATASET_ID: 'ds1',
-            APIFY_DEFAULT_KEY_VALUE_STORE_ID: bad,
-          },
-        })
+      r.rm.onOffer(
+        offer(
+          kvSpec({
+            storageMode: 'private',
+            env: {
+              APIFY_TOKEN: 'tok',
+              APIFY_DEFAULT_DATASET_ID: 'ds1',
+              APIFY_DEFAULT_KEY_VALUE_STORE_ID: bad,
+            },
+          })
+        )
       );
+      await until(() => r.sent.some((m) => m.type === 'decline'));
+      expect(r.sent.find((m) => m.type === 'decline')?.reason).toBe('storage_unsupported');
+      expect(r.statuses()).not.toContain('RUNNING');
       expect(r.s3.seen).toEqual([]);
       expect(kvPosts(r)).toEqual([]);
     }
   );
+
+  it.each([
+    ['APIFY_DEFAULT_KEY_VALUE_STORE_ID', { APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kvs2' }],
+    ['ACTOR_DEFAULT_KEY_VALUE_STORE_ID', { ACTOR_DEFAULT_KEY_VALUE_STORE_ID: 'kvs2' }],
+  ])('a private metamorph with another %s is refused: spec_storage_changed', async (_n, env) => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    r.rm.onMetamorph(
+      metamorph(other({ storageMode: 'private', env: { ...kvSpec().env, ...env } }))
+    );
+    await until(() => r.statuses().includes('FAILED'));
+    expect(String(lastStatus(r)?.statusMessage)).toMatch(/spec_storage_changed/);
+    expect(r.docker.calls.filter((c) => c.startsWith('createContainer'))).toHaveLength(1);
+  });
+
+  it('a private metamorph that keeps the store id (ACTOR_ form equal too) goes through', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    r.rm.onMetamorph(
+      metamorph(
+        other({
+          storageMode: 'private',
+          env: { ...kvSpec().env, ACTOR_DEFAULT_KEY_VALUE_STORE_ID: KV },
+        })
+      )
+    );
+    await until(() => r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2);
+    expect(r.statuses()).not.toContain('FAILED');
+  });
+
+  it('a recovered private run refuses a metamorph with another store id, and accepts its own', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    r.rm.dispose();
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    r.rm.onMetamorph(
+      metamorph(
+        other({
+          storageMode: 'private',
+          env: { ...kvSpec().env, APIFY_DEFAULT_KEY_VALUE_STORE_ID: 'kvs2' },
+        })
+      )
+    );
+    await until(() => r.statuses().includes('FAILED'));
+    expect(String(lastStatus(r)?.statusMessage)).toMatch(/spec_storage_changed/);
+  });
+
+  it('a recovered private run accepts a metamorph that keeps its store id', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    r.rm.dispose();
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    r.rm.onMetamorph(metamorph(other({ storageMode: 'private' })));
+    await until(() => r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2);
+    expect(r.statuses()).not.toContain('FAILED');
+  });
 
   it('private: a run with no bucket client fails its input and never reaches the API', async () => {
     const r = await rig();
