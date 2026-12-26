@@ -1,10 +1,12 @@
 import { generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import net from 'node:net';
 import { hostname } from 'node:os';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type RunnerConfig } from '../src/config.js';
 import type { Identity } from '../src/identity.js';
 import type { JobSpec } from '../src/jobSpec.js';
+import { BucketHealth, type SelfTestClient } from '../src/bucket/selfTest.js';
 import { LABEL_RUN, LABEL_RUNNER, LABEL_EPOCH, RunManager } from '../src/runManager.js';
 import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
 import { LABEL_PROXY, ProxySetupError, RunProxies } from '../src/proxy/runProxy.js';
@@ -2864,6 +2866,7 @@ describe('RunManager: bucket storage modes', () => {
       features?: string[];
       healthy?: boolean | (() => boolean);
       env?: Record<string, string>;
+      bucket?: NonNullable<ConstructorParameters<typeof RunManager>[4]>['bucket'];
     } = {}
   ) => {
     const features = new Set(o.features ?? ['segment_upload']);
@@ -2877,7 +2880,7 @@ describe('RunManager: bucket storage modes', () => {
         log: () => {},
         timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300, backpressureMs: 30 },
         fetch: () => Promise.resolve(new Response(null, { status: 200 })),
-        bucket: { ok: () => (typeof health === 'function' ? health() : health) },
+        bucket: o.bucket ?? { ok: () => (typeof health === 'function' ? health() : health) },
         inContainer: () => false,
         proxyGateway: gw,
         apiShim: shimmed,
@@ -3009,4 +3012,210 @@ describe('RunManager: bucket storage modes', () => {
     rm.onOffer(offer(mode('linked')));
     expect(declined()).toBe('bucket_unhealthy');
   });
+
+  it.each([
+    ['a dataset id with a dash', { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds-1' }],
+    ['no dataset id', { APIFY_TOKEN: 'tok' }],
+    [
+      'another ACTOR_DEFAULT_DATASET_ID',
+      { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1', ACTOR_DEFAULT_DATASET_ID: 'ds2' },
+    ],
+  ])('a private offer with %s: storage_unsupported, nothing reserved', (_n, env) => {
+    const rm = rig();
+    rm.onOffer(offer(mode('private', { env })));
+    expect(declined()).toBe('storage_unsupported');
+    nothingReserved(rm);
+  });
+
+  it('a private offer whose run id is not plain letters and digits: storage_unsupported', () => {
+    const rm = rig();
+    rm.onOffer(offer(mode('private', { runId: 'run-1' })));
+    expect(declined()).toBe('storage_unsupported');
+    nothingReserved(rm);
+  });
+
+  it('a private offer whose ACTOR_DEFAULT_DATASET_ID matches the dataset id is accepted', async () => {
+    const rm = rig();
+    rm.onOffer(
+      offer(
+        mode('private', {
+          env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1', ACTOR_DEFAULT_DATASET_ID: 'ds1' },
+        })
+      )
+    );
+    await until(() => statuses().includes('RUNNING'));
+    expect(sent.some((m) => m.type === 'decline')).toBe(false);
+  });
+
+  it.each(['linked', 'private'])(
+    'a %s offer for a refused image keeps image_not_allowed, whatever the bucket',
+    (m) => {
+      for (const o of [{ healthy: false }, { env: {} }, { features: [] }]) {
+        sent = [];
+        const rm = rig(o);
+        rm.onOffer(
+          offer(
+            mode(m, {
+              image: { ref: 'crawlee-cloud/nope', digest: DIGEST, source: 'registry' },
+              container: { image: `crawlee-cloud/nope@${DIGEST}` },
+            })
+          )
+        );
+        expect(declined()).toBe('image_not_allowed');
+      }
+    }
+  );
+
+  describe('before the first self-test finished', () => {
+    const waiting = () => {
+      const st: { ok: boolean; pending: boolean; release: (() => void) | null; asked: number[] } = {
+        ok: false,
+        pending: true,
+        release: null,
+        asked: [],
+      };
+      const bucket = {
+        ok: () => st.ok,
+        pending: () => st.pending,
+        settled: (ms: number) => {
+          st.asked.push(ms);
+          return new Promise<void>((r) => {
+            st.release = () => {
+              st.pending = false;
+              r();
+            };
+          });
+        },
+      };
+      return { st, bucket };
+    };
+
+    it.each(['linked', 'private'])(
+      'a %s offer waits for the first result (at most 15 s) and is accepted when it is healthy',
+      async (m) => {
+        const { st, bucket } = waiting();
+        const rm = rig({ bucket });
+        rm.onOffer(offer(mode(m)));
+        expect(sent.some((x) => x.type === 'decline')).toBe(false);
+        expect(st.asked).toEqual([15_000]);
+        nothingReserved(rm);
+        st.ok = true;
+        st.release?.();
+        await until(() => statuses().includes('RUNNING'));
+        expect(sent.some((x) => x.type === 'decline')).toBe(false);
+      }
+    );
+
+    it('is declined bucket_unhealthy when the first result is a failure', async () => {
+      const { st, bucket } = waiting();
+      const rm = rig({ bucket });
+      rm.onOffer(offer(mode('linked')));
+      st.release?.();
+      await until(() => declined() !== undefined);
+      expect(declined()).toBe('bucket_unhealthy');
+      nothingReserved(rm);
+    });
+
+    it('a real health with no answer: bucket_unhealthy after 15 s, not before', async () => {
+      vi.useFakeTimers();
+      try {
+        const h = new BucketHealth(
+          {
+            ...toggleClient({ fail: false }),
+            put: () => new Promise<void>(() => {}),
+          },
+          { workspaceId: 'ws1', runnerId: 'r1' }
+        );
+        h.start();
+        const rm = rig({ bucket: h });
+        rm.onOffer(offer(mode('private')));
+        await vi.advanceTimersByTimeAsync(14_900);
+        expect(declined()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(declined()).toBe('bucket_unhealthy');
+        h.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('an offer that arrives while the runner is draining after the wait is not started', async () => {
+      const { st, bucket } = waiting();
+      const rm = rig({ bucket });
+      rm.onOffer(offer(mode('linked')));
+      rm.dispose();
+      st.ok = true;
+      st.release?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(statuses()).toEqual([]);
+    });
+  });
+
+  describe('with a real self-test health', () => {
+    it('a declined offer is accepted once the re-test passes (a shrunk failing interval)', async () => {
+      const state = { fail: true };
+      const health = new BucketHealth(
+        toggleClient(state),
+        { workspaceId: 'ws1', runnerId: 'r1' },
+        { failingMs: 20, healthyMs: 10_000 }
+      );
+      health.start();
+      const rm = rig({ bucket: health });
+      try {
+        rm.onOffer(offer(mode('linked', { runId: 'a1' })));
+        await until(() => declined() !== undefined);
+        expect(declined()).toBe('bucket_unhealthy');
+        state.fail = false;
+        await until(() => health.ok());
+        sent = [];
+        rm.onOffer(offer(mode('linked', { runId: 'a2' })));
+        await until(() => statuses().includes('RUNNING'));
+        expect(sent.some((m) => m.type === 'decline')).toBe(false);
+      } finally {
+        health.stop();
+      }
+    });
+
+    it('the object handed to the run manager can be re-tested by the caller', async () => {
+      const health = new BucketHealth(toggleClient({ fail: false }), {
+        workspaceId: 'ws1',
+        runnerId: 'r1',
+      });
+      const rm = rig({ bucket: health });
+      expect(typeof health.retest).toBe('function');
+      expect((await health.retest()).ok).toBe(true);
+      rm.onOffer(offer(mode('linked')));
+      await until(() => statuses().includes('RUNNING'));
+      health.stop();
+    });
+  });
+
+  it('main.ts hands one health object to both the run manager and the connection', () => {
+    const src = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+    expect(src.match(/new BucketHealth\(/g)).toHaveLength(1);
+    expect(src).toMatch(/\{ log, bucket \}/);
+    expect(src).toMatch(/new RunnerConnection\(cfg, id, \{ log, runs, bucket \}\)/);
+  });
 });
+
+function toggleClient(state: { fail: boolean }): SelfTestClient {
+  const store = new Map<string, Buffer>();
+  return {
+    endpoint: 'http://127.0.0.1:1',
+    bucket: 'b-x',
+    region: 'r',
+    pathStyle: true,
+    put: (k, b) => {
+      if (state.fail)
+        return Promise.reject(Object.assign(new Error('x'), { code: 'access_denied' }));
+      store.set(k, b);
+      return Promise.resolve();
+    },
+    get: (k) => Promise.resolve(store.get(k) ?? Buffer.alloc(0)),
+    getRange: (k, a, b) => Promise.resolve((store.get(k) ?? Buffer.alloc(0)).subarray(a, b + 1)),
+    delete: (k) => {
+      store.delete(k);
+      return Promise.resolve();
+    },
+  };
+}

@@ -1,6 +1,6 @@
 /** Dataset segments through the run manager: the shim takes the Actor's pushes, the uploader sends them to the host. */
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtemp, readdir, rm as rmDir } from 'node:fs/promises';
+import { mkdtemp, readdir, rm as rmDir, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -169,6 +169,10 @@ async function rig(o: Opts = {}): Promise<Rig> {
       RUNNER_MEMORY_MB: '1024',
       RUNNER_SLOTS: '2',
       RUNNER_DATA_DIR: dataDir,
+      RUNNER_BUCKET_ENDPOINT: 'http://127.0.0.1:9',
+      RUNNER_BUCKET_NAME: 'my-bucket',
+      RUNNER_BUCKET_ACCESS_KEY_ID: 'fake-key-id',
+      RUNNER_BUCKET_SECRET_ACCESS_KEY: 'fake-secret-for-tests-only',
       ...(x.shim === false ? {} : { RUNNER_API_SHIM: '1' }),
       ...(x.shim === false ? { RUNNER_API_SHIM: '0' } : {}),
     });
@@ -188,6 +192,7 @@ async function rig(o: Opts = {}): Promise<Rig> {
       },
       {
         log: (m) => r.logs.push(m),
+        bucket: { ok: () => true },
         timing: {
           secondMs: 20,
           logFlushMs: 10,
@@ -839,5 +844,151 @@ describe('segment mode: fix round 1', () => {
     await r.client().dataset('ds1').pushItems(item(1));
     expect(forwarded(r).length).toBeGreaterThan(0);
     expect(r.sent.some((m) => String(m.type).startsWith('segment'))).toBe(false);
+  });
+});
+
+describe('storage modes through the run manager', () => {
+  const other = (over: Partial<JobSpec> = {}) =>
+    spec({
+      image: { ref: 'ghcr.io/acme/other', digest: DIGEST2, source: 'registry' },
+      container: {
+        image: `ghcr.io/acme/other@${DIGEST2}`,
+        networkMode: 'bridge',
+        mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+      },
+      metamorph: 1,
+      ...over,
+    });
+  const label = (r: Rig, k: string) => r.docker.containers.get(r.docker.first)?.req.labels[k];
+  const raw = async (r: Rig, path: string, token = 'tok') => {
+    const s = r.shims[r.shims.length - 1];
+    s.setAllowedClients(['127.0.0.1']);
+    const res = await fetch(`http://127.0.0.1:${s.address?.port}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: '[{"a":1}]',
+    });
+    return res.status;
+  };
+
+  it('a private run is labelled with its storage mode, and the label is restored after a restart', async () => {
+    const r = await rig();
+    await r.start(spec({ storageMode: 'private' }));
+    expect(label(r, 'crawlee-cloud.storage')).toBe('private');
+    expect(label(r, LABEL_SEGMENTS)).toBe('1');
+    r.rm.dispose();
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    await r.client().dataset('ds1').pushItems(item(1));
+    await until(() => uploads(r).length === 1);
+    expect(forwarded(r)).toEqual([]);
+  });
+
+  it('a private run whose link lost the feature before the begin gets 503, never a forward', async () => {
+    const r = await rig();
+    r.rm.onOffer(offer(spec({ storageMode: 'private' })));
+    r.link.feature = false;
+    await until(() => r.statuses().includes('RUNNING'));
+    r.rm.onAck('run1', 1);
+    await until(() => r.shims.length > 0 && r.shims[0].address !== null);
+    expect(await post503(r)).not.toBe('accepted');
+    expect(await raw(r, '/v2/datasets/ds1/items')).toBe(503);
+    expect(forwarded(r)).toEqual([]);
+    expect(uploads(r)).toHaveLength(0);
+  });
+
+  it('a private run whose mode record cannot be written gets 503, never a forward', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'seg-e2e-'));
+    cleanup.push(() => rmDir(dataDir, { recursive: true, force: true }));
+    await writeFile(join(dataDir, 'uploads'), 'not a directory');
+    const r = await rig({ dataDir });
+    await r.start(spec({ storageMode: 'private' }));
+    expect(await raw(r, '/v2/datasets/ds1/items')).toBe(503);
+    expect(forwarded(r)).toEqual([]);
+  });
+
+  it('the same write failure on a linked run keeps its pushes on the API path (best effort)', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'seg-e2e-'));
+    cleanup.push(() => rmDir(dataDir, { recursive: true, force: true }));
+    await writeFile(join(dataDir, 'uploads'), 'not a directory');
+    const r = await rig({ dataDir });
+    await r.start(spec({ storageMode: 'linked' }));
+    expect(await raw(r, '/v2/datasets/ds1/items')).toBe(200);
+    expect(forwarded(r).length).toBeGreaterThan(0);
+  });
+
+  it('linked without segment_upload: pushes are forwarded to the API', async () => {
+    const r = await rig({ feature: false });
+    await r.start(spec({ storageMode: 'linked' }));
+    expect(label(r, 'crawlee-cloud.storage')).toBe('linked');
+    await r.client().dataset('ds1').pushItems(item(1));
+    expect(forwarded(r).length).toBeGreaterThan(0);
+    expect(uploads(r)).toHaveLength(0);
+  });
+
+  it('a private run answers 503 to a named dataset, another token and a run-id path, forwarding nothing', async () => {
+    const r = await rig();
+    await r.start(spec({ storageMode: 'private' }));
+    expect(await raw(r, '/v2/datasets/named-ds/items')).toBe(503);
+    expect(await raw(r, '/v2/datasets/ds1/items', 'other')).toBe(503);
+    expect(await raw(r, '/v2/actor-runs/other-run/dataset/items')).toBe(503);
+    expect(await raw(r, '/v2/acts/a~b/runs/last/dataset/items')).toBe(503);
+    expect(forwarded(r)).toEqual([]);
+    expect(r.posts.filter((p) => p.startsWith('POST'))).toEqual([]);
+    // its own dataset still works
+    await r.client().dataset('ds1').pushItems(item(1));
+    await until(() => uploads(r).length === 1);
+  });
+
+  it('a host-storage run still forwards a push to a named dataset', async () => {
+    const r = await rig();
+    await r.start(spec());
+    expect(await raw(r, '/v2/datasets/named-ds/items')).toBe(200);
+    expect(forwarded(r).some((p) => p.includes('named-ds'))).toBe(true);
+  });
+
+  it.each([
+    ['without a mode record', true],
+    ['with segments=0 on the container', false],
+  ])('a restored private container %s stays blocked and forwards nothing', async (_n, dropRecord) => {
+    const r = await rig();
+    await r.start(spec({ storageMode: 'private' }));
+    r.rm.dispose();
+    await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
+    if (dropRecord) await rmDir(modeFile(r));
+    else {
+      const c = r.docker.containers.get(r.docker.first);
+      if (c) c.req.labels[LABEL_SEGMENTS] = '0';
+    }
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    expect(await raw(r, '/v2/datasets/ds1/items')).toBe(503);
+    expect(await raw(r, '/v2/datasets/named-ds/items')).toBe(503);
+    expect(forwarded(r)).toEqual([]);
+    expect(uploads(r)).toHaveLength(0);
+  });
+
+  it.each([
+    ['host to private', undefined, 'private'],
+    ['private to host', 'private', undefined],
+    ['linked to private', 'linked', 'private'],
+    ['private to linked', 'private', 'linked'],
+  ])('a metamorph from %s is refused: spec_storage_changed', async (_n, from, to) => {
+    const r = await rig();
+    await r.start(spec(from ? { storageMode: from } : {}));
+    r.rm.onMetamorph(metamorph(other(to ? { storageMode: to } : {})));
+    await until(() => r.statuses().includes('FAILED'));
+    expect(String(lastStatus(r)?.statusMessage)).toMatch(/spec_storage_changed/);
+    expect(forwarded(r)).toEqual([]);
+  });
+
+  it('a metamorph that keeps the storage mode goes through', async () => {
+    const r = await rig();
+    await r.start(spec({ storageMode: 'private' }));
+    r.rm.onMetamorph(metamorph(other({ storageMode: 'private' })));
+    await until(() => r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2);
+    expect(r.statuses()).not.toContain('FAILED');
   });
 });
