@@ -15,6 +15,10 @@ export interface FakeS3 {
   endpoint: string;
   seen: S3Seen[];
   objects: Map<string, Buffer>;
+  /** The content type each object was stored with. */
+  types: Map<string, string>;
+  /** Answer every GET, HEAD and list with this status while set. */
+  readAlways: number | null;
   /** Forced answers for the next PUTs, in order; a status of 0 destroys the socket. */
   overrides: number[];
   /** Answer every PUT with this status while set. */
@@ -30,6 +34,8 @@ export async function startFakeS3(bucket: string): Promise<FakeS3> {
     endpoint: '',
     seen: [],
     objects: new Map(),
+    types: new Map(),
+    readAlways: null,
     overrides: [],
     always: null,
     downUntil: 0,
@@ -40,7 +46,9 @@ export async function startFakeS3(bucket: string): Promise<FakeS3> {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
-      const path = decodeURIComponent((req.url ?? '').split('?')[0]);
+      const [rawPath = '', rawQuery = ''] = (req.url ?? '').split('?');
+      const path = decodeURIComponent(rawPath);
+      const query = new URLSearchParams(rawQuery);
       const key = path.startsWith(`/${bucket}/`) ? path.slice(bucket.length + 2) : path;
       const body = Buffer.concat(chunks);
       const rec: S3Seen = {
@@ -66,17 +74,52 @@ export async function startFakeS3(bucket: string): Promise<FakeS3> {
         if (s3.always) return answer(s3.always);
         if (Date.now() < s3.downUntil) return answer(503);
         s3.objects.set(key, body);
+        s3.types.set(key, String(req.headers['content-type'] ?? 'binary/octet-stream'));
         return answer(200);
       }
-      if (req.method === 'GET') {
+      if (req.method === 'GET' && query.get('list-type') === '2') {
+        if (s3.readAlways) return answer(s3.readAlways);
+        const prefix = query.get('prefix') ?? '';
+        const after = query.get('start-after') ?? '';
+        const max = Number(query.get('max-keys') ?? '1000');
+        const all = [...s3.objects.keys()].filter((k) => k.startsWith(prefix) && k > after).sort();
+        const page = all.slice(0, max);
+        const xml =
+          '<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>' +
+          `<Name>${bucket}</Name><KeyCount>${page.length}</KeyCount><MaxKeys>${max}</MaxKeys>` +
+          `<IsTruncated>${all.length > max}</IsTruncated>` +
+          page
+            .map(
+              (k) =>
+                `<Contents><Key>${k.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</Key><Size>${s3.objects.get(k)?.length ?? 0}</Size></Contents>`
+            )
+            .join('') +
+          '</ListBucketResult>';
+        rec.status = 200;
+        res
+          .writeHead(200, {
+            'content-type': 'application/xml',
+            'content-length': String(Buffer.byteLength(xml)),
+          })
+          .end(xml);
+        return;
+      }
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        if (s3.readAlways) return answer(s3.readAlways);
         const o = s3.objects.get(key);
         if (!o) return answer(404);
         rec.status = 200;
-        res.writeHead(200, { 'content-length': String(o.length) }).end(o);
+        const h = {
+          'content-length': String(o.length),
+          'content-type': s3.types.get(key) ?? 'binary/octet-stream',
+        };
+        if (req.method === 'HEAD') res.writeHead(200, h).end();
+        else res.writeHead(200, h).end(o);
         return;
       }
       if (req.method === 'DELETE') {
         s3.objects.delete(key);
+        s3.types.delete(key);
         return answer(204);
       }
       answer(200);

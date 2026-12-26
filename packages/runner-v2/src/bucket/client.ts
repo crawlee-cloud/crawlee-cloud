@@ -112,6 +112,8 @@ export interface BucketObject {
   body: Buffer;
   /** True when the store answered 206. */
   partial: boolean;
+  /** The object's stored content type, when the store sent one. */
+  contentType?: string;
 }
 
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
@@ -264,6 +266,12 @@ export class BucketClient {
     return (await this.read(key, undefined, 0, -1, opts)).body;
   }
 
+  /** The whole object and its stored content type. */
+  async getObject(key: string, opts: GetOptions = {}): Promise<BucketObject> {
+    checkKey('get', key);
+    return this.read(key, undefined, 0, -1, opts);
+  }
+
   /** Bytes `start` to `end`, both inclusive. A store that ignores the range gives `range_ignored`. */
   async getRange(key: string, start: number, end: number, opts: GetOptions = {}): Promise<Buffer> {
     checkKey('get', key);
@@ -333,14 +341,18 @@ export class BucketClient {
           }
         // a 206 body must be exactly the span its Content-Range names
         if (span !== null && n !== span) return refuse('range_ignored', status);
-        return { body: Buffer.concat(chunks), partial: status === 206 };
+        return {
+          body: Buffer.concat(chunks),
+          partial: status === 206,
+          ...(out.ContentType ? { contentType: out.ContentType } : {}),
+        };
       },
       timeoutFor(expected)
     );
   }
 
-  /** Size and content encoding of an object, or throws `not_found`. */
-  async head(key: string): Promise<{ size: number }> {
+  /** Size and content type of an object (a stored content encoding is refused), or throws `not_found`. */
+  async head(key: string): Promise<{ size: number; contentType?: string }> {
     checkKey('head', key);
     return this.send(
       'head',
@@ -350,7 +362,10 @@ export class BucketClient {
         });
         const enc = out.ContentEncoding?.trim().toLowerCase();
         if (enc && enc !== 'identity') throw new BucketError('content_encoded', 'head', 200);
-        return { size: out.ContentLength ?? 0 };
+        return {
+          size: out.ContentLength ?? 0,
+          ...(out.ContentType ? { contentType: out.ContentType } : {}),
+        };
       },
       BUCKET_TIMEOUT_MS
     );
@@ -385,6 +400,40 @@ export class BucketClient {
         return (out.Contents ?? []).flatMap((o) =>
           o.Key === undefined ? [] : [{ key: o.Key, size: o.Size ?? 0 }]
         );
+      },
+      BUCKET_TIMEOUT_MS
+    );
+  }
+
+  /**
+   * One page of keys under a prefix, in key order, after `startAfter` (a full key, itself checked). `truncated` says
+   * more follow the last key returned.
+   */
+  async listPage(
+    prefix: string,
+    opts: { limit?: number; startAfter?: string } = {}
+  ): Promise<{ items: { key: string; size: number }[]; truncated: boolean }> {
+    checkKey('list', prefix, true);
+    if (opts.startAfter !== undefined) checkKey('list', opts.startAfter);
+    const max = Math.min(Math.max(1, opts.limit ?? 1000), 1000);
+    return this.send(
+      'list',
+      async (signal) => {
+        const out = await this.s3.send(
+          new ListObjectsV2Command({
+            Bucket: this.bucket,
+            Prefix: prefix,
+            MaxKeys: max,
+            ...(opts.startAfter !== undefined ? { StartAfter: opts.startAfter } : {}),
+          }),
+          { abortSignal: signal }
+        );
+        return {
+          items: (out.Contents ?? []).flatMap((o) =>
+            o.Key === undefined ? [] : [{ key: o.Key, size: o.Size ?? 0 }]
+          ),
+          truncated: out.IsTruncated === true,
+        };
       },
       BUCKET_TIMEOUT_MS
     );

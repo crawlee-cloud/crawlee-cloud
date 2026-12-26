@@ -588,3 +588,64 @@ describe('bucket client: per-call limits on a PUT', () => {
     expect(seen).toHaveLength(n);
   });
 });
+
+describe('bucket client: content type and paged listing', () => {
+  it('getObject and head return the stored content type', async () => {
+    handler = (r, res) => {
+      if (r.method === 'HEAD')
+        res.writeHead(200, { 'content-length': '2', 'content-type': 'text/plain' }).end();
+      else res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+    };
+    const c = make();
+    const o = await c.getObject('k');
+    expect(o.body.toString()).toBe('{}');
+    expect(o.contentType).toBe('application/json');
+    expect(await c.head('k')).toEqual({ size: 2, contentType: 'text/plain' });
+  });
+
+  it('listPage sends max-keys and start-after and reports truncation', async () => {
+    handler = (_r, res) =>
+      res
+        .writeHead(200, { 'content-type': 'application/xml' })
+        .end(
+          '<?xml version="1.0"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>p/a</Key><Size>1</Size></Contents></ListBucketResult>'
+        );
+    const page = await make().listPage('p/', { limit: 1, startAfter: 'p/0' });
+    expect(page).toEqual({ items: [{ key: 'p/a', size: 1 }], truncated: true });
+    expect(seen[0].url).toContain('max-keys=1');
+    expect(seen[0].url).toContain('start-after=p%2F0');
+    expect(seen[0].url).toContain('prefix=p%2F');
+  });
+
+  it('listPage clamps the page size to 1..1000', async () => {
+    handler = (_r, res) => res.writeHead(200).end('<ListBucketResult></ListBucketResult>');
+    await make().listPage('p/', { limit: 5000 });
+    await make().listPage('p/', { limit: 0 });
+    expect(seen[0].url).toContain('max-keys=1000');
+    expect(seen[1].url).toContain('max-keys=1');
+  });
+
+  it.each(['../x', 'a/./b', 'a//b', '/lead', 'a\u0000b', 'a\\b', 'a/../b', 'x'.repeat(1025)])(
+    'refuses %j for getObject, head, listPage prefix and startAfter before any request',
+    async (bad) => {
+      const c = make();
+      for (const f of [
+        () => c.getObject(bad),
+        () => c.head(bad),
+        () => c.delete(bad),
+        () => c.put(bad, Buffer.from('x')),
+        () => c.listPage(bad),
+        () => c.listPage('p/', { startAfter: bad }),
+      ])
+        await expect(f()).rejects.toMatchObject({ code: 'bad_request', status: null });
+      expect(seen).toHaveLength(0);
+    }
+  );
+
+  it('refuses an empty object key but takes an empty list prefix', async () => {
+    handler = (_r, res) => res.writeHead(200).end('<ListBucketResult></ListBucketResult>');
+    const c = make();
+    await expect(c.getObject('')).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(c.listPage('')).resolves.toEqual({ items: [], truncated: false });
+  });
+});
