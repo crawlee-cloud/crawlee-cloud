@@ -124,6 +124,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
   private mine = 0;
   private writes = 0;
   private reads = 0;
+  private closed = false;
   /** Releases of the answers not yet written out. */
   private readonly open = new Set<() => void>();
 
@@ -134,6 +135,7 @@ export class KvRecordsInterceptor implements ShimInterceptor {
 
   /** The shim is closing: every answer still unwritten gives its charge and slot back. */
   close(): void {
+    this.closed = true;
     for (const r of [...this.open]) r();
   }
 
@@ -288,19 +290,26 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     this.reads++;
     let charged = 0;
     let released = false;
+    let slot = true;
     const release = () => {
-      if (released) return;
+      if (slot) {
+        slot = false;
+        this.reads--;
+      }
       released = true;
       this.held.sub(charged);
       this.mine -= charged;
-      this.reads--;
+      charged = 0;
       this.open.delete(release);
     };
     this.open.add(release);
+    // after any await: the shim closed or the answer was given up, so nothing more is charged
+    const gone = () => released || this.closed;
     let owned = false;
     try {
       const max = this.o.testing?.maxRecordBytes ?? MAX_RECORD_BYTES;
       const { size } = await store.head(key);
+      if (gone()) return stopping();
       if (size > max) return json(500, 'internal-error', 'the record could not be read');
       const c = size + CHUNK_OVERHEAD;
       if (
@@ -314,11 +323,13 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       try {
         obj = await store.getObject(key, { maxBytes: size });
       } catch (e) {
+        if (gone()) return stopping();
         // the record grew after the size was read: the next read sees the new size
         if (e instanceof BucketError && e.code === 'too_large')
           return unavailable(1, 'the record changed while it was read');
         throw e;
       }
+      if (gone()) return stopping();
       // a view of the buffer, not a copy
       const bytes = new Uint8Array(obj.body.buffer, obj.body.byteOffset, obj.body.length);
       let sent = false;
@@ -391,11 +402,17 @@ export class KvRecordsInterceptor implements ShimInterceptor {
         if (RECORD_KEY.test(k)) items.push({ key: k, size: it.size });
       }
       // continue after the last key the bucket listed, not the last one kept
-      const lastRaw = page.items.length > 0 ? page.items[page.items.length - 1]!.key : null;
-      const next =
-        page.truncated && lastRaw !== null && lastRaw.startsWith(prefix)
-          ? lastRaw.slice(prefix.length)
-          : null;
+      // (the last one the client accepts as a start key: a stray object like `x/` cannot be one)
+      let next: string | null = null;
+      if (page.truncated)
+        for (let i = page.items.length - 1; i >= 0; i--) {
+          const k = page.items[i]!.key;
+          if (!k.startsWith(prefix)) continue;
+          if (listedKey(k.slice(prefix.length))) {
+            next = k.slice(prefix.length);
+            break;
+          }
+        }
       return new Response(
         JSON.stringify({
           data: {
@@ -563,7 +580,8 @@ function listedKey(k: string): boolean {
     // eslint-disable-next-line no-control-regex
     !/[\u0000-\u001f\u007f\\]/.test(k) &&
     !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(k) &&
-    !k.startsWith('/')
+    !k.startsWith('/') &&
+    !k.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
   );
 }
 

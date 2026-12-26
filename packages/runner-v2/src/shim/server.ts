@@ -274,14 +274,15 @@ export const responseDone = new WeakMap<Response, () => void>();
 export async function sendResponse(res: http.ServerResponse, r: Response): Promise<void> {
   const done = responseDone.get(r);
   if (done) {
-    const sock = res.socket;
+    // the request's own connection: `res.socket` is null while the response is queued behind an unfinished one
+    const sock = res.req.socket;
     let ran = false;
     const once = () => {
       if (ran) return;
       ran = true;
       res.off('finish', once);
       res.off('close', once);
-      sock?.off('close', once);
+      sock.off('close', once);
       try {
         done();
       } catch {
@@ -290,7 +291,7 @@ export async function sendResponse(res: http.ServerResponse, r: Response): Promi
     };
     // the first of the response finishing or closing and the connection closing (a queued, pipelined response may
     // see only the latter)
-    if (res.destroyed || res.closed || !sock || sock.destroyed) once();
+    if (res.destroyed || res.closed || sock.destroyed) once();
     else {
       res.once('finish', once);
       res.once('close', once);
@@ -305,6 +306,7 @@ async function write(res: http.ServerResponse, r: Response): Promise<void> {
   res.statusCode = r.status;
   for (const [k, v] of r.headers) res.setHeader(k, v);
   if (!r.body) return void res.end();
+  const sock = res.req.socket;
   const reader = r.body.getReader();
   try {
     for (;;) {
@@ -317,12 +319,12 @@ async function write(res: http.ServerResponse, r: Response): Promise<void> {
           const wake = () => {
             res.off('drain', wake);
             res.off('close', wake);
-            res.socket?.off('close', wake);
+            sock.off('close', wake);
             ok();
           };
           res.once('drain', wake);
           res.once('close', wake);
-          res.socket?.once('close', wake);
+          sock.once('close', wake);
         });
     }
   } finally {

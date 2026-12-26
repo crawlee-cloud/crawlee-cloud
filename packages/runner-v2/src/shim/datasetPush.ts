@@ -613,8 +613,12 @@ export function dropBody(req: IncomingMessage): void {
   if (req.complete || req.destroyed) return;
   let dropped = 0;
   const sock = req.socket;
-  const cut = () => {
+  const stop = () => {
     clearTimeout(t);
+    sock.off('close', stop);
+  };
+  const cut = () => {
+    stop();
     sock.destroy();
   };
   const t = setTimeout(cut, DRAIN_MS);
@@ -623,8 +627,10 @@ export function dropBody(req: IncomingMessage): void {
     dropped += c.length;
     if (dropped > DRAIN_BYTES) cut();
   });
-  req.once('end', () => clearTimeout(t));
-  sock.once('close', () => clearTimeout(t));
+  // a keep-alive socket outlives the request: nothing of this drain stays on it
+  req.once('end', stop);
+  req.once('close', stop);
+  sock.once('close', stop);
   req.resume();
 }
 

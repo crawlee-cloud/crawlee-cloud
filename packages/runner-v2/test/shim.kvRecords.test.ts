@@ -1,12 +1,12 @@
 /** The shim serves a private run's default-store records and key listing from the bucket. */
-import { createServer, request, type IncomingMessage, type Server } from 'node:http';
+import { Agent, createServer, request, type IncomingMessage, type Server } from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import { ApifyClient } from 'apify-client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { BucketClient } from '../src/bucket/client.js';
 import { BucketCredentials } from '../src/config.js';
-import { HeldBytes } from '../src/shim/datasetPush.js';
+import { HeldBytes, dropBody } from '../src/shim/datasetPush.js';
 import { KvRecordsInterceptor, type KvRecordsOptions } from '../src/shim/kvRecords.js';
 import { ApiShim } from '../src/shim/server.js';
 import { startFakeS3, type FakeS3 } from './fakeS3.js';
@@ -47,6 +47,7 @@ interface Rig {
   client: ApifyClient;
   bucket: BucketClient;
   permanent: string[];
+  kv: KvRecordsInterceptor;
   close: () => Promise<void>;
 }
 
@@ -84,6 +85,7 @@ async function rig(o: Partial<KvRecordsOptions> = {}): Promise<Rig> {
     client: new ApifyClient({ baseUrl: base, token: TOKEN, maxRetries: 0 }),
     bucket,
     permanent,
+    kv,
     close: () => shim.close(),
   };
 }
@@ -615,6 +617,7 @@ describe('records of the default store', () => {
     const held = new HeldBytes();
     const r = await rig({ testing: { held, maxReads: 2 } });
     await r.bucket.put(`${PREFIX}BIG`, Buffer.alloc(9 * 1024 * 1024, 1), 'text/plain');
+    await r.bucket.put(`${PREFIX}BIG2`, Buffer.alloc(9 * 1024 * 1024, 2), 'text/plain');
     await r.bucket.put(`${PREFIX}ONE`, Buffer.from('x'), 'text/plain');
     const u = new URL(r.base);
     const sock = connect(Number(u.port), u.hostname);
@@ -623,13 +626,16 @@ describe('records of the default store', () => {
     sock.pause();
     const g = (k: string) =>
       `GET /v2/key-value-stores/${KVS}/records/${k} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${TOKEN}\r\n\r\n`;
-    sock.write(g('BIG') + g('ONE'));
+    sock.write(g('BIG') + g('BIG2'));
     for (let i = 0; i < 100 && held.used === 0; i++) await new Promise((o) => setTimeout(o, 20));
-    await new Promise((o) => setTimeout(o, 300));
-    expect(held.used).toBeGreaterThan(0);
+    await new Promise((o) => setTimeout(o, 500));
+    // the second answer is queued behind the unread first one and still holds its charge and slot
+    expect(held.used).toBeGreaterThanOrEqual(2 * 9 * 1024 * 1024);
+    expect((r.kv as any).reads).toBe(2);
     sock.destroy();
     for (let i = 0; i < 100 && held.used !== 0; i++) await new Promise((o) => setTimeout(o, 20));
     expect(held.used).toBe(0);
+    expect((r.kv as any).reads).toBe(0);
     const two = await Promise.all([
       raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/ONE`),
       raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/ONE`),
@@ -650,14 +656,17 @@ describe('records of the default store', () => {
       headers: { authorization: `Bearer ${TOKEN}` },
     });
     req.on('error', () => undefined);
+    let status = 0;
     await new Promise<void>((resolve) => {
       req.on('response', (res) => {
+        status = res.statusCode ?? 0;
         res.pause();
         resolve();
       });
       req.end();
     });
     await new Promise((o) => setTimeout(o, 200));
+    expect(status).toBe(200);
     expect(held.used).toBeGreaterThan(0);
     await r.close();
     expect(held.used).toBe(0);
@@ -713,6 +722,79 @@ describe('records of the default store', () => {
       expect((await raw(r, 'GET', `${base}?exclusiveStartKey=${bad}`)).status).toBe(400);
   });
 
+  for (const stage of ['head', 'getObject'] as const) {
+    it(`charges nothing when the shim closes while a read's ${stage} is pending`, async () => {
+      const held = new HeldBytes();
+      const r0 = await rig();
+      await r0.bucket.put(`${PREFIX}P`, Buffer.alloc(1_000_000, 1), 'text/plain');
+      let open!: () => void;
+      const gate = new Promise<void>((ok) => (open = ok));
+      let pending!: () => void;
+      const reached = new Promise<void>((ok) => (pending = ok));
+      let after = 0;
+      let closed = false;
+      const r = await rig({
+        testing: { held },
+        store: {
+          put: (k, b, c) => r0.bucket.put(k, b, c),
+          getObject: async (k, o) => {
+            if (closed) after++;
+            if (stage === 'getObject') {
+              pending();
+              await gate;
+            }
+            return r0.bucket.getObject(k, o);
+          },
+          head: async (k) => {
+            if (stage === 'head') {
+              pending();
+              await gate;
+            }
+            return r0.bucket.head(k);
+          },
+          delete: (k) => r0.bucket.delete(k),
+          listPage: (p, o) => r0.bucket.listPage(p, o),
+        },
+      });
+      const p = raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/P`).catch(() => undefined);
+      await reached;
+      await r.close();
+      closed = true;
+      open();
+      await p;
+      await new Promise((o) => setTimeout(o, 200));
+      expect(held.used).toBe(0);
+      expect((r.kv as any).reads).toBe(0);
+      expect((r.kv as any).mine).toBe(0);
+      expect(after).toBe(0);
+    });
+  }
+
+  it('pages past a stray object whose key the client refuses', async () => {
+    const r = await rig();
+    await r.bucket.put(`${PREFIX}a`, Buffer.from('x'), 'text/plain');
+    await r.bucket.put(`${PREFIX}b`, Buffer.from('x'), 'text/plain');
+    r.s3.objects.set(`${PREFIX}x/`, Buffer.from('x'));
+    r.s3.objects.set(`${PREFIX}y`, Buffer.from('x'));
+    const base = `/v2/key-value-stores/${KVS}/keys`;
+    const seen: string[] = [];
+    let start = '';
+    for (let i = 0; i < 10; i++) {
+      const res = await raw(
+        r,
+        'GET',
+        `${base}?limit=3${start ? `&exclusiveStartKey=${encodeURIComponent(start)}` : ''}`
+      );
+      expect(res.status).toBe(200);
+      const j = await res.json();
+      seen.push(...j.data.items.map((x: any) => x.key));
+      if (!j.data.nextExclusiveStartKey) break;
+      expect(j.data.nextExclusiveStartKey).not.toBe('x/');
+      start = j.data.nextExclusiveStartKey;
+    }
+    expect(seen).toEqual(['a', 'b', 'y']);
+  });
+
   it('answers 503 past the in-flight write cap', async () => {
     const r = await rig({ testing: { maxWrites: 0 } });
     const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/H`, { body: 'x' });
@@ -763,4 +845,38 @@ describe('the key guard on identity-derived parts', () => {
       expect(r.s3.seen).toHaveLength(0);
     }
   );
+});
+
+describe('the body drain on a keep-alive connection', () => {
+  it('leaves at most one close listener on the socket after 20 sequential requests', async () => {
+    const counts: number[] = [];
+    const server = createServer((req, res) => {
+      dropBody(req);
+      req.on('end', () => {
+        counts.push(req.socket.listenerCount('close'));
+        res.end('ok');
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    cleanup.push(async () => {
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    cleanup.push(() => agent.destroy());
+    for (let i = 0; i < 20; i++)
+      await new Promise<void>((resolve, reject) => {
+        const req = request({ host: '127.0.0.1', port, method: 'POST', agent }, (res) => {
+          res.resume();
+          res.on('end', resolve);
+        });
+        req.on('error', reject);
+        req.write('a');
+        setTimeout(() => req.end('b'), 5);
+      });
+    expect(counts).toHaveLength(20);
+    expect(counts[19] - counts[0]).toBeLessThanOrEqual(1);
+    expect(Math.max(...counts)).toBeLessThanOrEqual(counts[0] + 1);
+  });
 });
