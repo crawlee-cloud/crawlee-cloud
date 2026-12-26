@@ -414,7 +414,11 @@ export class BucketClient {
     opts: { limit?: number; startAfter?: string } = {}
   ): Promise<{ items: { key: string; size: number }[]; truncated: boolean }> {
     checkKey('list', prefix, true);
-    if (opts.startAfter !== undefined) checkKey('list', opts.startAfter);
+    // a start key may be a key the bucket itself listed, including a folder-like `x/` object
+    if (opts.startAfter !== undefined) {
+      if (opts.startAfter === '') throw new BucketError('bad_request', 'list', null);
+      checkKey('list', opts.startAfter, true);
+    }
     const max = Math.min(Math.max(1, opts.limit ?? 1000), 1000);
     return this.send(
       'list',

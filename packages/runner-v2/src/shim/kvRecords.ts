@@ -48,6 +48,8 @@ const BODY_IDLE_MS = 60_000;
 const BODY_DEADLINE_MS = 5 * 60_000;
 const CHUNK_OVERHEAD = 64;
 /** Record keys: 1..256 characters of letters, digits and `!-_.'()`. */
+/** Extra bucket pages one key listing reads past stray objects before it answers 503. */
+const MAX_SKIP_PAGES = 5;
 const RECORD_KEY = /^[a-zA-Z0-9!\-_.'()]{1,256}$/;
 const PRINTABLE = /^[\x20-\x7e]{1,200}$/;
 
@@ -391,20 +393,24 @@ export class KvRecordsInterceptor implements ShimInterceptor {
       return invalid('prefix is not a valid record key prefix');
     const prefix = this.prefix();
     return this.guard(async () => {
-      const page = await store.listPage(prefix + userPrefix, {
-        limit: lim,
-        ...(start ? { startAfter: prefix + start } : {}),
-      });
       const items: { key: string; size: number }[] = [];
-      for (const it of page.items) {
-        if (!it.key.startsWith(prefix)) continue;
-        const k = it.key.slice(prefix.length);
-        if (RECORD_KEY.test(k)) items.push({ key: k, size: it.size });
-      }
-      // continue after the last key the bucket listed, not the last one kept
-      // (the last one the client accepts as a start key: a stray object like `x/` cannot be one)
+      let after = start ? prefix + start : undefined;
       let next: string | null = null;
-      if (page.truncated)
+      // a truncated page that holds no key the client may send back is skipped inside the shim (the raw last key is
+      // a start key for the bucket), so the listing never claims to be complete while records remain
+      for (let extra = 0; ; extra++) {
+        const page = await store.listPage(prefix + userPrefix, {
+          limit: lim,
+          ...(after !== undefined ? { startAfter: after } : {}),
+        });
+        for (const it of page.items) {
+          if (!it.key.startsWith(prefix)) continue;
+          const k = it.key.slice(prefix.length);
+          if (RECORD_KEY.test(k)) items.push({ key: k, size: it.size });
+        }
+        if (!page.truncated) break;
+        // continue after the last key the bucket listed, not the last one kept
+        // (the last one the client accepts as a start key: a stray object like `x/` cannot be one)
         for (let i = page.items.length - 1; i >= 0; i--) {
           const k = page.items[i]!.key;
           if (!k.startsWith(prefix)) continue;
@@ -413,6 +419,12 @@ export class KvRecordsInterceptor implements ShimInterceptor {
             break;
           }
         }
+        if (next !== null) break;
+        const last = page.items[page.items.length - 1];
+        if (!last) break;
+        if (extra >= MAX_SKIP_PAGES) return unavailable(5, 'the listing could not be completed right now');
+        after = last.key;
+      }
       return new Response(
         JSON.stringify({
           data: {

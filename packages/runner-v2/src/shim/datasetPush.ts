@@ -30,6 +30,7 @@ import { MAX_ITEMS, classifyUploadError } from '@crawlee-cloud/runner-protocol';
 import { encodeSegments, type EncodeLimits } from '../segments/format.js';
 import type { UploadOutcome } from '../segments/uploader.js';
 import { bodyDecoder, limit } from './forward.js';
+import { onSocketClose } from './socketClose.js';
 import { errorBody, type ShimInterceptor, type ShimRequest } from './server.js';
 
 /** The decoded body limit of one push. */
@@ -613,9 +614,10 @@ export function dropBody(req: IncomingMessage): void {
   if (req.complete || req.destroyed) return;
   let dropped = 0;
   const sock = req.socket;
+  let offSock = () => {};
   const stop = () => {
     clearTimeout(t);
-    sock.off('close', stop);
+    offSock();
   };
   const cut = () => {
     stop();
@@ -630,7 +632,7 @@ export function dropBody(req: IncomingMessage): void {
   // a keep-alive socket outlives the request: nothing of this drain stays on it
   req.once('end', stop);
   req.once('close', stop);
-  sock.once('close', stop);
+  offSock = onSocketClose(sock, stop);
   req.resume();
 }
 

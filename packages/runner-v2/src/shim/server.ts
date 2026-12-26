@@ -15,6 +15,7 @@ import net from 'node:net';
 import type { Duplex, Readable } from 'node:stream';
 import https from 'node:https';
 import { forward } from './forward.js';
+import { onSocketClose } from './socketClose.js';
 
 /** What an interceptor sees of a request that passed the checks. */
 export interface ShimRequest {
@@ -277,12 +278,13 @@ export async function sendResponse(res: http.ServerResponse, r: Response): Promi
     // the request's own connection: `res.socket` is null while the response is queued behind an unfinished one
     const sock = res.req.socket;
     let ran = false;
+    let offSock = () => {};
     const once = () => {
       if (ran) return;
       ran = true;
       res.off('finish', once);
       res.off('close', once);
-      sock.off('close', once);
+      offSock();
       try {
         done();
       } catch {
@@ -295,7 +297,7 @@ export async function sendResponse(res: http.ServerResponse, r: Response): Promi
     else {
       res.once('finish', once);
       res.once('close', once);
-      sock.once('close', once);
+      offSock = onSocketClose(sock, once);
     }
   }
   await write(res, r);

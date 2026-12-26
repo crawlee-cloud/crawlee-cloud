@@ -1,5 +1,6 @@
 /** The shim serves a private run's default-store records and key listing from the bucket. */
 import { Agent, createServer, request, type IncomingMessage, type Server } from 'node:http';
+import { EventEmitter } from 'node:events';
 import { connect, type AddressInfo } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import { ApifyClient } from 'apify-client';
@@ -795,6 +796,40 @@ describe('records of the default store', () => {
     expect(seen).toEqual(['a', 'b', 'y']);
   });
 
+  it('keeps listing past a truncated page of stray keys only', async () => {
+    const r = await rig();
+    await r.bucket.put(`${PREFIX}a`, Buffer.from('x'), 'text/plain');
+    await r.bucket.put(`${PREFIX}b`, Buffer.from('x'), 'text/plain');
+    r.s3.objects.set(`${PREFIX}x/`, Buffer.from('x'));
+    r.s3.objects.set(`${PREFIX}y`, Buffer.from('x'));
+    const base = `/v2/key-value-stores/${KVS}/keys`;
+    const seen: string[] = [];
+    let start = '';
+    for (let i = 0; i < 10; i++) {
+      const res = await raw(
+        r,
+        'GET',
+        `${base}?limit=1${start ? `&exclusiveStartKey=${encodeURIComponent(start)}` : ''}`
+      );
+      expect(res.status).toBe(200);
+      const j = await res.json();
+      seen.push(...j.data.items.map((x: any) => x.key));
+      if (!j.data.nextExclusiveStartKey) break;
+      start = j.data.nextExclusiveStartKey;
+    }
+    expect(seen).toEqual(['a', 'b', 'y']);
+  });
+
+  it('answers 503, not a short listing, past a run of stray keys longer than the bound', async () => {
+    const r = await rig();
+    await r.bucket.put(`${PREFIX}a`, Buffer.from('x'), 'text/plain');
+    for (let i = 0; i < 12; i++) r.s3.objects.set(`${PREFIX}s${String(i).padStart(2, '0')}/`, Buffer.from('x'));
+    r.s3.objects.set(`${PREFIX}z`, Buffer.from('x'));
+    const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/keys?limit=1&exclusiveStartKey=a`);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBeTruthy();
+  });
+
   it('answers 503 past the in-flight write cap', async () => {
     const r = await rig({ testing: { maxWrites: 0 } });
     const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/H`, { body: 'x' });
@@ -878,5 +913,93 @@ describe('the body drain on a keep-alive connection', () => {
     expect(counts).toHaveLength(20);
     expect(counts[19] - counts[0]).toBeLessThanOrEqual(1);
     expect(Math.max(...counts)).toBeLessThanOrEqual(counts[0] + 1);
+  });
+});
+
+describe('pipelined requests share one close listener per socket', () => {
+  async function pipelined(path: string, n: number) {
+    const up = createServer(() => {});
+    await new Promise<void>((r) => up.listen(0, '127.0.0.1', r));
+    cleanup.push(async () => {
+      up.closeAllConnections();
+      await new Promise((r) => up.close(r));
+    });
+    const store = {
+      put: async () => {},
+      delete: async () => {},
+      head: async () => ({ size: 5 }),
+      getObject: async () => ({ body: Buffer.alloc(5, 1), contentType: 'text/plain' }),
+      listPage: async () => ({ items: [], truncated: false }),
+    };
+    const kv = new KvRecordsInterceptor({
+      storeId: KVS,
+      runId: 'run1',
+      workspaceId: WS,
+      token: TOKEN,
+      store,
+    });
+    const shim = new ApiShim({
+      host: '127.0.0.1',
+      upstream: `http://127.0.0.1:${(up.address() as AddressInfo).port}`,
+      interceptors: [kv],
+    });
+    const a = await shim.start();
+    shim.allowSubnet('127.0.0.0/8', []);
+    cleanup.push(() => shim.close());
+    const warnings: string[] = [];
+    const onWarn = (w: Error) => warnings.push(w.name);
+    process.on('warning', onWarn);
+    cleanup.push(() => void process.off('warning', onWarn));
+    const g = (p: string) =>
+      `GET ${p} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${TOKEN}\r\n\r\n`;
+    const s = connect(a.port, '127.0.0.1');
+    s.on('error', () => {});
+    cleanup.push(() => void s.destroy());
+    await new Promise((o) => s.once('connect', o));
+    s.pause();
+    s.write(g('/v2/actor-runs/run1?waitForFinish=60') + g(path).repeat(n));
+    await new Promise((o) => setTimeout(o, 400));
+    const counts = [...(shim as any).sockets].map((x: any) => x.listenerCount('close') as number);
+    await new Promise((o) => setTimeout(o, 50));
+    return { warnings, counts };
+  }
+
+  it('8 queued record reads add no MaxListenersExceededWarning and at most one listener', async () => {
+    const base = await pipelined('/v2/key-value-stores/kvs1/records/K', 0);
+    const many = await pipelined('/v2/key-value-stores/kvs1/records/K', 8);
+    expect(many.warnings).not.toContain('MaxListenersExceededWarning');
+    expect(Math.max(...many.counts) - Math.max(...base.counts)).toBeLessThanOrEqual(1);
+  });
+
+  it('30 queued record reads and 30 queued key listings stay under the limit', async () => {
+    for (const p of ['/v2/key-value-stores/kvs1/records/K', '/v2/key-value-stores/kvs1/keys']) {
+      const r = await pipelined(p, 30);
+      expect(r.warnings).not.toContain('MaxListenersExceededWarning');
+      expect(Math.max(...r.counts)).toBeLessThanOrEqual(10);
+    }
+  });
+
+  it('dropBody on 30 requests of one socket leaves one close listener and no warning', async () => {
+    const sock = new EventEmitter() as EventEmitter & { destroy(): void; destroyed: boolean };
+    sock.destroy = () => void sock.emit('close');
+    sock.destroyed = false;
+    const warnings: string[] = [];
+    const onWarn = (w: Error) => warnings.push(w.name);
+    process.on('warning', onWarn);
+    cleanup.push(() => void process.off('warning', onWarn));
+    const reqs = Array.from({ length: 30 }, () => {
+      const q = new EventEmitter() as any;
+      q.complete = false;
+      q.destroyed = false;
+      q.socket = sock;
+      q.resume = () => q;
+      return q;
+    });
+    for (const q of reqs) dropBody(q);
+    await new Promise((o) => setTimeout(o, 20));
+    expect(sock.listenerCount('close')).toBe(1);
+    expect(warnings).not.toContain('MaxListenersExceededWarning');
+    for (const q of reqs) q.emit('end');
+    expect(sock.listenerCount('close')).toBe(0);
   });
 });

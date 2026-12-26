@@ -617,6 +617,12 @@ describe('bucket client: content type and paged listing', () => {
     expect(seen[0].url).toContain('prefix=p%2F');
   });
 
+  it('listPage takes a start key that ends in a slash, as a listed `x/` object does', async () => {
+    handler = (_r, res) => res.writeHead(200).end('<ListBucketResult></ListBucketResult>');
+    await make().listPage('p/', { startAfter: 'p/x/' });
+    expect(seen[0].url).toContain('start-after=p%2Fx%2F');
+  });
+
   it('listPage clamps the page size to 1..1000', async () => {
     handler = (_r, res) => res.writeHead(200).end('<ListBucketResult></ListBucketResult>');
     await make().listPage('p/', { limit: 5000 });
