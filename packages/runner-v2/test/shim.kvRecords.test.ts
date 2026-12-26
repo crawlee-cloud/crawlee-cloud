@@ -258,6 +258,45 @@ describe('records of the default store', () => {
     expect(p3.count).toBe(1);
   });
 
+  it('listKeys honours prefix, with pagination inside it', async () => {
+    const r = await rig();
+    const kv = r.client.keyValueStore(KVS);
+    for (const k of ['img-1', 'img-2', 'img-3', 'doc-1', 'zeta'])
+      await kv.setRecord({ key: k, value: k, contentType: 'text/plain' });
+    const all = await kv.listKeys({ prefix: 'img-' });
+    expect(all.items.map((i) => i.key)).toEqual(['img-1', 'img-2', 'img-3']);
+    const p1 = await kv.listKeys({ prefix: 'img-', limit: 2 });
+    expect(p1.items.map((i) => i.key)).toEqual(['img-1', 'img-2']);
+    expect(p1.isTruncated).toBe(true);
+    const p2 = await kv.listKeys({ prefix: 'img-', exclusiveStartKey: p1.nextExclusiveStartKey });
+    expect(p2.items.map((i) => i.key)).toEqual(['img-3']);
+    expect(p2.isTruncated).toBe(false);
+    expect((await kv.listKeys({ prefix: 'nothing' })).items).toEqual([]);
+    expect((await kv.listKeys({ prefix: '' })).count).toBe(5);
+  });
+
+  it('refuses a prefix outside the record key charset with 400', async () => {
+    const r = await rig();
+    for (const q of ['prefix=a%2Fb', 'prefix=a%20b', 'prefix=..%2F', `prefix=${'a'.repeat(257)}`]) {
+      const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/keys?${q}`);
+      expect([q.slice(0, 20), res.status]).toEqual([q.slice(0, 20), 400]);
+    }
+    expect(r.s3.seen).toHaveLength(0);
+  });
+
+  it('continues after the last raw listed key when the page ends in a key failing the rule', async () => {
+    const r = await rig();
+    for (const k of ['a', 'b']) r.s3.objects.set(`${PREFIX}${k}`, Buffer.from(k));
+    // keys that no record route can serve (outside the charset), sorted after the good ones
+    r.s3.objects.set(`${PREFIX}c b`, Buffer.from('x'));
+    r.s3.objects.set(`${PREFIX}c c`, Buffer.from('x'));
+    const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/keys?limit=3`);
+    const d = ((await res.json()) as { data: Record<string, unknown> }).data;
+    expect((d.items as { key: string }[]).map((i) => i.key)).toEqual(['a', 'b']);
+    expect(d.isTruncated).toBe(true);
+    expect(d.nextExclusiveStartKey).toBe('c b');
+  });
+
   it('refuses a bad limit or exclusiveStartKey with 400', async () => {
     const r = await rig();
     for (const q of ['limit=0', 'limit=abc', 'exclusiveStartKey=a%2Fb']) {

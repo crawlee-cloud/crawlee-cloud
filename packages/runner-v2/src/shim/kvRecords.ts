@@ -357,9 +357,12 @@ export class KvRecordsInterceptor implements ShimInterceptor {
     const start = params.get('exclusiveStartKey');
     if (start !== null && start !== '' && !RECORD_KEY.test(start))
       return invalid('exclusiveStartKey is not a valid record key');
+    const userPrefix = params.get('prefix') ?? '';
+    if (userPrefix !== '' && !RECORD_KEY.test(userPrefix))
+      return invalid('prefix is not a valid record key prefix');
     const prefix = this.prefix();
     return this.guard(async () => {
-      const page = await store.listPage(prefix, {
+      const page = await store.listPage(prefix + userPrefix, {
         limit: lim,
         ...(start ? { startAfter: prefix + start } : {}),
       });
@@ -369,7 +372,12 @@ export class KvRecordsInterceptor implements ShimInterceptor {
         const k = it.key.slice(prefix.length);
         if (RECORD_KEY.test(k)) items.push({ key: k, size: it.size });
       }
-      const next = page.truncated && items.length > 0 ? items[items.length - 1]!.key : null;
+      // continue after the last key the bucket listed, not the last one kept
+      const lastRaw = page.items.length > 0 ? page.items[page.items.length - 1]!.key : null;
+      const next =
+        page.truncated && lastRaw !== null && lastRaw.startsWith(prefix)
+          ? lastRaw.slice(prefix.length)
+          : null;
       return new Response(
         JSON.stringify({
           data: {
