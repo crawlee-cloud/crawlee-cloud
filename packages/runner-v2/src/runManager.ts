@@ -113,7 +113,11 @@ export const LABEL_INPUT_KEY = 'crawlee-cloud.input-key';
 export const LABEL_SEGMENTS = 'crawlee-cloud.segments';
 /** The run's default dataset id, when it is in segment mode. */
 export const LABEL_DATASET = 'crawlee-cloud.dataset';
+/** The run's storage mode (`host`, `linked` or `private`): decided at the offer, kept for the epoch and across a restart. */
+export const LABEL_STORAGE = 'crawlee-cloud.storage';
 const SEGMENT_ID = /^[A-Za-z0-9]{1,64}$/;
+/** How long a linked or private offer waits for the first bucket self-test before it is judged. */
+const FIRST_SELF_TEST_WAIT_MS = 15_000;
 
 /** The API's frame limit is 80 KB: stay clear of it, and of the 64 KB batch limit. */
 const MAX_FRAME_BYTES = 60_000;
@@ -200,7 +204,11 @@ interface Run {
   segmentFiles: boolean;
   /** The dataset label of such a container (carried to its next one, also when this process cannot use it). */
   segmentDataset: string;
+  /** The storage mode of the offer (a container with no label is `host`). */
+  storage: StorageMode;
 }
+
+type StorageMode = 'host' | 'linked' | 'private';
 
 interface SegmentMode {
   datasetId: string;
@@ -253,7 +261,15 @@ export class RunManager {
       /** Makes the API shim (tests bind it elsewhere). */
       apiShim?: ShimFactory;
       /** Whether the last bucket self-test passed. Absent: no test has passed, so bucket offers are declined. */
-      bucket?: { ok: () => boolean };
+      bucket?: {
+        ok: () => boolean;
+        /** True until the first self-test has finished (and there is a bucket to test). */
+        pending?: () => boolean;
+        /** Resolves when the first result is in or after `ms`. */
+        settled?: (ms: number) => Promise<void>;
+        /** Tests again now: for a permanent bucket error met on a run's write path. */
+        retest?: () => Promise<unknown>;
+      };
       /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
       inContainer?: () => boolean;
       /** @internal Tests only: the uploader's own knobs (never from config or a frame). */
@@ -372,11 +388,18 @@ export class RunManager {
     if (mode === null || mode === 'host') return null;
     const listed = this.link.canSend?.('segment_upload') ?? false;
     if (mode === 'private') {
+      const dataset = spec.env.APIFY_DEFAULT_DATASET_ID;
+      const other = spec.env.ACTOR_DEFAULT_DATASET_ID;
+      // a private run's dataset pushes may only ever go to the bucket, so segment mode must be certain
       const segments =
         this.cfg.apiShim &&
         Boolean(spec.env.APIFY_TOKEN) &&
         spec.container.networkMode !== 'none' &&
-        listed;
+        listed &&
+        dataset !== undefined &&
+        SEGMENT_ID.test(dataset) &&
+        SEGMENT_ID.test(spec.runId) &&
+        (other === undefined || other === dataset);
       if (!segments) return 'storage_unsupported';
     }
     // linked without the feature: pushes take the API path, no bucket needed
@@ -389,7 +412,7 @@ export class RunManager {
   // ── messages from the API ──
 
   /** `m` is a raw frame; anything but a well-formed offer is declined or dropped. */
-  onOffer(m: Record<string, unknown>): void {
+  onOffer(m: Record<string, unknown>, waited = false): void {
     const parsed = parseServerMessage(m);
     if (!parsed.ok || parsed.message.type !== 'offer') {
       if (typeof m.runId === 'string' && typeof m.epoch === 'number')
@@ -433,9 +456,6 @@ export class RunManager {
       (this.deps.now ?? Date.now)()
     );
     if (bad) return decline(bad);
-    const storage = this.storageDecline(spec);
-    if (storage) return decline(storage);
-
     // shape and hard refusals. The runner's own pattern list (below) is what limits the image; `checkJobSpec` is
     // given the spec's own repository, so it only checks that the image is pinned
     const repo = pinnedRepository(spec.container.image);
@@ -476,6 +496,17 @@ export class RunManager {
       this.reportPull(runId, epoch, spec.image.ref, null, 'refused', REFUSED_DETAIL);
       return decline('image_not_allowed', 'a pulled image must name its registry host');
     }
+
+    // after the image checks, so a refused image keeps its own reason
+    const storage = this.storageDecline(spec);
+    if (storage === 'bucket_unhealthy' && !waited && this.deps.bucket?.pending?.()) {
+      // no self-test has finished yet (just started): give it a bounded time before judging
+      void (this.deps.bucket.settled?.(FIRST_SELF_TEST_WAIT_MS) ?? Promise.resolve()).then(() => {
+        if (!this.disposed) this.onOffer(m, true);
+      });
+      return;
+    }
+    if (storage) return decline(storage);
 
     const cap = this.free();
     if (cap.slots < 1) return decline('no_slot');
@@ -520,6 +551,7 @@ export class RunManager {
       segments: null,
       segmentFiles: false,
       segmentDataset: '',
+      storage: parseStorageMode(spec.storageMode) ?? 'host',
     };
     this.runs.set(runId, run);
     this.ensureWatchdog();
@@ -717,6 +749,7 @@ export class RunManager {
         segments: null,
         segmentFiles: c.labels[LABEL_SEGMENTS] === '1',
         segmentDataset: c.labels[LABEL_DATASET] ?? '',
+        storage: parseStorageMode(c.labels[LABEL_STORAGE]) ?? 'host',
       };
       this.runs.set(runId, run);
       this.ensureWatchdog();
@@ -1416,6 +1449,11 @@ export class RunManager {
       (this.deps.now ?? Date.now)()
     );
     if (bad) return refuse(bad);
+    // the storage mode is fixed for the epoch (the bucket gating was decided at the offer), and a private run is only
+    // safe while its shim holds the interceptor that keeps its pushes off the API
+    if ((parseStorageMode(spec.storageMode) ?? 'host') !== run.storage)
+      return refuse('spec_storage_changed');
+    if (run.storage === 'private' && !run.shim) return refuse('spec_storage_changed');
     const repo = pinnedRepository(spec.container.image);
     if (!repo) return refuse('image_not_pinned');
     const check = checkJobSpec(spec.container, [repo], {
@@ -1744,6 +1782,7 @@ export class RunManager {
     return {
       [LABEL_SEGMENTS]: run.segmentFiles ? '1' : '0',
       [LABEL_DATASET]: run.segments?.datasetId ?? run.segmentDataset,
+      [LABEL_STORAGE]: run.storage,
     };
   }
 
@@ -1784,6 +1823,7 @@ export class RunManager {
       datasetId,
       runId: run.runId,
       token,
+      ...(run.storage === 'private' ? { blockOthers: true } : {}),
       uploader: tracked,
       canSend: () => this.link.connected() && (this.link.canSend?.('segment_upload') ?? false),
       onLeaseLost: () => {
@@ -1814,6 +1854,13 @@ export class RunManager {
     token: string | undefined
   ): Promise<ShimInterceptor[]> {
     const dataset = spec.env.APIFY_DEFAULT_DATASET_ID;
+    // a private run never falls back to the API: every dataset push of it answers 503 instead
+    const priv = run.storage === 'private';
+    const fallback = (why: string): ShimInterceptor[] => {
+      if (!priv) return [];
+      this.log(`run ${run.runId}: ${why}; its dataset pushes are refused (private storage)`);
+      return [this.blocker(run, dataset ?? '', token ?? '')];
+    };
     if (
       !token ||
       !this.cfg.apiShim ||
@@ -1822,14 +1869,28 @@ export class RunManager {
       !SEGMENT_ID.test(dataset) ||
       !SEGMENT_ID.test(run.runId)
     )
-      return [];
+      return fallback('the dataset cannot be stored as segments now');
     try {
       await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).write(dataset);
     } catch {
+      if (priv) return fallback('could not record the dataset mode');
       this.log(`run ${run.runId}: could not record the dataset mode; its pushes go to the API`);
       return [];
     }
     return [this.makeSegments(run, dataset, token)];
+  }
+
+  /** An interceptor that answers every dataset push of the run 503 (and, for a private run, every other one too). */
+  private blocker(run: Run, dataset: string, token: string): ShimInterceptor {
+    return new DatasetPushInterceptor({
+      datasetId: SEGMENT_ID.test(dataset) ? dataset : 'none',
+      runId: run.runId,
+      token,
+      blockAll: true,
+      ...(run.storage === 'private' ? { blockOthers: true } : {}),
+      uploader: { upload: () => Promise.resolve({ ok: false, code: 'closed' }) },
+      canSend: () => false,
+    });
   }
 
   /**
@@ -1837,8 +1898,13 @@ export class RunManager {
    * mode record it wrote agrees. A label with no matching record is never forwarded: that run's pushes answer 503.
    */
   private async restoredSegments(run: Run, c: ContainerInfo): Promise<ShimInterceptor[]> {
-    if (c.labels[LABEL_SEGMENTS] !== '1') return [];
     const dataset = c.labels[LABEL_DATASET];
+    if (c.labels[LABEL_SEGMENTS] !== '1') {
+      // a private run was never forwarded: without segment mode its pushes were blocked, and still are
+      return run.storage === 'private'
+        ? [this.blocker(run, c.env?.APIFY_DEFAULT_DATASET_ID || dataset || '', c.env?.APIFY_TOKEN ?? '')]
+        : [];
+    }
     const token = c.env?.APIFY_TOKEN;
     if (token) {
       const mode = await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).read();
@@ -1854,17 +1920,8 @@ export class RunManager {
       `run ${run.runId}: the container says its dataset goes to the host, but the runner has no matching record; its dataset pushes are refused`
     );
     const own = c.env?.APIFY_DEFAULT_DATASET_ID || dataset;
-    if (!own) return [];
-    return [
-      new DatasetPushInterceptor({
-        datasetId: own,
-        runId: run.runId,
-        token: token ?? '',
-        blockAll: true,
-        uploader: { upload: () => Promise.resolve({ ok: false, code: 'closed' }) },
-        canSend: () => false,
-      }),
-    ];
+    if (!own && run.storage !== 'private') return [];
+    return [this.blocker(run, own ?? '', token ?? '')];
   }
 
   /** Declines a run that already reserved a slot, before the accept. */

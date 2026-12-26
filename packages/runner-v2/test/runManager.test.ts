@@ -251,6 +251,7 @@ describe('RunManager: a run', () => {
       'crawlee-cloud.memory-mb': '512',
       'crawlee-cloud.segments': '0',
       'crawlee-cloud.dataset': '',
+      'crawlee-cloud.storage': 'host',
     });
     expect(c.req.env).toEqual({ APIFY_TOKEN: 'tok' });
     expect(rm.capacity()).toEqual({ slots: 2, memoryMb: 1024 }); // total, not free
@@ -2893,7 +2894,12 @@ describe('RunManager: bucket storage modes', () => {
     expect(rm.leases()).toEqual([]);
     expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
   };
-  const mode = (m: string, over: Partial<JobSpec> = {}) => spec({ storageMode: m, ...over });
+  const mode = (m: string, over: Partial<JobSpec> = {}) =>
+    spec({
+      storageMode: m,
+      env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1' },
+      ...over,
+    });
 
   it('a private offer on a runner with no bucket is declined no_bucket and nothing is reserved', () => {
     const rm = rig({ env: {} });

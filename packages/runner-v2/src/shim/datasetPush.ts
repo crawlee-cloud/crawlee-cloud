@@ -84,6 +84,11 @@ export interface DatasetPushOptions {
   token: string;
   /** A blocked run: every push path answers 503 whatever the token, nothing is uploaded or forwarded. */
   blockAll?: boolean;
+  /**
+   * A private run: a dataset-items push this interceptor does not take over (another dataset or run, a named dataset,
+   * another or no token) answers 503 instead of being forwarded to the API.
+   */
+  blockOthers?: boolean;
   /** The run's uploader. */
   uploader: { upload(segment: ReturnType<typeof encodeSegments>[number]): Promise<UploadOutcome> };
   /** Whether the host connection can send a segment now (connected, feature listed). */
@@ -199,6 +204,9 @@ const TRY_AGAIN = new Set([
 /** The "last run" forms of the push route: they name no run, so the host decides what they mean. */
 const DATASET_PUSH_PATH = /^\/v2\/datasets\/([^/]+)\/items$/;
 const LAST_RUN_PATH = /^\/v2\/(?:acts|actor-tasks)\/[^/]+\/runs\/last\/dataset\/items$/;
+/** Any route that pushes dataset items (a private run may use none the interceptor does not take over). */
+const ANY_PUSH_PATH =
+  /^\/v2\/(?:datasets\/[^/]+\/items|actor-runs\/[^/]+\/dataset\/items|(?:acts|actor-tasks)\/[^/]+\/runs\/[^/]+\/dataset\/items)$/;
 
 const digest = (v: string) => createHash('sha256').update(v).digest();
 
@@ -292,13 +300,25 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     const decoded = unescapeUnreserved(path);
     const own = decoded === this.want || decoded === this.wantRun || this.namedOwn(decoded);
     const last = LAST_RUN_PATH.test(decoded);
-    if (!own && !last) return undefined;
+    if (!own && !last) {
+      if (this.o.blockOthers && ANY_PUSH_PATH.test(decoded)) {
+        this.drop(req.body as IncomingMessage);
+        return stopping();
+      }
+      return undefined;
+    }
     const raw = req.body as IncomingMessage;
     if (this.o.blockAll) {
       this.drop(raw);
       return stopping();
     }
-    if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) return undefined;
+    if (!this.ownRequest(req, q < 0 ? '' : req.url.slice(q + 1))) {
+      if (this.o.blockOthers) {
+        this.drop(raw);
+        return stopping();
+      }
+      return undefined;
+    }
     if (last) {
       this.drop(raw);
       return unavailable(
