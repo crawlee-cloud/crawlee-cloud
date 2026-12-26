@@ -83,6 +83,8 @@ export interface UploaderDeps {
   runId: string;
   epoch: number;
   datasetId: string;
+  /** The runner's workspace: the first part of every key the host may grant. */
+  workspaceId: string;
   store: SeqStore;
   /** Queue the frame on the connection; false when it could not be sent. */
   send(frame: Record<string, unknown>): boolean;
@@ -478,6 +480,11 @@ export class SegmentUploader {
     d.store.settle();
     h.granted();
     const grant = a.grant;
+    // a host decides where a segment goes, but only inside this run's own prefix: nothing is written anywhere else
+    if (
+      grant.key !== `${d.workspaceId}/datasets/${d.datasetId}/${d.runId}/${d.epoch}/${seq}.jsonl.gz`
+    )
+      throw new Permanent('invalid_grant');
     const receivedAt = d.now();
     // The frame carries no issue time and the host's clock may be skewed. The host's lifetime counts from when it
     // answered, which is not later than receipt and not earlier than the request, so it is counted from the request.

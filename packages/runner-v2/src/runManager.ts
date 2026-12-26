@@ -1839,6 +1839,7 @@ export class RunManager {
       runId: run.runId,
       epoch: run.epoch,
       datasetId,
+      workspaceId: this.id.workspaceId,
       store: new SeqStore(this.cfg.dataDir, run.runId, run.epoch),
       send: (f) => {
         if (!this.link.connected()) return false;

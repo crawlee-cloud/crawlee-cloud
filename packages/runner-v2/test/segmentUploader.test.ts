@@ -103,6 +103,7 @@ async function rig(
     runId: o.runId ?? 'run1',
     epoch: 1,
     datasetId: 'ds1',
+    workspaceId: 'ws1',
     store,
     allowLoopbackHttp: true,
     send: (f) => {
@@ -1037,6 +1038,46 @@ describe('fix round 2', () => {
       protoCap.v = 0;
     }
   });
+});
+
+describe('the granted key must be this run own layout', () => {
+  const bad: Array<[string, (g: { seq: number }) => string]> = [
+    ['another workspace', (g) => `ws2/datasets/ds1/run1/1/${g.seq}.jsonl.gz`],
+    ['another dataset', (g) => `ws1/datasets/ds2/run1/1/${g.seq}.jsonl.gz`],
+    ['another run id', (g) => `ws1/datasets/ds1/run2/1/${g.seq}.jsonl.gz`],
+    ['the wrong epoch', (g) => `ws1/datasets/ds1/run1/2/${g.seq}.jsonl.gz`],
+    ['seq + 1', (g) => `ws1/datasets/ds1/run1/1/${g.seq + 1}.jsonl.gz`],
+    ['an older seq', (g) => `ws1/datasets/ds1/run1/1/${g.seq - 1}.jsonl.gz`],
+    ['no .jsonl.gz suffix', (g) => `ws1/datasets/ds1/run1/1/${g.seq}`],
+    ['an extra trailing segment', (g) => `ws1/datasets/ds1/run1/1/${g.seq}.jsonl.gz/x`],
+    [
+      'the self-test prefix',
+      () => 'ws1/runners/rn1/self-test/0b9f1c1e-2c1d-4c7e-9a43-6a1d2f3e4b5c',
+    ],
+  ];
+  for (const target of ['bucket', 'grant URL'] as const) {
+    it.each(bad)(`${target}: %s is refused before any write, nothing reported`, async (_n, mk) => {
+      const calls: string[] = [];
+      const deps =
+        target === 'bucket'
+          ? {
+              bucket: {
+                put: (k: string) => {
+                  calls.push(k);
+                  return Promise.resolve();
+                },
+              },
+            }
+          : {};
+      const r = await rig({ deps });
+      r.host.grantKey = mk;
+      expect(await r.up.upload(r.seg)).toEqual({ ok: false, code: 'invalid_grant' });
+      expect(calls).toEqual([]);
+      expect(r.puts).toEqual([]);
+      expect(r.host.hits).toEqual([]);
+      expect(seqsOf(r, 'segment_report')).toHaveLength(0);
+    });
+  }
 });
 
 describe('bucket target (linked and private runs)', () => {

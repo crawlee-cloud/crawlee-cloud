@@ -260,9 +260,7 @@ describe('bucket client: ambient credentials', () => {
       expect(() => new BucketClient(cfg({ credentials: new BucketCredentials('', '') }))).toThrow(
         /credentials/
       );
-      expect(
-        () => new BucketClient(cfg({ credentials: undefined }))
-      ).toThrow(/credentials/);
+      expect(() => new BucketClient(cfg({ credentials: undefined }))).toThrow(/credentials/);
     } finally {
       process.env = saved;
     }

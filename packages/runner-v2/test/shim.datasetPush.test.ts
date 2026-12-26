@@ -93,6 +93,7 @@ async function rig(
     runId: 'run1',
     epoch: 1,
     datasetId: DS,
+    workspaceId: host.workspaceId,
     store: new SeqStore('/data', 'run1', 1, memOps()),
     allowLoopbackHttp: true,
     send: (f) => {
