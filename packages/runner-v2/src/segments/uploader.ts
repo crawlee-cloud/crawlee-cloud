@@ -497,10 +497,7 @@ export class SegmentUploader {
             url: grant.url,
             headers: grant.headers,
             body: seg.bytes,
-            timeoutMs: Math.max(
-              1,
-              Math.min(d.putTimeoutMs ?? PUT_TIMEOUT_MS, deadline - d.now())
-            ),
+            timeoutMs: Math.max(1, Math.min(d.putTimeoutMs ?? PUT_TIMEOUT_MS, deadline - d.now())),
             signal: this.closeAc.signal,
           });
       this.checkOpen();

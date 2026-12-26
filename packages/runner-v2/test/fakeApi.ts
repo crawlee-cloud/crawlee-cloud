@@ -213,6 +213,8 @@ export interface FakeUploadHost {
   workspaceId: string;
   /** Whether the runner's own bucket holds this key (linked and private runs write there, not to the grant URL). */
   bucketHas?: (key: string) => boolean;
+  /** Grant this key instead of the usual one (a hostile or broken host). */
+  grantKey?: string;
   hits: FakePutHit[];
   received: Array<Record<string, unknown>>;
   grants: Map<number, FakeGrant>;
@@ -269,7 +271,9 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
         const runKey = String(f.runId);
         if (seq <= (host.perRunMarks ? (marks.get(runKey) ?? 0) : host.mark))
           return err('stale_seq');
-        const key = `${host.workspaceId}/datasets/${String(f.datasetId)}/${String(f.runId)}/${String(f.epoch)}/${seq}.jsonl.gz`;
+        const key =
+          host.grantKey ??
+          `${host.workspaceId}/datasets/${String(f.datasetId)}/${String(f.runId)}/${String(f.epoch)}/${seq}.jsonl.gz`;
         if (host.existingKeys.has(key)) return err('segment_exists');
         // a grant counts as open until its report window has closed (the URL's life plus ten minutes), not until the URL expires
         const open = [...host.grants.values()].filter(

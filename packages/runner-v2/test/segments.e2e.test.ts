@@ -107,6 +107,8 @@ interface Rig {
   fetches: Array<{ url: string; init: RequestInit }>;
   /** The status the preview PUT is answered with. */
   previewStatus: number;
+  /** How many times the run manager asked for the bucket to be tested again. */
+  retests: { n: number };
   /** Makes the next shims fail to start (a restore that throws). */
   shimFails?: boolean;
   /** Delay for the next `segment_reported` answers, in ms. */
@@ -165,6 +167,7 @@ async function rig(o: Opts = {}): Promise<Rig> {
     s3,
     fetches: [] as Array<{ url: string; init: RequestInit }>,
     previewStatus: 200,
+    retests: { n: 0 },
     reportDelay: { ms: 0 },
   } as unknown as Rig;
   const current: { rm: RunManager | null } = { rm: null };
@@ -211,7 +214,13 @@ async function rig(o: Opts = {}): Promise<Rig> {
       },
       {
         log: (m) => r.logs.push(m),
-        bucket: { ok: () => true, retest: () => Promise.resolve() },
+        bucket: {
+          ok: () => true,
+          retest: () => {
+            r.retests.n++;
+            return Promise.resolve();
+          },
+        },
         bucketClient,
         timing: {
           secondMs: 20,
@@ -1061,3 +1070,351 @@ describe('storage modes through the run manager', () => {
     }
   );
 });
+
+// ── 12d: segments written to the runner's own bucket, and the private dataset preview ──
+
+describe('bucket writes through the run manager', () => {
+  const post = async (r: Rig, body: string | Buffer, headers: Record<string, string> = {}) => {
+    const s = r.shims[r.shims.length - 1];
+    s.setAllowedClients(['127.0.0.1']);
+    const res = await fetch(`http://127.0.0.1:${s.address?.port}/v2/datasets/ds1/items`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer tok', ...headers },
+      body,
+    });
+    return { status: res.status, text: await res.text() };
+  };
+  const previewCalls = (r: Rig) => r.fetches.filter((f) => f.url.includes('/preview'));
+  const finishOk = async (r: Rig) => {
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().includes('SUCCEEDED'));
+  };
+  const priv = () => spec({ storageMode: 'private' });
+
+  it.each(['linked', 'private'] as const)(
+    '%s: two pushes land in the bucket at the granted keys, plain, and none reach the grant URL',
+    async (mode) => {
+      const r = await rig();
+      await r.start(spec({ storageMode: mode }));
+      const c = r.client();
+      await c.dataset('ds1').pushItems(item(1));
+      await c.dataset('ds1').pushItems(item(2));
+      await finishOk(r);
+      const grants = [...r.host.grants.values()];
+      expect(grants).toHaveLength(2);
+      expect(r.s3.puts().map((p) => p.key)).toEqual(grants.map((g) => g.key));
+      expect([...r.s3.objects.keys()].sort()).toEqual(grants.map((g) => g.key).sort());
+      for (const p of r.s3.puts()) {
+        expect(p.headers['content-encoding']).toBeUndefined();
+        expect(p.headers['content-type']).toBe('application/x-ndjson');
+        expect(Object.keys(p.headers).filter((h) => h.startsWith('x-amz-checksum'))).toEqual([]);
+        expect(p.headers['x-amz-sdk-checksum-algorithm']).toBeUndefined();
+      }
+      expect(r.host.hits).toEqual([]);
+      expect(reports(r)).toHaveLength(2);
+      const lastReport = r.events.lastIndexOf('send segment_report');
+      expect(r.events.indexOf('run_status SUCCEEDED')).toBeGreaterThan(lastReport);
+      expect(forwarded0(r)).toEqual([]);
+    }
+  );
+
+  it('private: one preview PUT before SUCCEEDED, with the items, the run token and the enrolled origin', async () => {
+    const r = await rig();
+    await r.start(priv());
+    await r
+      .client()
+      .dataset('ds1')
+      .pushItems([{ a: 1 }, { a: 2 }]);
+    await r
+      .client()
+      .dataset('ds1')
+      .pushItems([{ a: 3 }]);
+    await finishOk(r);
+    const calls = previewCalls(r);
+    expect(calls).toHaveLength(1);
+    const { url, init } = calls[0];
+    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/x\/datasets\/ds1\/preview$/);
+    expect(init.method).toBe('PUT');
+    expect(init.redirect).toBe('error');
+    const h = init.headers as Record<string, string>;
+    expect(h.authorization).toBe('Bearer tok');
+    expect(h['content-type']).toBe('application/json');
+    const body = String(init.body);
+    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(128 * 1024);
+    expect(JSON.parse(body)).toEqual({ items: [{ a: 1 }, { a: 2 }, { a: 3 }] });
+    // before the terminal status: the fetch was made while the run was still RUNNING
+    expect(r.events.filter((e) => e === 'run_status SUCCEEDED')).toHaveLength(1);
+  });
+
+  it('private: the preview is sent before the terminal status is reported', async () => {
+    const r = await rig();
+    const order: string[] = [];
+    await r.start(priv());
+    const origFetches = r.fetches;
+    const push = origFetches.push.bind(origFetches);
+    origFetches.push = (...a) => {
+      order.push(`preview(${r.statuses().at(-1)})`);
+      return push(...a);
+    };
+    await r.client().dataset('ds1').pushItems(item(1));
+    await finishOk(r);
+    expect(order).toEqual(['preview(RUNNING)']);
+  });
+
+  it('private: 150 small items give a preview of 100', async () => {
+    const r = await rig();
+    await r.start(priv());
+    await r
+      .client()
+      .dataset('ds1')
+      .pushItems(Array.from({ length: 150 }, (_, n) => ({ n })));
+    await finishOk(r);
+    const body = JSON.parse(String(previewCalls(r)[0].init.body)) as { items: unknown[] };
+    expect(body.items).toHaveLength(100);
+  });
+
+  it('private: three items of 60 KiB give a preview of 2, under 128 KiB', async () => {
+    const r = await rig();
+    await r.start(priv());
+    const big = (n: number) => ({ n, pad: 'x'.repeat(60 * 1024) });
+    await r
+      .client()
+      .dataset('ds1')
+      .pushItems([big(0), big(1), big(2)]);
+    await finishOk(r);
+    const raw = String(previewCalls(r)[0].init.body);
+    expect((JSON.parse(raw) as { items: unknown[] }).items).toHaveLength(2);
+    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(128 * 1024);
+  });
+
+  it('private: an item that does not fit ends the preview: later small items are not added', async () => {
+    const r = await rig();
+    await r.start(priv());
+    await r
+      .client()
+      .dataset('ds1')
+      .pushItems([{ n: 0, pad: 'x'.repeat(100 * 1024) }]);
+    await r
+      .client()
+      .dataset('ds1')
+      .pushItems([{ n: 1, pad: 'x'.repeat(100 * 1024) }]);
+    await r
+      .client()
+      .dataset('ds1')
+      .pushItems([{ n: 2 }]);
+    await finishOk(r);
+    const body = JSON.parse(String(previewCalls(r)[0].init.body)) as {
+      items: Array<{ n: number }>;
+    };
+    expect(body.items.map((i) => i.n)).toEqual([0]);
+  });
+
+  it('no dataset_preview feature: no preview call, the run still succeeds', async () => {
+    const r = await rig();
+    await r.start(priv());
+    r.link.preview = false;
+    await r.client().dataset('ds1').pushItems(item(1));
+    await finishOk(r);
+    expect(previewCalls(r)).toEqual([]);
+  });
+
+  it('a failing preview PUT (500) does not change the outcome and logs the status only', async () => {
+    const r = await rig();
+    r.previewStatus = 500;
+    await r.start(priv());
+    await r.client().dataset('ds1').pushItems(item(1));
+    await finishOk(r);
+    expect(previewCalls(r)).toHaveLength(1);
+    expect(r.statuses().at(-1)).toBe('SUCCEEDED');
+    const line = r.logs.find((l) => l.includes('preview'));
+    expect(line).toMatch(/HTTP 500/);
+    expect(r.logs.join('\n')).not.toContain('tok"');
+  });
+
+  it('a preview PUT that throws is logged without its error text and does not change the outcome', async () => {
+    const r = await rig();
+    await r.start(priv());
+    r.fetches.push = () => {
+      throw new Error('connect ECONNREFUSED http://secret.example Bearer tok');
+    };
+    await r.client().dataset('ds1').pushItems(item(1));
+    await finishOk(r);
+    expect(r.logs.join('\n')).not.toContain('secret.example');
+    expect(r.logs.join('\n')).not.toContain('Bearer');
+  });
+
+  it('a private run that pushed nothing sends no preview', async () => {
+    const r = await rig();
+    await r.start(priv());
+    await finishOk(r);
+    expect(previewCalls(r)).toEqual([]);
+  });
+
+  it.each(['linked', 'host'] as const)('a %s run sends no preview', async (mode) => {
+    const r = await rig();
+    await r.start(mode === 'host' ? spec() : spec({ storageMode: mode }));
+    await r.client().dataset('ds1').pushItems(item(1));
+    await finishOk(r);
+    expect(previewCalls(r)).toEqual([]);
+  });
+
+  it('the preview goes to the enrolled origin even when the spec names another API host', async () => {
+    const r = await rig();
+    await r.start(
+      spec({
+        storageMode: 'private',
+        env: {
+          APIFY_TOKEN: 'tok',
+          APIFY_DEFAULT_DATASET_ID: 'ds1',
+          APIFY_API_BASE_URL: 'http://evil.example:9',
+        },
+      })
+    );
+    await r.client().dataset('ds1').pushItems(item(1));
+    await finishOk(r);
+    const calls = previewCalls(r);
+    expect(calls).toHaveLength(1);
+    expect(new URL(calls[0].url).hostname).toBe('127.0.0.1');
+    expect(r.fetches.some((f) => f.url.includes('evil.example'))).toBe(false);
+  });
+
+  it('a preview is not sent for items that were never stored', async () => {
+    const r = await rig();
+    await r.start(priv());
+    r.s3.always = 403;
+    const res = await post(r, '[{"a":1}]');
+    expect(res.status).toBe(403);
+    r.s3.always = null;
+    r.docker.finish(r.docker.first, 0);
+    await until(() => r.statuses().length > 1 && r.statuses().at(-1) !== 'RUNNING');
+    expect(previewCalls(r)).toEqual([]);
+  });
+
+  it.each(['linked', 'private'] as const)(
+    '%s: a bucket 403 is permanent: the push gets 403 storage-refused (access_denied), nothing is reported, the bucket is retested',
+    async (mode) => {
+      const r = await rig();
+      await r.start(spec({ storageMode: mode }));
+      r.s3.always = 403;
+      const res = await post(r, '[{"a":1}]');
+      expect(res.status).toBe(403);
+      expect(res.text).toContain('storage-refused');
+      expect(res.text).toContain('access_denied');
+      expect(reports(r)).toHaveLength(0);
+      expect(r.host.hits).toEqual([]);
+      expect(r.retests.n).toBeGreaterThan(0);
+    }
+  );
+
+  it('a bucket that is down for a moment (503) is retried and reported', async () => {
+    const r = await rig();
+    await r.start(spec({ storageMode: 'linked' }));
+    r.s3.overrides.push(503, 503);
+    await r.client().dataset('ds1').pushItems(item(1));
+    expect(r.s3.puts().map((p) => p.status)).toEqual([503, 503, 200]);
+    expect(reports(r)).toHaveLength(1);
+    expect(r.host.hits).toEqual([]);
+  }, 20_000);
+
+  it('a push gzip-encoded by the Actor is stored with no content-encoding on the bucket PUT', async () => {
+    const r = await rig();
+    await r.start(priv());
+    const { gzipSync } = await import('node:zlib');
+    const res = await post(r, gzipSync(Buffer.from('[{"a":1}]')), { 'content-encoding': 'gzip' });
+    expect(res.status).toBe(201);
+    expect(r.s3.puts()).toHaveLength(1);
+    expect(r.s3.puts()[0].headers['content-encoding']).toBeUndefined();
+    expect(r.s3.puts()[0].headers['content-type']).toBe('application/x-ndjson');
+  });
+
+  it.each([
+    ['..', 'ws1/../x/1.jsonl.gz'],
+    ['.', 'ws1/./x/1.jsonl.gz'],
+    ['an empty segment', 'ws1//x/1.jsonl.gz'],
+    ['a leading slash', '/ws1/x/1.jsonl.gz'],
+    ['a control character', 'ws1/x/\u0001.jsonl.gz'],
+    ['a backslash', 'ws1\\x/1.jsonl.gz'],
+  ])(
+    'a granted key with %s is refused before any request: nothing written, nothing reported',
+    async (_n, key) => {
+      const r = await rig();
+      r.host.grantKey = key;
+      await r.start(priv());
+      const res = await post(r, '[{"a":1}]');
+      expect([403, 503]).toContain(res.status);
+      expect(r.s3.seen).toEqual([]);
+      expect(r.host.hits).toEqual([]);
+      expect(reports(r)).toHaveLength(0);
+    }
+  );
+
+  it('a restarted private container keeps the bucket target and never falls back to the grant URL', async () => {
+    const r = await rig();
+    await r.start(priv());
+    r.rm.dispose();
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    await r.client().dataset('ds1').pushItems(item(1));
+    await until(() => reports(r).length === 1);
+    expect(r.s3.puts()).toHaveLength(1);
+    expect(r.host.hits).toEqual([]);
+    expect(r.s3.puts()[0].key).toBe([...r.host.grants.values()][0].key);
+  });
+
+  it('a private run with no bucket client answers 503 and never uses the grant URL', async () => {
+    const r = await rig();
+    const rm = r.rm;
+    rm.dispose();
+    // a manager built without a bucket client
+    const bare = new RunManager(
+      loadConfig({
+        RUNNER_API_URL: 'http://127.0.0.1:9',
+        RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*',
+        RUNNER_MEMORY_MB: '1024',
+        RUNNER_SLOTS: '2',
+        RUNNER_DATA_DIR: r.dataDir,
+        RUNNER_API_SHIM: '1',
+        RUNNER_BUCKET_ENDPOINT: r.s3.endpoint,
+        RUNNER_BUCKET_NAME: 'my-bucket',
+        RUNNER_BUCKET_ACCESS_KEY_ID: 'fake-key-id',
+        RUNNER_BUCKET_SECRET_ACCESS_KEY: 'fake-secret-for-tests-only',
+      }),
+      id,
+      r.docker,
+      (m) => {
+        r.sent.push(m);
+      },
+      {
+        log: (m) => r.logs.push(m),
+        bucket: { ok: () => true },
+        timing: { secondMs: 20, logFlushMs: 10, ackTimeoutMs: 300 },
+        fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+        apiShim: (so: ShimOptions) => {
+          const s = new ApiShim({ ...so, host: '127.0.0.1' });
+          r.shims.push(s);
+          cleanup.push(() => s.close());
+          return s;
+        },
+        inContainer: () => false,
+      }
+    );
+    bare.setLink({
+      connected: () => true,
+      congested: () => false,
+      canSend: (f) => f === 'segment_upload',
+    });
+    r.rm = bare;
+    cleanup.push(async () => bare.dispose());
+    await r.start(priv());
+    const res = await post(r, '[{"a":1}]');
+    expect(res.status).toBe(503);
+    expect(uploads(r)).toHaveLength(0);
+    expect(r.host.hits).toEqual([]);
+  });
+});
+
+/** Dataset POSTs the fake API saw (forward mode): none is expected when segments carry the push. */
+function forwarded0(r: Rig): string[] {
+  return r.posts.filter((p) => p.includes('/datasets/') && p.includes('/items'));
+}
