@@ -7,6 +7,19 @@ import { open, mkdir, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { MAX_SEGMENT_SEQ } from '@crawlee-cloud/runner-protocol';
 
+const FILE_ID = /^[A-Za-z0-9]{1,64}$/;
+
+/**
+ * The run id and epoch go into a file name under the data dir: only a plain identifier and a non-negative integer
+ * may, so nothing can name a path outside it.
+ */
+export function assertFileId(runId: string, epoch: number): void {
+  if (typeof runId !== 'string' || !FILE_ID.test(runId))
+    throw new Error('the run id is not a plain identifier');
+  if (!Number.isSafeInteger(epoch) || epoch < 0)
+    throw new Error('the epoch is not a non-negative integer');
+}
+
 export interface SeqStoreOps {
   mkdir(dir: string): Promise<void>;
   readFile(file: string): Promise<string | null>;
@@ -76,6 +89,7 @@ export class SeqStore {
     private readonly ops: SeqStoreOps = nodeSeqOps,
     private readonly now: () => number = Date.now
   ) {
+    assertFileId(runId, epoch);
     this.file = path.join(dataDir, 'uploads', `${runId}-${epoch}.json`);
   }
 

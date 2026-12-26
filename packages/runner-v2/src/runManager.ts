@@ -1048,6 +1048,16 @@ export class RunManager {
         await this.docker.createVolume(v, this.labels(run));
         if (await gone()) return;
       }
+      // the storage mode is recorded before the container exists, whatever the shim does: a restarted runner takes a
+      // bucket mode back only with this record, and a run whose mode cannot be recorded must not start
+      if (run.storage !== 'host') {
+        try {
+          await new StorageModeStore(this.cfg.dataDir, runId, epoch).write(run.storage);
+        } catch {
+          throw new Error('storage mode could not be recorded');
+        }
+        if (await gone()) return;
+      }
       await this.putInput(run, spec);
       if (await gone()) return;
       // a container with no network cannot reach a gateway: run it as asked, without one
@@ -2053,20 +2063,25 @@ export class RunManager {
   }
 
   /**
-   * The storage mode of a recovered run: the container's label counts only where the runner's own record of the epoch
-   * agrees (an image can bake a label in). A `private` record always wins (fail closed); a container with no record
-   * (started by an older runner) and any other disagreement are host storage.
+   * The storage mode of a recovered run, from the runner's own record of the epoch and the container's label (an
+   * image can bake a label in). Everything uncertain fails closed: a private record, a private label or a record that
+   * cannot be read is private (blocked where the bucket or the run's ids cannot serve it); linked needs both the
+   * record and the label; a baked label alone never yields linked, and no record with no private label is host.
    */
   private async restoredStorage(
     runId: string,
     epoch: number,
     label: string | undefined
   ): Promise<StorageMode> {
-    const rec = parseStorageMode(
-      (await new StorageModeStore(this.cfg.dataDir, runId, epoch).read()) ?? undefined
-    );
-    if (rec === 'private') return 'private';
-    if (rec === 'linked' && parseStorageMode(label) === 'linked') return 'linked';
+    const lab = parseStorageMode(label);
+    // an id that is no file name has no record to read
+    const rec = SEGMENT_ID.test(runId)
+      ? await new StorageModeStore(this.cfg.dataDir, runId, epoch).read().catch(() => 'unreadable')
+      : 'missing';
+    const mode = rec === 'missing' || rec === 'unreadable' ? rec : parseStorageMode(rec);
+    if (mode === 'private' || lab === 'private' || mode === 'unreadable' || mode === null)
+      return 'private';
+    if (mode === 'linked' && lab === 'linked') return 'linked';
     return 'host';
   }
 
@@ -2079,21 +2094,11 @@ export class RunManager {
     const dataset = spec.env.APIFY_DEFAULT_DATASET_ID;
     // a private run never falls back to the API: every dataset push of it answers 503 instead
     const priv = run.storage === 'private';
-    // the mode is recorded before the container exists: a restart takes its storage label back only with this record
-    let recorded = true;
-    if (run.storage !== 'host') {
-      try {
-        await new StorageModeStore(this.cfg.dataDir, run.runId, run.epoch).write(run.storage);
-      } catch {
-        recorded = false;
-      }
-    }
     const fallback = (why: string): ShimInterceptor[] => {
       if (!priv) return [];
       this.log(`run ${run.runId}: ${why}; its dataset pushes are refused (private storage)`);
       return [this.blocker(run, dataset ?? '', token ?? '')];
     };
-    if (!recorded && priv) return fallback('could not record the storage mode');
     if (
       !token ||
       !this.cfg.apiShim ||
@@ -2152,7 +2157,7 @@ export class RunManager {
         : [];
     }
     const token = c.env?.APIFY_TOKEN;
-    if (token) {
+    if (token && SEGMENT_ID.test(run.runId)) {
       const mode = await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).read();
       if (
         mode.kind === 'found' &&
@@ -2325,6 +2330,8 @@ export class RunManager {
   }
 
   private async removeSegmentFiles(run: Run): Promise<void> {
+    // a run id that is no file name never had files
+    if (!SEGMENT_ID.test(run.runId)) return;
     // a live uploader removes the seq file through its own store, which waits for a write-ahead still in flight; a
     // fresh store knows nothing of that write and could not
     if (run.segments) await run.segments.uploader.forget().catch(() => {});
@@ -2339,7 +2346,7 @@ export class RunManager {
     if (run.shim) void run.shim.shim.close().catch(() => {});
     this.closeSegments(run);
     // the seq file and the mode record go by name: also for a recovered container that was never given an uploader
-    if (run.segmentFiles) void this.removeSegmentFiles(run);
+    if (run.segmentFiles || run.storage !== 'host') void this.removeSegmentFiles(run);
     if (run.timeout) clearTimeout(run.timeout);
     if (run.logTimer) clearTimeout(run.logTimer);
     if (run.keepTimer) clearTimeout(run.keepTimer);

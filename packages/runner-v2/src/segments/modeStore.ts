@@ -5,7 +5,7 @@
  * file: under a temporary name, fsynced, renamed, the directory fsynced.
  */
 import path from 'node:path';
-import { nodeSeqOps, type SeqStoreOps } from './seqStore.js';
+import { assertFileId, nodeSeqOps, type SeqStoreOps } from './seqStore.js';
 
 export type ModeRead =
   | { kind: 'missing' }
@@ -21,6 +21,7 @@ export class ModeStore {
     epoch: number,
     private readonly ops: SeqStoreOps = nodeSeqOps
   ) {
+    assertFileId(runId, epoch);
     this.file = path.join(dataDir, 'uploads', `${runId}-${epoch}.mode.json`);
   }
 
@@ -60,7 +61,7 @@ export class ModeStore {
 /**
  * The record of a run epoch's storage mode (`linked` or `private`), kept beside the mode record:
  * `<dataDir>/uploads/<runId>-<epoch>.storage.json` holding `{ "storage": ... }`. A restarted runner trusts the
- * container's storage label only where this record agrees; no record means host storage.
+ * container's storage label only where this record agrees (see `restoredStorage` in the run manager).
  */
 export class StorageModeStore {
   private readonly file: string;
@@ -71,6 +72,7 @@ export class StorageModeStore {
     epoch: number,
     private readonly ops: SeqStoreOps = nodeSeqOps
   ) {
+    assertFileId(runId, epoch);
     this.file = path.join(dataDir, 'uploads', `${runId}-${epoch}.storage.json`);
   }
 
@@ -89,15 +91,15 @@ export class StorageModeStore {
     }
   }
 
-  /** The recorded mode, or null when there is no (readable) record. */
-  async read(): Promise<string | null> {
+  /** The recorded mode, 'missing' when there is no record, 'unreadable' when there is one that cannot be read. */
+  async read(): Promise<string> {
     try {
       const raw = await this.ops.readFile(this.file);
-      if (raw === null) return null;
+      if (raw === null) return 'missing';
       const v = (JSON.parse(raw) as { storage?: unknown }).storage;
-      return typeof v === 'string' ? v : null;
+      return typeof v === 'string' && v !== 'missing' && v !== 'unreadable' ? v : 'unreadable';
     } catch {
-      return null;
+      return 'unreadable';
     }
   }
 

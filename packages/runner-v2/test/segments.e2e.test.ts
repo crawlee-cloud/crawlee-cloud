@@ -1,6 +1,6 @@
 /** Dataset segments through the run manager: the shim takes the Actor's pushes, the uploader sends them to the host. */
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm as rmDir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm as rmDir, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -959,7 +959,7 @@ describe('storage modes through the run manager', () => {
   it('a private run whose mode record cannot be written gets 503, never a forward', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'seg-e2e-'));
     cleanup.push(() => rmDir(dataDir, { recursive: true, force: true }));
-    await writeFile(join(dataDir, 'uploads'), 'not a directory');
+    await mkdir(join(dataDir, 'uploads', 'run1-1.mode.json', 'x'), { recursive: true });
     const r = await rig({ dataDir });
     await r.start(spec({ storageMode: 'private' }));
     expect(await raw(r, '/v2/datasets/ds1/items')).toBe(503);
@@ -969,7 +969,7 @@ describe('storage modes through the run manager', () => {
   it('the same write failure on a linked run keeps its pushes on the API path (best effort)', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'seg-e2e-'));
     cleanup.push(() => rmDir(dataDir, { recursive: true, force: true }));
-    await writeFile(join(dataDir, 'uploads'), 'not a directory');
+    await mkdir(join(dataDir, 'uploads', 'run1-1.mode.json', 'x'), { recursive: true });
     const r = await rig({ dataDir });
     await r.start(spec({ storageMode: 'linked' }));
     expect(await raw(r, '/v2/datasets/ds1/items')).toBe(200);
@@ -1866,7 +1866,18 @@ describe('private records and INPUT through the bucket', () => {
   // a recovered run's storage mode, probed by a metamorph to the expected mode: only a run in that mode accepts it
   it.each([
     ['a baked label (linked) with no record', 'linked', 'rm', {}, 'host'],
-    ['a baked label (private) with no record', 'private', 'rm', {}, 'host'],
+    ['a baked label (private) with no record', 'private', 'rm', {}, 'private'],
+    ['an unreadable record and a linked label', 'linked', 'bad', {}, 'private'],
+    ['an unreadable record and a private label', 'private', 'bad', {}, 'private'],
+    [
+      'an unreadable record and a host label',
+      'linked',
+      'bad',
+      { 'crawlee-cloud.storage': 'host' },
+      'private',
+    ],
+    ['no record and a host label', 'linked', 'rm', { 'crawlee-cloud.storage': 'host' }, 'host'],
+    ['a linked record and no label', 'linked', 'keep', { 'crawlee-cloud.storage': '' }, 'host'],
     ['a linked record and a linked label', 'linked', 'keep', {}, 'linked'],
     ['a private record and a private label', 'private', 'keep', {}, 'private'],
     [
@@ -1895,7 +1906,7 @@ describe('private records and INPUT through the bucket', () => {
       'linked',
       'keep',
       { 'crawlee-cloud.storage': 'private' },
-      'host',
+      'private',
     ],
     [
       'a linked record and a host label',
@@ -1913,6 +1924,7 @@ describe('private records and INPUT through the bucket', () => {
       const file = join(r.dataDir, 'uploads', 'run1-1.storage.json');
       expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ storage: start });
       if (record === 'rm') await rmDir(file);
+      if (record === 'bad') await writeFile(file, 'not json');
       Object.assign(r.docker.containers.get(r.docker.first).req.labels, labels);
       r.make();
       expect(await r.rm.recover()).toBe(1);
@@ -1929,7 +1941,7 @@ describe('private records and INPUT through the bucket', () => {
     }
   );
 
-  it('recover: a container with no storage record at all (an older runner) is host storage', async () => {
+  it('recover: a container with no storage record and a private label is private, not host (it fails closed)', async () => {
     const r = await rig();
     await r.start(spec());
     r.rm.dispose();
@@ -1940,9 +1952,119 @@ describe('private records and INPUT through the bucket', () => {
     expect(await r.rm.recover()).toBe(1);
     await pause(100);
     r.rm.onMetamorph(metamorph(other()));
-    await until(() => r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2);
+    await until(() => r.statuses().includes('FAILED'));
+    expect(String(lastStatus(r)?.statusMessage)).toMatch(/spec_storage_changed/);
+  });
+
+  it('recover: a baked private label with no record answers every push 503 and forwards nothing', async () => {
+    const r = await rig();
+    await r.start(spec());
+    r.rm.dispose();
+    Object.assign(r.docker.containers.get(r.docker.first).req.labels, {
+      'crawlee-cloud.storage': 'private',
+    });
+    r.make({ noBucket: true });
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    expect(await shimCall(r, '/v2/datasets/ds1/items')).toBe(503);
+    expect(await shimCall(r, '/v2/datasets/other/items')).toBe(503);
+    expect(forwarded(r)).toEqual([]);
+  });
+
+  /** One call through the newest shim, as the container. */
+  const shimCall = async (r: Rig, path: string, method = 'POST', body = '[{"a":1}]') => {
+    const sh = r.shims[r.shims.length - 1];
+    sh.setAllowedClients(['127.0.0.1']);
+    const res = await fetch(`http://127.0.0.1:${sh.address?.port}${path}`, {
+      method,
+      headers: { 'content-type': 'application/json', authorization: 'Bearer tok' },
+      body,
+    });
+    return res.status;
+  };
+
+  it('recover: a private run whose storage record is unreadable stays private-and-blocked (PROBE1)', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    await writeFile(join(r.dataDir, 'uploads', 'run1-1.storage.json'), 'garbage');
+    r.rm.dispose();
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    // its own dataset goes to the bucket (never the host); any other is refused
+    expect(await shimCall(r, '/v2/datasets/other/items')).toBe(503);
+    expect(forwarded(r)).toEqual([]);
+    expect(kvPosts(r)).toEqual([]);
+    expect(await shimCall(r, '/v2/datasets/ds1/items')).toBe(201);
+    expect(forwarded(r)).toEqual([]);
+  });
+
+  it('recover: an unreadable record with no bucket answers the record PUT 503 and forwards nothing', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    await writeFile(join(r.dataDir, 'uploads', 'run1-1.storage.json'), 'garbage');
+    r.rm.dispose();
+    r.make({ noBucket: true });
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    expect(await shimCall(r, '/v2/datasets/ds1/items')).toBe(503);
+    expect(await shimCall(r, `/v2/key-value-stores/${KV}/records/OUT`, 'PUT', '{"s":1}')).toBe(503);
+    expect(forwarded(r)).toEqual([]);
+    expect(kvPosts(r)).toEqual([]);
+  });
+
+  it('a linked run started with the shim off still records its mode, and a restarted runner accepts a linked metamorph (PROBE2)', async () => {
+    const r = await rig({ shim: false });
+    await r.start(kvSpec({ storageMode: 'linked' }));
+    expect(
+      JSON.parse(await readFile(join(r.dataDir, 'uploads', 'run1-1.storage.json'), 'utf8'))
+    ).toEqual({
+      storage: 'linked',
+    });
+    r.rm.dispose();
+    r.make({ shim: false });
+    expect(await r.rm.recover()).toBe(1);
+    await pause(100);
+    r.rm.onMetamorph(metamorph(other({ storageMode: 'linked' })));
+    await until(
+      () =>
+        r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2 ||
+        r.statuses().includes('FAILED')
+    );
     expect(r.statuses()).not.toContain('FAILED');
   });
+
+  it.each(['linked', 'private'] as const)(
+    'a %s run whose storage record cannot be written fails at start, with no container',
+    async (mode) => {
+      const dataDir = await mkdtemp(join(tmpdir(), 'seg-rec-'));
+      cleanup.push(() => rmDir(dataDir, { recursive: true, force: true }));
+      // a directory where the record file goes: the rename fails
+      await mkdir(join(dataDir, 'uploads', 'run1-1.storage.json', 'x'), { recursive: true });
+      const r = await rig({ dataDir });
+      r.rm.onOffer(offer(kvSpec({ storageMode: mode })));
+      await until(() => r.statuses().includes('RUNNING'));
+      r.rm.onAck('run1', 1);
+      await until(() => r.statuses().includes('FAILED'));
+      expect(String(lastStatus(r)?.statusMessage)).toMatch(/storage mode could not be recorded/);
+      expect(r.docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
+      expect(forwarded(r)).toEqual([]);
+      expect(kvPosts(r)).toEqual([]);
+    }
+  );
+
+  it.each(['../x', 'a/b', '..', 'a-b'])(
+    'an offer with run id %j in a bucket mode is declined and touches no file',
+    async (runId) => {
+      for (const mode of ['linked', 'private'] as const) {
+        const r = await rig();
+        r.rm.onOffer(offer(kvSpec({ runId, storageMode: mode })));
+        await until(() => r.sent.some((m) => m.type === 'decline'));
+        expect(await readdir(r.dataDir)).toEqual([]);
+        expect(r.docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
+      }
+    }
+  );
 
   it('private: a run with no bucket client fails its input and never reaches the API', async () => {
     const r = await rig();
