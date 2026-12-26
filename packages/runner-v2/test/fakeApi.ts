@@ -211,6 +211,8 @@ export interface FakeUploadHost {
   /** Keys that already exist (reported, compacted or granted): a request for one is refused `segment_exists`. */
   existingKeys: Set<string>;
   workspaceId: string;
+  /** Whether the runner's own bucket holds this key (linked and private runs write there, not to the grant URL). */
+  bucketHas?: (key: string) => boolean;
   hits: FakePutHit[];
   received: Array<Record<string, unknown>>;
   grants: Map<number, FakeGrant>;
@@ -305,7 +307,8 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
         // a report already accepted is answered again whenever it is repeated; only a first report has a window
         if (!g || g.key !== f.key || (!g.reported && host.now() > g.expiresAt + REPORT_WINDOW))
           return err('grant_expired');
-        if (!g.stored) return err('segment_conflict');
+        // a segment written to the runner's own bucket is "stored" when that bucket holds the granted key
+        if (!g.stored && !host.bucketHas?.(g.key)) return err('segment_conflict');
         const created = !g.reported;
         g.reported = true;
         return out({

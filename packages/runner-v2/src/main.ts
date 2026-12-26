@@ -48,7 +48,7 @@ async function main(): Promise<number> {
             pullTimeoutMs: cfg.pullTimeoutSecs * 1000,
           }),
           () => {},
-          { log, bucket }
+          { log, bucket, ...(client ? { bucketClient: client } : {}) }
         );
         const n = await runs.recover().catch((e: unknown) => {
           throw new ConfigError(

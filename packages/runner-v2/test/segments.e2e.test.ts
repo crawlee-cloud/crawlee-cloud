@@ -15,7 +15,9 @@ import { ModeStore } from '../src/segments/modeStore.js';
 import { nodeSeqOps } from '../src/segments/seqStore.js';
 import { ApiShim, type ShimOptions } from '../src/shim/server.js';
 import { ProxyGateway, type GatewayOptions } from '../src/proxy/gateway.js';
+import { BucketClient } from '../src/bucket/client.js';
 import { startFakeUploadHost, type FakeUploadHost } from './fakeApi.js';
+import { startFakeS3, type FakeS3 } from './fakeS3.js';
 import { FakeDocker } from './fakeDocker.js';
 import { newSigner, seal } from './seal.js';
 
@@ -98,7 +100,13 @@ interface Rig {
   /** Everything the plain upload route of the fake API received (forward mode). */
   posts: string[];
   shims: ApiShim[];
-  link: { connected: boolean; feature: boolean };
+  link: { connected: boolean; feature: boolean; preview: boolean };
+  /** The runner's own bucket (linked and private runs write here) and the client the run manager gets for it. */
+  s3: FakeS3;
+  /** Every request the run manager made with its own fetch (the preview, in these tests). */
+  fetches: Array<{ url: string; init: RequestInit }>;
+  /** The status the preview PUT is answered with. */
+  previewStatus: number;
   /** Makes the next shims fail to start (a restore that throws). */
   shimFails?: boolean;
   /** Delay for the next `segment_reported` answers, in ms. */
@@ -139,6 +147,9 @@ async function rig(o: Opts = {}): Promise<Rig> {
   if (!o.dataDir) cleanup.push(() => rmDir(dataDir, { recursive: true, force: true }));
   const posts: string[] = [];
   const apiUrl = await fakeApi(posts);
+  const s3 = await startFakeS3('my-bucket');
+  cleanup.push(() => s3.close());
+  host.bucketHas = (key) => s3.objects.has(key);
   const docker = new FakeDocker();
   docker.pullResult = (ref) => ({ id: 'sha256:img', repoDigests: [ref], repoTags: [] });
   const r = {
@@ -150,7 +161,10 @@ async function rig(o: Opts = {}): Promise<Rig> {
     logs: [] as string[],
     posts,
     shims: [] as ApiShim[],
-    link: { connected: true, feature: o.feature ?? true },
+    link: { connected: true, feature: o.feature ?? true, preview: true },
+    s3,
+    fetches: [] as Array<{ url: string; init: RequestInit }>,
+    previewStatus: 200,
     reportDelay: { ms: 0 },
   } as unknown as Rig;
   const current: { rm: RunManager | null } = { rm: null };
@@ -171,7 +185,7 @@ async function rig(o: Opts = {}): Promise<Rig> {
       RUNNER_MEMORY_MB: '1024',
       RUNNER_SLOTS: '2',
       RUNNER_DATA_DIR: dataDir,
-      RUNNER_BUCKET_ENDPOINT: 'http://127.0.0.1:9',
+      RUNNER_BUCKET_ENDPOINT: s3.endpoint,
       RUNNER_BUCKET_NAME: 'my-bucket',
       RUNNER_BUCKET_ACCESS_KEY_ID: 'fake-key-id',
       RUNNER_BUCKET_SECRET_ACCESS_KEY: 'fake-secret-for-tests-only',
@@ -180,8 +194,11 @@ async function rig(o: Opts = {}): Promise<Rig> {
     });
   r.make = (x: Opts = o) => {
     const gw = (g: GatewayOptions) => new ProxyGateway({ ...g, host: '127.0.0.1' });
+    const cfg = cfgFor(x);
+    const bucketClient = new BucketClient(cfg.bucket!);
+    cleanup.push(() => Promise.resolve(bucketClient.destroy()));
     const rm = new RunManager(
-      cfgFor(x),
+      cfg,
       id,
       docker,
       (m) => {
@@ -194,7 +211,8 @@ async function rig(o: Opts = {}): Promise<Rig> {
       },
       {
         log: (m) => r.logs.push(m),
-        bucket: { ok: () => true },
+        bucket: { ok: () => true, retest: () => Promise.resolve() },
+        bucketClient,
         timing: {
           secondMs: 20,
           logFlushMs: 10,
@@ -203,7 +221,10 @@ async function rig(o: Opts = {}): Promise<Rig> {
           ...(x.drainMs ? { uploadDrainMs: x.drainMs } : {}),
           ...(x.keepMs ? { keepMs: x.keepMs } : {}),
         },
-        fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+        fetch: (input, init) => {
+          r.fetches.push({ url: String(input), init: init ?? {} });
+          return Promise.resolve(new Response(null, { status: r.previewStatus }));
+        },
         proxyGateway: gw,
         apiShim: (so: ShimOptions) => {
           if (r.shimFails) throw new Error('no shim today');
@@ -223,7 +244,8 @@ async function rig(o: Opts = {}): Promise<Rig> {
     rm.setLink({
       connected: () => r.link.connected,
       congested: () => false,
-      canSend: (f) => r.link.feature && f === 'segment_upload',
+      canSend: (f) =>
+        (r.link.feature && f === 'segment_upload') || (r.link.preview && f === 'dataset_preview'),
     });
     current.rm = rm;
     r.rm = rm;

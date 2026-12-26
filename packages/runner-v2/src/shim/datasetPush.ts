@@ -95,6 +95,8 @@ export interface DatasetPushOptions {
   canSend(): boolean;
   /** An upload found the lease gone: the run is no longer this runner's. */
   onLeaseLost?: () => void;
+  /** All segments of a push were stored and reported: the push's items, in order (for a preview of the first ones). */
+  onStored?: (items: object[]) => void;
   /** An upload failed for a reason on this side (not the Actor's input, not the host's answer): for logging. */
   onFault?: (code: string) => void;
   /** @internal Tests only. */
@@ -387,6 +389,8 @@ export class DatasetPushInterceptor implements ShimInterceptor {
         const out = await this.o.uploader.upload(seg);
         if (!out.ok) return this.refusal(out);
       }
+      // every segment of this push is stored: the items count for the preview
+      this.tell(() => this.o.onStored?.(parsed));
       return created();
     } finally {
       this.held.sub(charged);

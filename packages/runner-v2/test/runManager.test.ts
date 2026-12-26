@@ -3282,7 +3282,7 @@ describe('RunManager: bucket storage modes', () => {
   it('main.ts hands one health object to both the run manager and the connection', () => {
     const src = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
     expect(src.match(/new BucketHealth\(/g)).toHaveLength(1);
-    expect(src).toMatch(/\{ log, bucket \}/);
+    expect(src).toMatch(/\{ log, bucket\b/);
     expect(src).toMatch(/new RunnerConnection\(cfg, id, \{ log, runs, bucket \}\)/);
   });
 });

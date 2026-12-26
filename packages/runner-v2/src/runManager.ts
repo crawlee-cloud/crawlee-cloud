@@ -57,6 +57,7 @@ import { DatasetPushInterceptor } from './shim/datasetPush.js';
 import type { ShimInterceptor } from './shim/server.js';
 import { SegmentUploader, defaultSleep, type UploadOutcome } from './segments/uploader.js';
 import { putSegment } from './segments/put.js';
+import { PreviewCollector, uploadPreview } from './segments/preview.js';
 import { SeqStore } from './segments/seqStore.js';
 import { ModeStore } from './segments/modeStore.js';
 
@@ -219,6 +220,8 @@ interface SegmentMode {
   token: string;
   uploader: SegmentUploader;
   push: DatasetPushInterceptor;
+  /** A private run's first stored items, for its dataset preview; null for the other modes. */
+  previews: PreviewCollector | null;
   /** The code of the last upload that failed with nothing stored after it; cleared by a later success. */
   failed: string | null;
   closed: boolean;
@@ -275,6 +278,8 @@ export class RunManager {
         /** Tests again now: for a permanent bucket error met on a run's write path. */
         retest?: () => Promise<unknown>;
       };
+      /** The runner's own bucket: where the segments of a linked or private run are written. Never the grant URL. */
+      bucketClient?: { put: (key: string, body: Buffer, contentType?: string) => Promise<void> };
       /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
       inContainer?: () => boolean;
       /** @internal Tests only: the uploader's own knobs (never from config or a frame). */
@@ -1811,6 +1816,25 @@ export class RunManager {
 
   private makeSegments(run: Run, datasetId: string, token: string): ShimInterceptor {
     const t = this.deps.segmentTesting;
+    // the write target is fixed here, from the run's recorded storage mode, and never changes for the run: a linked
+    // or private run writes to the runner's own bucket (never the grant URL), a host run to the grant URL
+    const client = this.deps.bucketClient;
+    if (run.storage !== 'host' && !client) {
+      this.log(`run ${run.runId}: no bucket to write to; its dataset pushes are refused`);
+      return this.blocker(run, datasetId, token);
+    }
+    const bucket =
+      run.storage !== 'host' && client
+        ? {
+            put: (key: string, body: Buffer, contentType: string) =>
+              client.put(key, body, contentType),
+            onPermanent: () => {
+              // a bucket that refuses writes may have changed: test it again now, so offers follow the truth
+              void this.deps.bucket?.retest?.()?.catch(() => {});
+            },
+          }
+        : undefined;
+    const previews = run.storage === 'private' ? new PreviewCollector() : null;
     const uploader = new SegmentUploader({
       runId: run.runId,
       epoch: run.epoch,
@@ -1826,6 +1850,7 @@ export class RunManager {
         putSegment(req, { ...(t?.allowLoopbackHttp ? { allowLoopbackHttp: true } : {}) }),
       now: () => (this.deps.now ?? Date.now)(),
       sleep: defaultSleep,
+      ...(bucket ? { bucket } : {}),
       ...(t?.allowLoopbackHttp ? { allowLoopbackHttp: true } : {}),
       ...(t?.answerTimeoutMs ? { answerTimeoutMs: t.answerTimeoutMs } : {}),
       ...(t?.putTimeoutMs ? { putTimeoutMs: t.putTimeoutMs } : {}),
@@ -1854,12 +1879,14 @@ export class RunManager {
         this.onRevoked(run.runId, run.epoch);
       },
       onFault: (code) => this.log(`run ${run.runId}: dataset upload failed (${code})`),
+      ...(previews ? { onStored: (items: object[]) => previews.add(items) } : {}),
     });
     const seg: SegmentMode = {
       datasetId,
       token,
       uploader,
       push,
+      previews,
       failed: null,
       closed: false,
       sticky: null,
@@ -1893,6 +1920,8 @@ export class RunManager {
       !SEGMENT_ID.test(run.runId)
     )
       return fallback('the dataset cannot be stored as segments now');
+    if (run.storage !== 'host' && !this.deps.bucketClient)
+      return fallback('there is no bucket to write the dataset to');
     try {
       await new ModeStore(this.cfg.dataDir, run.runId, run.epoch).write(dataset);
     } catch {
@@ -1997,7 +2026,17 @@ export class RunManager {
       run.finalizing = false;
       if (this.disposed) return;
       if (run.revoked) return this.forget(run);
-      if (drained === null) return this.finishNow(run, status, message);
+      if (drained === null) {
+        // private runs only: the preview goes before the terminal status, and never changes the outcome
+        if (!this.previewDue(run, seg)) return this.finishNow(run, status, message);
+        run.finalizing = true;
+        return void this.sendPreview(run, seg).then(() => {
+          run.finalizing = false;
+          if (this.disposed) return;
+          if (run.revoked) return this.forget(run);
+          this.finishNow(run, status, message);
+        });
+      }
       const why = `dataset items could not be stored (${drained.replace(/[^a-z0-9_]/g, '').slice(0, 40) || 'refused'})`;
       if (status === 'SUCCEEDED') return this.finishNow(run, 'FAILED', why);
       this.finishNow(
@@ -2006,6 +2045,33 @@ export class RunManager {
         status === 'FAILED' ? message : message ? `${message}; ${why}` : why
       );
     });
+  }
+
+  /**
+   * A private run's dataset preview: one PUT to the enrolled API (never an address from a spec), after the last
+   * segment is reported and before the terminal status. Best effort: nothing here fails the run.
+   */
+  private previewDue(run: Run, seg: SegmentMode): boolean {
+    return (
+      run.storage === 'private' &&
+      (seg.previews?.items().length ?? 0) > 0 &&
+      this.link.connected() &&
+      (this.link.canSend?.('dataset_preview') ?? false)
+    );
+  }
+
+  private async sendPreview(run: Run, seg: SegmentMode): Promise<void> {
+    if (!this.previewDue(run, seg)) return;
+    const items = seg.previews?.items() ?? [];
+    await uploadPreview({
+      apiUrl: this.cfg.apiUrl,
+      datasetId: seg.datasetId,
+      token: seg.token,
+      accessHeaders: this.cfg.accessHeaders,
+      items,
+      fetch: this.deps.fetch ?? fetch,
+      log: (m) => this.log(`run ${run.runId}: ${m}`),
+    }).catch(() => false);
   }
 
   private async drainSegments(run: Run, seg: SegmentMode): Promise<string | null> {
