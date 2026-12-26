@@ -158,7 +158,7 @@ function brotliWindowBits(first: number): number | 'large' {
 }
 
 /** Fails a brotli stream whose first byte asks for a window past the limit, before any of it is decoded. */
-function brotliWindowGuard(): Transform {
+export function brotliWindowGuard(): Transform {
   let checked = false;
   return new Transform({
     transform(chunk: Buffer, _enc, cb) {
@@ -176,7 +176,7 @@ function brotliWindowGuard(): Transform {
   });
 }
 
-const json = (
+export const json = (
   status: number,
   type: string,
   message: string,
@@ -186,8 +186,8 @@ const json = (
     status,
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers },
   });
-const invalid = (message: string) => json(400, 'invalid-input', message);
-const unavailable = (retryAfter: number, message: string) =>
+export const invalid = (message: string) => json(400, 'invalid-input', message);
+export const unavailable = (retryAfter: number, message: string) =>
   json(503, 'service-unavailable', message, { 'retry-after': String(retryAfter) });
 const stopping = () => unavailable(5, 'the run is being stopped');
 
@@ -217,7 +217,7 @@ const digest = (v: string) => createHash('sha256').update(v).digest();
  * APIs (any-case scheme, query beside a non-Bearer header): it only decides whether a push is the run's own, and the
  * caller must hold that run's token either way.
  */
-function requestToken(headers: ShimRequest['headers'], query: string): string | undefined {
+export function requestToken(headers: ShimRequest['headers'], query: string): string | undefined {
   const auth = (headers.authorization ?? '').trim();
   if (auth) {
     const bearer = /^bearer\s+(\S+)$/i.exec(auth);
@@ -229,7 +229,7 @@ function requestToken(headers: ShimRequest['headers'], query: string): string | 
 }
 
 /** Unreserved characters (RFC 3986, section 2.3) written as escapes mean the same as the characters. */
-function unescapeUnreserved(path: string): string {
+export function unescapeUnreserved(path: string): string {
   return path.replace(/%([0-9a-f]{2})/gi, (m, h: string) => {
     const c = String.fromCharCode(parseInt(h, 16));
     return /[A-Za-z0-9\-._~]/.test(c) ? c : m;
@@ -604,23 +604,28 @@ export class DatasetPushInterceptor implements ShimInterceptor {
 
   /** The rest of an unread body is read and dropped for a short while, so the answer reaches a client still sending. */
   private drop(req: IncomingMessage): void {
-    if (req.complete || req.destroyed) return;
-    let dropped = 0;
-    const sock = req.socket;
-    const cut = () => {
-      clearTimeout(t);
-      sock.destroy();
-    };
-    const t = setTimeout(cut, DRAIN_MS);
-    t.unref();
-    req.on('data', (c: Buffer) => {
-      dropped += c.length;
-      if (dropped > DRAIN_BYTES) cut();
-    });
-    req.once('end', () => clearTimeout(t));
-    sock.once('close', () => clearTimeout(t));
-    req.resume();
+    dropBody(req);
   }
+}
+
+/** The rest of an unread body is read and dropped for a short while, so the answer reaches a client still sending. */
+export function dropBody(req: IncomingMessage): void {
+  if (req.complete || req.destroyed) return;
+  let dropped = 0;
+  const sock = req.socket;
+  const cut = () => {
+    clearTimeout(t);
+    sock.destroy();
+  };
+  const t = setTimeout(cut, DRAIN_MS);
+  t.unref();
+  req.on('data', (c: Buffer) => {
+    dropped += c.length;
+    if (dropped > DRAIN_BYTES) cut();
+  });
+  req.once('end', () => clearTimeout(t));
+  sock.once('close', () => clearTimeout(t));
+  req.resume();
 }
 
 const lateOrClosed = (t: 'late' | 'closed'): Response =>
@@ -630,6 +635,6 @@ function created(): Response {
   return new Response(null, { status: 201, headers: { 'cache-control': 'no-store' } });
 }
 
-function tooLarge(): Response {
+export function tooLarge(): Response {
   return json(413, 'payload-too-large', 'the request body is too large');
 }

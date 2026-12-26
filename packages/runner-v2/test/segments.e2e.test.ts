@@ -1623,3 +1623,169 @@ describe('bucket writes through the run manager', () => {
 function forwarded0(r: Rig): string[] {
   return r.posts.filter((p) => p.includes('/datasets/') && p.includes('/items'));
 }
+
+// ── 12e: a private run's records and INPUT go through the bucket ──
+
+describe('private records and INPUT through the bucket', () => {
+  const KV = 'kvs1';
+  const kvSpec = (over: Partial<JobSpec> = {}) =>
+    spec({
+      env: {
+        APIFY_TOKEN: 'tok',
+        APIFY_DEFAULT_DATASET_ID: 'ds1',
+        APIFY_DEFAULT_KEY_VALUE_STORE_ID: KV,
+      },
+      input: { value: '{"q":1}', contentType: 'application/json' },
+      ...over,
+    });
+  const inputKey = (n = 'INPUT') => `ws1/key-value-stores/${KV}/records/${n}`;
+  /** Every record call that reached the API: the shim's forwards and the runner's own fetches. */
+  const kvPosts = (r: Rig) => [
+    ...r.posts.filter((p) => p.includes('/key-value-stores/')),
+    ...r.fetches
+      .filter((f) => f.url.includes('/key-value-stores/'))
+      .map((f) => `${String(f.init.method)} ${new URL(f.url).pathname}`),
+  ];
+  const offerFails = async (r: Rig, s: JobSpec) => {
+    r.rm.onOffer(offer(s));
+    await until(() => r.statuses().includes('RUNNING'));
+    r.rm.onAck(s.runId, 1);
+    await until(() => r.statuses().includes('FAILED'));
+    expect(String(lastStatus(r)?.statusMessage)).toBe(
+      'could not start: the input could not be stored'
+    );
+    expect(r.docker.calls.some((c) => c.startsWith('startContainer'))).toBe(false);
+  };
+  const other = (over: Partial<JobSpec> = {}) =>
+    kvSpec({
+      image: { ref: 'ghcr.io/acme/other', digest: DIGEST2, source: 'registry' },
+      container: {
+        image: `ghcr.io/acme/other@${DIGEST2}`,
+        networkMode: 'bridge',
+        mounts: [{ type: 'volume', source: VOL, target: '/data' }],
+      },
+      metamorph: 1,
+      ...over,
+    });
+
+  it('private: INPUT lands in the bucket, never at the API, and the Actor reads it back', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    expect(r.s3.objects.get(inputKey())?.toString()).toBe('{"q":1}');
+    expect(r.s3.types.get(inputKey())).toBe('application/json');
+    expect(kvPosts(r)).toEqual([]);
+    const rec = await r.client().keyValueStore(KV).getRecord('INPUT');
+    expect(rec?.value).toEqual({ q: 1 });
+    expect(kvPosts(r)).toEqual([]);
+  });
+
+  it('private: an Actor record write and listing stay in the bucket', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    const kv = r.client().keyValueStore(KV);
+    await kv.setRecord({ key: 'OUTPUT', value: { ok: true } });
+    expect(r.s3.objects.has(`ws1/key-value-stores/${KV}/records/OUTPUT`)).toBe(true);
+    const keys = (await kv.listKeys()).items.map((i) => i.key).sort();
+    expect(keys).toEqual(['INPUT', 'OUTPUT']);
+    expect(kvPosts(r)).toEqual([]);
+  });
+
+  it('private: a metamorph INPUT goes to INPUT-METAMORPH-<n> in the bucket', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    r.rm.onMetamorph(
+      metamorph(
+        other({
+          storageMode: 'private',
+          input: { value: '{"m":2}', contentType: 'application/json' },
+        })
+      )
+    );
+    await until(() => r.s3.objects.has(inputKey('INPUT-METAMORPH-1')));
+    expect(r.s3.objects.get(inputKey('INPUT-METAMORPH-1'))?.toString()).toBe('{"m":2}');
+    expect(kvPosts(r)).toEqual([]);
+  });
+
+  it('linked: INPUT still goes through the API, nothing in the bucket', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'linked' }));
+    expect(kvPosts(r)).toContain(`PUT /v2/key-value-stores/${KV}/records/INPUT`);
+    expect(r.s3.objects.has(inputKey())).toBe(false);
+  });
+
+  it('host: INPUT still goes through the API, nothing in the bucket', async () => {
+    const r = await rig();
+    await r.start(kvSpec());
+    expect(kvPosts(r)).toContain(`PUT /v2/key-value-stores/${KV}/records/INPUT`);
+    expect(r.s3.seen).toEqual([]);
+  });
+
+  it('private: a bucket failure on INPUT fails the run before the container starts, saying nothing of the bucket', async () => {
+    const r = await rig();
+    r.s3.always = 403;
+    await offerFails(r, kvSpec({ storageMode: 'private' }));
+    expect(String(lastStatus(r)?.statusMessage)).not.toMatch(/my-bucket|ws1|403|127\.0\.0\.1/);
+    expect(r.logs.join('\n')).not.toMatch(/my-bucket|403|fake-secret/);
+    expect(kvPosts(r)).toEqual([]);
+    expect(r.retests.n).toBeGreaterThan(0);
+  });
+
+  it.each(['..', '.', 'a/b', 'a\\b', ''])(
+    'private: store id %j with an input fails the run, no bucket request, no API record call',
+    async (bad) => {
+      const r = await rig();
+      await offerFails(
+        r,
+        kvSpec({
+          storageMode: 'private',
+          env: {
+            APIFY_TOKEN: 'tok',
+            APIFY_DEFAULT_DATASET_ID: 'ds1',
+            APIFY_DEFAULT_KEY_VALUE_STORE_ID: bad,
+          },
+        })
+      );
+      expect(r.s3.seen).toEqual([]);
+      expect(kvPosts(r)).toEqual([]);
+    }
+  );
+
+  it('private: a run with no bucket client fails its input and never reaches the API', async () => {
+    const r = await rig();
+    r.make({ noBucket: true });
+    await offerFails(r, kvSpec({ storageMode: 'private' }));
+    expect(kvPosts(r)).toEqual([]);
+  });
+
+  it('a restored private container still serves its records from the bucket', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    r.rm.dispose();
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    const rec = await r.client().keyValueStore(KV).getRecord('INPUT');
+    expect(rec?.value).toEqual({ q: 1 });
+    expect(kvPosts(r)).toEqual([]);
+  });
+
+  it('a restored private run with no bucket client answers 503 on its records and never forwards', async () => {
+    const r = await rig();
+    await r.start(kvSpec({ storageMode: 'private' }));
+    r.rm.dispose();
+    r.make({ noBucket: true });
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    const sh = r.shims[r.shims.length - 1];
+    sh.setAllowedClients(['127.0.0.1']);
+    const get = async (path: string) =>
+      (
+        await fetch(`http://127.0.0.1:${sh.address?.port}${path}`, {
+          headers: { authorization: 'Bearer tok' },
+        })
+      ).status;
+    expect(await get(`/v2/key-value-stores/${KV}/records/INPUT`)).toBe(503);
+    expect(await get(`/v2/key-value-stores/${KV}/keys`)).toBe(503);
+    expect(kvPosts(r)).toEqual([]);
+  });
+});

@@ -1,0 +1,474 @@
+/** The shim serves a private run's default-store records and key listing from the bucket. */
+import { createServer, request, type IncomingMessage, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { gzipSync } from 'node:zlib';
+import { ApifyClient } from 'apify-client';
+import { afterEach, describe, expect, it } from 'vitest';
+import { BucketClient } from '../src/bucket/client.js';
+import { BucketCredentials } from '../src/config.js';
+import { HeldBytes } from '../src/shim/datasetPush.js';
+import { KvRecordsInterceptor, type KvRecordsOptions } from '../src/shim/kvRecords.js';
+import { ApiShim } from '../src/shim/server.js';
+import { startFakeS3, type FakeS3 } from './fakeS3.js';
+import { findLeak } from './bucketSecrets.js';
+
+const TOKEN = 'cpr_run_one';
+const WS = 'ws1';
+const KVS = 'kvs1';
+const PREFIX = `${WS}/key-value-stores/${KVS}/records/`;
+
+const cleanup: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const c of cleanup.splice(0).reverse()) await c();
+});
+
+async function fakeApi(): Promise<{ url: string; seen: string[]; server: Server }> {
+  const seen: string[] = [];
+  const server = createServer((req: IncomingMessage, res) => {
+    req.resume();
+    req.on('end', () => {
+      seen.push(`${req.method} ${req.url}`);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ data: { forwarded: true } }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  });
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen, server };
+}
+
+interface Rig {
+  s3: FakeS3;
+  api: { url: string; seen: string[] };
+  base: string;
+  client: ApifyClient;
+  bucket: BucketClient;
+  permanent: string[];
+}
+
+async function rig(o: Partial<KvRecordsOptions> = {}): Promise<Rig> {
+  const s3 = await startFakeS3('my-bucket');
+  cleanup.push(() => s3.close());
+  const api = await fakeApi();
+  const bucket = new BucketClient({
+    endpoint: s3.endpoint,
+    bucket: 'my-bucket',
+    region: 'auto',
+    pathStyle: true,
+    credentials: new BucketCredentials('fake-key-id', 'fake-secret-for-tests-only'),
+  });
+  cleanup.push(() => bucket.destroy());
+  const permanent: string[] = [];
+  const kv = new KvRecordsInterceptor({
+    storeId: KVS,
+    runId: 'run1',
+    workspaceId: WS,
+    token: TOKEN,
+    store: bucket,
+    onPermanent: (c) => permanent.push(c),
+    ...o,
+  });
+  const shim = new ApiShim({ host: '127.0.0.1', upstream: api.url, interceptors: [kv] });
+  const a = await shim.start();
+  shim.allowSubnet('127.0.0.0/8', []);
+  cleanup.push(() => shim.close());
+  const base = `http://127.0.0.1:${a.port}`;
+  return {
+    s3,
+    api,
+    base,
+    client: new ApifyClient({ baseUrl: base, token: TOKEN, maxRetries: 0 }),
+    bucket,
+    permanent,
+  };
+}
+
+/** A request whose path is sent exactly as given (fetch would resolve `..` and `.`). */
+const exact = (r: Rig, method: string, path: string, body?: string) =>
+  new Promise<number>((resolve, reject) => {
+    const u = new URL(r.base);
+    const req = request(
+      {
+        host: u.hostname,
+        port: u.port,
+        method,
+        path,
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          ...(body ? { 'content-length': String(body.length) } : {}),
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode ?? 0));
+      }
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+
+const raw = (r: Rig, method: string, path: string, init: RequestInit = {}) =>
+  fetch(`${r.base}${path}`, {
+    method,
+    ...init,
+    headers: { authorization: `Bearer ${TOKEN}`, ...(init.headers as Record<string, string>) },
+  });
+
+describe('records of the default store', () => {
+  it('round-trips a JSON record with its content type', async () => {
+    const r = await rig();
+    const kv = r.client.keyValueStore(KVS);
+    await kv.setRecord({ key: 'OUTPUT', value: { a: 1 }, contentType: 'application/json' });
+    expect([...r.s3.objects.keys()]).toEqual([`${PREFIX}OUTPUT`]);
+    expect(r.s3.types.get(`${PREFIX}OUTPUT`)).toMatch(/^application\/json/);
+    const got = await kv.getRecord('OUTPUT');
+    expect(got?.value).toEqual({ a: 1 });
+    expect(got?.contentType).toMatch(/^application\/json/);
+    expect(r.api.seen).toEqual([]);
+  });
+
+  it('stores a gzip-encoded body decoded, with no content-encoding on the bucket PUT', async () => {
+    const r = await rig();
+    const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/ZIPPED`, {
+      body: gzipSync(Buffer.from('{"z":2}')),
+      headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+    });
+    expect(res.status).toBe(201);
+    expect(r.s3.objects.get(`${PREFIX}ZIPPED`)?.toString()).toBe('{"z":2}');
+    const put = r.s3.puts().at(-1);
+    expect(put.headers['content-encoding']).toBeUndefined();
+  });
+
+  it('answers 413 for a record over 9 MiB, and stores nothing', async () => {
+    const r = await rig();
+    const body = Buffer.alloc(9 * 1024 * 1024 + 1, 1);
+    const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/BIG`, {
+      body,
+      headers: { 'content-type': 'application/octet-stream' },
+    });
+    expect(res.status).toBe(413);
+    expect(r.s3.puts()).toHaveLength(0);
+  });
+
+  it('stores a record of exactly 9 MiB', async () => {
+    const r = await rig();
+    const body = Buffer.alloc(9 * 1024 * 1024, 1);
+    const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/EDGE`, {
+      body,
+      headers: { 'content-type': 'application/octet-stream' },
+    });
+    expect(res.status).toBe(201);
+    expect(r.s3.objects.get(`${PREFIX}EDGE`)?.length).toBe(9 * 1024 * 1024);
+  });
+
+  it('refuses a key outside the rule with 400 and never reaches the bucket', async () => {
+    const r = await rig();
+    for (const key of ['a%2Fb', 'a%20b', 'x'.repeat(257), '%00', 'a%5Cb', '..', '.']) {
+      for (const method of ['GET', 'PUT', 'DELETE', 'HEAD']) {
+        const status = await exact(
+          r,
+          method,
+          `/v2/key-value-stores/${KVS}/records/${key}`,
+          method === 'PUT' ? 'x' : undefined
+        );
+        expect([method, key, status]).toEqual([method, key, 400]);
+      }
+    }
+    expect(r.s3.seen).toHaveLength(0);
+    expect(r.api.seen).toEqual([]);
+  });
+
+  it('accepts a 256 character key and the punctuation the rule allows', async () => {
+    const r = await rig();
+    for (const key of ['k'.repeat(256), "a!b-c_d.e'f(g)"]) {
+      const res = await raw(
+        r,
+        'PUT',
+        `/v2/key-value-stores/${KVS}/records/${encodeURIComponent(key)}`,
+        {
+          body: 'v',
+          headers: { 'content-type': 'text/plain' },
+        }
+      );
+      expect(res.status).toBe(201);
+      expect(r.s3.objects.has(PREFIX + key)).toBe(true);
+    }
+  });
+
+  it('answers 404 record-not-found for a missing record', async () => {
+    const r = await rig();
+    const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/NOPE`);
+    expect(res.status).toBe(404);
+    const j = (await res.json()) as { error: { type: string; message: string } };
+    expect(j.error.type).toBe('record-not-found');
+    expect(j.error.message).toBe('Record was not found');
+    expect(await r.client.keyValueStore(KVS).getRecord('NOPE')).toBeUndefined();
+  });
+
+  it('answers HEAD with the type and size, and 404 with no body when missing', async () => {
+    const r = await rig();
+    await r.client
+      .keyValueStore(KVS)
+      .setRecord({ key: 'H', value: 'hello', contentType: 'text/plain' });
+    const ok = await raw(r, 'HEAD', `/v2/key-value-stores/${KVS}/records/H`);
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('content-type')).toMatch(/^text\/plain/);
+    expect(ok.headers.get('content-length')).toBe('5');
+    const no = await raw(r, 'HEAD', `/v2/key-value-stores/${KVS}/records/ABSENT`);
+    expect(no.status).toBe(404);
+  });
+
+  it('deletes a record, then answers 404', async () => {
+    const r = await rig();
+    const kv = r.client.keyValueStore(KVS);
+    await kv.setRecord({ key: 'D', value: 'x', contentType: 'text/plain' });
+    await kv.deleteRecord('D');
+    expect(r.s3.objects.size).toBe(0);
+    expect(await kv.getRecord('D')).toBeUndefined();
+    // deleting what is not there is not an error
+    const again = await raw(r, 'DELETE', `/v2/key-value-stores/${KVS}/records/D`);
+    expect(again.status).toBe(204);
+  });
+
+  it('paginates listKeys with exclusiveStartKey', async () => {
+    const r = await rig();
+    const kv = r.client.keyValueStore(KVS);
+    for (const k of ['a', 'b', 'c', 'd', 'e'])
+      await kv.setRecord({ key: k, value: k, contentType: 'text/plain' });
+    // another store's objects are never listed
+    r.s3.objects.set(`${WS}/key-value-stores/other/records/zz`, Buffer.from('x'));
+    const p1 = await kv.listKeys({ limit: 2 });
+    expect(p1.items.map((i) => i.key)).toEqual(['a', 'b']);
+    expect(p1.items[0]?.size).toBe(1);
+    expect(p1.isTruncated).toBe(true);
+    expect(p1.nextExclusiveStartKey).toBe('b');
+    const p2 = await kv.listKeys({ limit: 2, exclusiveStartKey: p1.nextExclusiveStartKey });
+    expect(p2.items.map((i) => i.key)).toEqual(['c', 'd']);
+    expect(p2.exclusiveStartKey).toBe('b');
+    const p3 = await kv.listKeys({ exclusiveStartKey: 'd' });
+    expect(p3.items.map((i) => i.key)).toEqual(['e']);
+    expect(p3.isTruncated).toBe(false);
+    expect(p3.count).toBe(1);
+  });
+
+  it('refuses a bad limit or exclusiveStartKey with 400', async () => {
+    const r = await rig();
+    for (const q of ['limit=0', 'limit=abc', 'exclusiveStartKey=a%2Fb']) {
+      const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/keys?${q}`);
+      expect([q, res.status]).toEqual([q, 400]);
+    }
+    expect(r.s3.seen).toHaveLength(0);
+  });
+
+  it('serves the run sub-resource forms of its own run', async () => {
+    const r = await rig();
+    const put = await raw(r, 'PUT', '/v2/actor-runs/run1/key-value-store/records/RR', {
+      body: '{"r":1}',
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(put.status).toBe(201);
+    expect(r.s3.objects.has(`${PREFIX}RR`)).toBe(true);
+    const get = await raw(r, 'GET', '/v2/actor-runs/run1/key-value-store/records/RR');
+    expect(await get.json()).toEqual({ r: 1 });
+    const keys = await raw(r, 'GET', '/v2/actor-runs/run1/key-value-store/keys');
+    expect(((await keys.json()) as { data: { items: unknown[] } }).data.items).toHaveLength(1);
+    expect(r.api.seen).toEqual([]);
+  });
+
+  it('answers 503 for the acts and actor-tasks run forms and never forwards them', async () => {
+    const r = await rig();
+    for (const p of [
+      '/v2/acts/a1/runs/last/key-value-store/records/OUTPUT',
+      '/v2/acts/a1/runs/run1/key-value-store/records/OUTPUT',
+      '/v2/actor-tasks/t1/runs/last/key-value-store/records/OUTPUT',
+      '/v2/actor-tasks/t1/runs/last/key-value-store/keys',
+    ]) {
+      for (const method of ['GET', 'PUT', 'DELETE']) {
+        const res = await raw(r, method, p, method === 'PUT' ? { body: 'x' } : {});
+        expect([method, p, res.status]).toEqual([method, p, 503]);
+      }
+    }
+    expect(r.api.seen).toEqual([]);
+    expect(r.s3.seen).toHaveLength(0);
+  });
+
+  it('answers 503 and never forwards a record request without the run token', async () => {
+    const r = await rig();
+    for (const headers of [{}, { authorization: 'Bearer someone_else' }]) {
+      const res = await fetch(`${r.base}/v2/key-value-stores/${KVS}/records/OUTPUT`, { headers });
+      expect(res.status).toBe(503);
+    }
+    expect(r.api.seen).toEqual([]);
+    expect(r.s3.seen).toHaveLength(0);
+  });
+
+  it('answers 405 to a method it does not serve, without forwarding', async () => {
+    const r = await rig();
+    const res = await raw(r, 'POST', `/v2/key-value-stores/${KVS}/records/OUTPUT`, { body: 'x' });
+    expect(res.status).toBe(405);
+    const keys = await raw(r, 'DELETE', `/v2/key-value-stores/${KVS}/keys`);
+    expect(keys.status).toBe(405);
+    expect(r.api.seen).toEqual([]);
+  });
+
+  it('forwards another store, another run and the metadata routes untouched', async () => {
+    const r = await rig();
+    for (const [method, p] of [
+      ['GET', '/v2/key-value-stores/other/records/OUTPUT'],
+      ['PUT', '/v2/key-value-stores/other/records/OUTPUT'],
+      ['GET', '/v2/key-value-stores/other/keys'],
+      ['GET', '/v2/actor-runs/run2/key-value-store/records/OUTPUT'],
+      ['GET', `/v2/key-value-stores/${KVS}`],
+      ['GET', `/v2/key-value-stores/${KVS}/records`],
+    ] as const) {
+      const res = await raw(r, method, p, method === 'PUT' ? { body: 'x' } : {});
+      expect([p, res.status]).toEqual([p, 200]);
+    }
+    expect(r.api.seen).toHaveLength(6);
+    expect(r.s3.seen).toHaveLength(0);
+  });
+
+  it('answers 403 storage-refused when the bucket refuses a write, and asks for a retest', async () => {
+    const r = await rig();
+    r.s3.always = 403;
+    const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/OUTPUT`, {
+      body: 'x',
+      headers: { 'content-type': 'text/plain' },
+    });
+    expect(res.status).toBe(403);
+    const j = (await res.json()) as { error: { type: string; message: string } };
+    expect(j.error.type).toBe('storage-refused');
+    expect(j.error.message).toContain('(access_denied)');
+    expect(r.permanent).toEqual(['access_denied']);
+    expect(r.api.seen).toEqual([]);
+  });
+
+  it('answers 503 for a bucket that fails to answer reads', async () => {
+    const r = await rig();
+    r.s3.readAlways = 500;
+    const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/OUTPUT`);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBeTruthy();
+  });
+
+  it('answers 503 for every record and key route of a blocked run', async () => {
+    const r = await rig({ blockAll: true, store: undefined });
+    for (const p of [
+      `/v2/key-value-stores/${KVS}/records/OUTPUT`,
+      `/v2/key-value-stores/${KVS}/keys`,
+      '/v2/actor-runs/run1/key-value-store/records/OUTPUT',
+    ]) {
+      const res = await raw(r, 'GET', p);
+      expect([p, res.status]).toEqual([p, 503]);
+    }
+    expect(r.api.seen).toEqual([]);
+  });
+
+  it('answers 503 for a run with no bucket store', async () => {
+    const r = await rig({ store: undefined });
+    const res = await raw(r, 'GET', `/v2/key-value-stores/${KVS}/records/OUTPUT`);
+    expect(res.status).toBe(503);
+  });
+
+  it('serves a store named <name>~<id> from the same objects', async () => {
+    const r = await rig();
+    await r.client
+      .keyValueStore(KVS)
+      .setRecord({ key: 'N', value: 'n', contentType: 'text/plain' });
+    const res = await raw(r, 'GET', `/v2/key-value-stores/mine~${KVS}/records/N`);
+    expect(await res.text()).toBe('n');
+    expect(r.api.seen).toEqual([]);
+  });
+
+  it('puts no credential, signed URL or object key in any answer', async () => {
+    const r = await rig();
+    const bodies: string[] = [];
+    const note = async (res: Response) => {
+      bodies.push(`${[...res.headers].join('\n')}\n${await res.text()}`);
+    };
+    const base = `/v2/key-value-stores/${KVS}`;
+    await note(
+      await raw(r, 'PUT', `${base}/records/K`, {
+        body: 'x',
+        headers: { 'content-type': 'text/plain' },
+      })
+    );
+    await note(await raw(r, 'GET', `${base}/records/K`));
+    await note(await raw(r, 'GET', `${base}/records/MISSING`));
+    await note(await raw(r, 'GET', `${base}/keys`));
+    r.s3.always = 403;
+    await note(await raw(r, 'PUT', `${base}/records/K`, { body: 'x' }));
+    r.s3.always = null;
+    r.s3.readAlways = 403;
+    await note(await raw(r, 'GET', `${base}/records/K`));
+    r.s3.readAlways = 500;
+    await note(await raw(r, 'GET', `${base}/records/K`));
+    await note(await raw(r, 'GET', `${base}/records/a%2Fb`));
+    const all = bodies.join('\n');
+    expect(findLeak([[all]])).toBeNull();
+    for (const secret of ['my-bucket', PREFIX, WS, 'X-Amz', r.s3.endpoint, '127.0.0.1:'])
+      if (secret !== '127.0.0.1:') expect(all).not.toContain(secret);
+  });
+
+  it('holds the bytes of a write while it is read, and releases them', async () => {
+    const held = new HeldBytes();
+    const r = await rig({ testing: { held } });
+    await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/H`, { body: 'x' });
+    expect(held.used).toBe(0);
+    expect(held.peak).toBeGreaterThan(0);
+  });
+
+  it('answers 503 past the in-flight write cap', async () => {
+    const r = await rig({ testing: { maxWrites: 0 } });
+    const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/H`, { body: 'x' });
+    expect(res.status).toBe(503);
+    expect(r.s3.seen).toHaveLength(0);
+  });
+});
+
+describe('the key guard on identity-derived parts', () => {
+  // the object key is built from the run's own workspace and store; a bad value is refused before any request
+  const bad = ['..', '.', '', '/lead', 'a//b', 'a\u0000b', 'a/../b', 'a\\b'];
+
+  it.each(bad)('refuses workspace %j for every operation', async (ws) => {
+    const r = await rig({ workspaceId: ws });
+    const base = `/v2/key-value-stores/${KVS}`;
+    for (const [method, p] of [
+      ['PUT', `${base}/records/K`],
+      ['GET', `${base}/records/K`],
+      ['HEAD', `${base}/records/K`],
+      ['DELETE', `${base}/records/K`],
+      ['GET', `${base}/keys`],
+    ] as const) {
+      const res = await raw(r, method, p, method === 'PUT' ? { body: 'x' } : {});
+      expect([ws, method, res.status < 500 ? res.status : 5]).toEqual([ws, method, 400]);
+    }
+    expect(r.s3.seen).toHaveLength(0);
+  });
+
+  it.each(['..', '.', 'a//b', 'a\u0000b'])(
+    'refuses store id %j for every operation',
+    async (id) => {
+      const r = await rig({ storeId: id });
+      // the bucket client's guard sees the key; the route itself is addressed by the id
+      const base = `/v2/key-value-stores/${encodeURIComponent(id)}`;
+      for (const [method, p] of [
+        ['PUT', `${base}/records/K`],
+        ['GET', `${base}/records/K`],
+        ['HEAD', `${base}/records/K`],
+        ['DELETE', `${base}/records/K`],
+        ['GET', `${base}/keys`],
+        ['GET', '/v2/actor-runs/run1/key-value-store/records/K'],
+      ] as const) {
+        const status = await exact(r, method, p, method === 'PUT' ? 'x' : undefined);
+        // a dot-segment route may be resolved away by the shim's own path rules and go to the API; the bucket sees nothing
+        if (/\/keys$/.test(p) && (id === '.' || id === '..')) continue;
+        expect([id, method, p, [200, 201, 204].includes(status)]).toEqual([id, method, p, false]);
+      }
+      expect(r.s3.seen).toHaveLength(0);
+    }
+  );
+});

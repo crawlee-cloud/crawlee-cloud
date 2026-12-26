@@ -54,6 +54,8 @@ import {
 } from './proxy/runProxy.js';
 import { LABEL_SHIM, RunShims, type ShimFactory, type ShimHandle } from './shim/runShim.js';
 import { DatasetPushInterceptor } from './shim/datasetPush.js';
+import { KvRecordsInterceptor, type RecordStore } from './shim/kvRecords.js';
+import { BucketError } from './bucket/client.js';
 import type { ShimInterceptor } from './shim/server.js';
 import { SegmentUploader, defaultSleep, type UploadOutcome } from './segments/uploader.js';
 import { putSegment } from './segments/put.js';
@@ -290,6 +292,11 @@ export class RunManager {
           contentType?: string,
           opts?: { signal?: AbortSignal; timeoutMs?: number }
         ) => Promise<void>;
+        /** What a private run's records need beyond segments (without them the run's record routes answer 503). */
+        getObject?: RecordStore['getObject'];
+        head?: RecordStore['head'];
+        delete?: RecordStore['delete'];
+        listPage?: RecordStore['listPage'];
       };
       /** Whether this process runs in a container. Default: `/.dockerenv` exists. */
       inContainer?: () => boolean;
@@ -823,11 +830,14 @@ export class RunManager {
       void (async () => {
         if (c.running && c.labels[LABEL_SHIM] === '1') {
           try {
-            run.shim = await this.shims.restore(
-              this.runLabels(run),
-              c,
-              await this.restoredSegments(run, c)
-            );
+            run.shim = await this.shims.restore(this.runLabels(run), c, [
+              ...(await this.restoredSegments(run, c)),
+              ...this.recordsFor(
+                run,
+                c.env?.APIFY_TOKEN ?? '',
+                c.env?.APIFY_DEFAULT_KEY_VALUE_STORE_ID
+              ),
+            ]);
           } catch (e) {
             const why = e instanceof ProxySetupError ? e.message : 'unexpected error';
             // never a reason to fail the run: its API calls fail until it ends, the Actor itself keeps running
@@ -1028,7 +1038,7 @@ export class RunManager {
         await this.docker.createVolume(v, this.labels(run));
         if (await gone()) return;
       }
-      await this.putInput(spec);
+      await this.putInput(run, spec);
       if (await gone()) return;
       // a container with no network cannot reach a gateway: run it as asked, without one
       if (proxySpec && vetted.networkMode === 'none')
@@ -1063,7 +1073,10 @@ export class RunManager {
             this.runLabels(run),
             run.proxy?.networkId ?? null,
             (h) => (run.shim = h),
-            await this.segmentsFor(run, spec, token)
+            [
+              ...(await this.segmentsFor(run, spec, token)),
+              ...this.recordsFor(run, token, spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID),
+            ]
           )
           .catch((e: unknown) => {
             if (e instanceof NetworkPoolsError) this.noNetworkUntil = Date.now() + NO_NETWORK_MS;
@@ -1242,9 +1255,52 @@ export class RunManager {
     }
   }
 
-  private async putInput(spec: JobSpec, key = 'INPUT'): Promise<void> {
+  /** The record routes of a private run's default store, served from the bucket; none for another mode. */
+  private recordsFor(
+    run: Run,
+    token: string | undefined,
+    storeId: string | undefined
+  ): ShimInterceptor[] {
+    if (run.storage !== 'private') return [];
+    const client = this.deps.bucketClient;
+    const usable =
+      !!client?.getObject &&
+      !!client.head &&
+      !!client.delete &&
+      !!client.listPage &&
+      !!storeId &&
+      SEGMENT_ID.test(storeId) &&
+      SEGMENT_ID.test(run.runId);
+    if (!usable)
+      this.log(`run ${run.runId}: its records cannot be served from a bucket; they are refused`);
+    const c = client;
+    const store: RecordStore | undefined =
+      usable && c?.getObject && c.head && c.delete && c.listPage
+        ? {
+            put: (k, b, t) => c.put(k, b, t),
+            getObject: (k, o) => c.getObject!(k, o),
+            head: (k) => c.head!(k),
+            delete: (k) => c.delete!(k),
+            listPage: (p, o) => c.listPage!(p, o),
+          }
+        : undefined;
+    return [
+      new KvRecordsInterceptor({
+        storeId: storeId ?? '',
+        runId: run.runId,
+        workspaceId: this.id.workspaceId,
+        token: token ?? '',
+        store,
+        blockAll: !store,
+        onPermanent: () => this.retestBucket(),
+      }),
+    ];
+  }
+
+  private async putInput(run: Run, spec: JobSpec, key = 'INPUT'): Promise<void> {
     if (!spec.input) return;
     const store = spec.env.APIFY_DEFAULT_KEY_VALUE_STORE_ID;
+    if (run.storage === 'private') return this.putPrivateInput(spec, key, store);
     const token = spec.env.APIFY_TOKEN;
     // the runner's own call goes to the API it enrolled with, never to an address the spec names: the token and the
     // access headers must not leave for a host the spec chose
@@ -1270,6 +1326,38 @@ export class RunManager {
       }
     );
     if (!res.ok) throw new Error(`storing the input failed (HTTP ${res.status})`);
+  }
+
+  /** A private run's INPUT goes to the runner's bucket, never to the API. Failures say nothing of the bucket. */
+  private async putPrivateInput(
+    spec: JobSpec,
+    key: string,
+    store: string | undefined
+  ): Promise<void> {
+    const input = spec.input;
+    if (!input) return;
+    const client = this.deps.bucketClient;
+    const failed = new Error('the input could not be stored');
+    if (!client || !store || !SEGMENT_ID.test(store)) throw failed;
+    const body =
+      input.encoding === 'base64'
+        ? Buffer.from(input.value, 'base64')
+        : Buffer.from(input.value, 'utf8');
+    if (body.length > MAX_INPUT_BYTES) throw new Error('the input is too large');
+    try {
+      await client.put(
+        `${this.id.workspaceId}/key-value-stores/${store}/records/${key}`,
+        body,
+        input.contentType
+      );
+    } catch (e) {
+      if (
+        e instanceof BucketError &&
+        (e.code === 'access_denied' || e.code === 'no_such_bucket' || e.code === 'redirect')
+      )
+        void this.retestBucket();
+      throw failed;
+    }
   }
 
   // ── metamorph and reboot ──
@@ -1596,7 +1684,7 @@ export class RunManager {
         await this.docker.createVolume(v, this.labels(run));
       }
       const inputKey = `INPUT-METAMORPH-${n}`;
-      if (spec.input) await this.putInput(spec, inputKey);
+      if (spec.input) await this.putInput(run, spec, inputKey);
       if (await this.transformGone(run)) return 'ended';
       if (spec.input) run.inputKey = inputKey;
       const px = noNet ? null : run.proxy;

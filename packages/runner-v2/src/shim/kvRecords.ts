@@ -1,0 +1,475 @@
+/**
+ * Serves the Actor's records and key listing for its run's default key-value store from the runner's own bucket,
+ * for a private run (the platform holds none of that data).
+ *
+ *  - `GET`, `HEAD`, `PUT` and `DELETE` on `/v2/key-value-stores/<defaultKvsId>/records/<key>` and
+ *    `GET /v2/key-value-stores/<defaultKvsId>/keys`, and the same two forms under
+ *    `/v2/actor-runs/<ownRunId>/key-value-store/`, carrying THIS run's own token, are answered here. The object key
+ *    is built from the run's own identity (`<workspace>/key-value-stores/<store>/records/<key>`); the request names
+ *    only the record key, decoded once and held to the platform's rule (1..256 characters of letters, digits and
+ *    `!-_.'()`), so a host-supplied or hostile key cannot reach another object.
+ *  - A record body is decoded (gzip, br, deflate) and stored as identity bytes with the request's content type as
+ *    object metadata; at most 9 MiB.
+ *  - The "latest run" forms (`/v2/acts|actor-tasks/<id>/runs/<id>/key-value-store/...`) cannot be resolved here and
+ *    answer 503; they are never forwarded. A request for another store or run, and every metadata route, returns
+ *    `undefined` before the body is read and goes to the API untouched (which answers a private run's records 409).
+ *    With `blockAll` (no usable bucket) every record and key route of the run answers 503.
+ *  - Answers carry fixed texts: never a credential, a signed URL, an object key or a bucket's own message.
+ */
+import { createHash, timingSafeEqual } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import { PassThrough, pipeline, type Readable, type Transform, Writable } from 'node:stream';
+import { BucketError } from '../bucket/client.js';
+import { bodyDecoder, limit } from './forward.js';
+import type { HeldBytes } from './datasetPush.js';
+import {
+  MAX_HELD_PER_RUN,
+  brotliWindowGuard,
+  dropBody,
+  invalid,
+  json,
+  processHeld,
+  requestToken,
+  tooLarge,
+  unavailable,
+  unescapeUnreserved,
+} from './datasetPush.js';
+import type { ShimInterceptor, ShimRequest } from './server.js';
+
+/** The largest record. */
+export const MAX_RECORD_BYTES = 9 * 1024 * 1024;
+/** Keys in one listing. */
+export const MAX_LIST_KEYS = 1000;
+/** Record writes read at once, per run. */
+export const MAX_RECORD_WRITES = 8;
+const BODY_IDLE_MS = 60_000;
+const BODY_DEADLINE_MS = 5 * 60_000;
+const CHUNK_OVERHEAD = 64;
+/** Record keys: 1..256 characters of letters, digits and `!-_.'()`. */
+const RECORD_KEY = /^[a-zA-Z0-9!\-_.'()]{1,256}$/;
+const PRINTABLE = /^[\x20-\x7e]{1,200}$/;
+
+/** What the interceptor needs of the bucket. */
+export interface RecordStore {
+  put(key: string, body: Buffer, contentType?: string): Promise<void>;
+  getObject(
+    key: string,
+    opts?: { maxBytes?: number }
+  ): Promise<{ body: Buffer; contentType?: string }>;
+  head(key: string): Promise<{ size: number; contentType?: string }>;
+  delete(key: string): Promise<void>;
+  listPage(
+    prefix: string,
+    opts?: { limit?: number; startAfter?: string }
+  ): Promise<{ items: { key: string; size: number }[]; truncated: boolean }>;
+}
+
+export interface KvRecordsOptions {
+  /** The run's default store: the only one served. */
+  storeId: string;
+  /** The run's id: `/v2/actor-runs/<runId>/key-value-store/...` is the same store. */
+  runId: string;
+  /** The workspace the run belongs to (a part of every object key). */
+  workspaceId: string;
+  /** The run's own API token: only a request carrying it is served. */
+  token: string;
+  /** The bucket; absent (or `blockAll`) answers 503. */
+  store?: RecordStore | undefined;
+  /** Every record and key route of the run answers 503, whatever the token. */
+  blockAll?: boolean;
+  /** The bucket answered with a permanent refusal (credentials, bucket, redirect): the owner may retest it. */
+  onPermanent?: (code: string) => void;
+  /** @internal Tests only. */
+  testing?: {
+    maxRecordBytes?: number;
+    maxWrites?: number;
+    bodyIdleMs?: number;
+    held?: HeldBytes;
+    maxHeldPerRun?: number;
+  };
+}
+
+const STORE_RECORD = /^\/v2\/key-value-stores\/([^/]+)\/records\/([^/]+)$/;
+const STORE_KEYS = /^\/v2\/key-value-stores\/([^/]+)\/keys$/;
+const RUN_RECORD = /^\/v2\/actor-runs\/([^/]+)\/key-value-store\/records\/([^/]+)$/;
+const RUN_KEYS = /^\/v2\/actor-runs\/([^/]+)\/key-value-store\/keys$/;
+const LAST_RUN =
+  /^\/v2\/(?:acts|actor-tasks)\/[^/]+\/runs\/[^/]+\/key-value-store\/(?:records\/[^/]+|keys)$/;
+
+const digest = (v: string) => createHash('sha256').update(v).digest();
+const stopping = () => unavailable(5, 'record storage is not available right now');
+const notFound = () => json(404, 'record-not-found', 'Record was not found');
+const methodNotAllowed = (allow: string) =>
+  json(405, 'method-not-allowed', 'the method is not supported here', { allow });
+
+type Target =
+  | { kind: 'record'; key: string }
+  | { kind: 'keys' }
+  | { kind: 'badKey' }
+  | { kind: 'last' }
+  | undefined;
+
+type Read = { ok: true; body: Buffer } | { ok: false; answer: Response };
+
+export class KvRecordsInterceptor implements ShimInterceptor {
+  private readonly tokenDigest: Buffer;
+  private readonly held: HeldBytes;
+  private mine = 0;
+  private writes = 0;
+
+  constructor(private readonly o: KvRecordsOptions) {
+    this.tokenDigest = digest(o.token);
+    this.held = o.testing?.held ?? processHeld;
+  }
+
+  private ownRequest(req: ShimRequest, query: string): boolean {
+    const t = requestToken(req.headers, query);
+    return t !== undefined && timingSafeEqual(digest(t), this.tokenDigest);
+  }
+
+  /** `<name>~<id>` and `<name>%2F<id>` reach store `<id>` through the API. */
+  private ownStore(seg: string): boolean {
+    let id: string;
+    try {
+      id = decodeURIComponent(seg);
+    } catch {
+      return false;
+    }
+    if (id === this.o.storeId) return true;
+    const at = id.lastIndexOf('~');
+    return at >= 0 && id.slice(at + 1) === this.o.storeId;
+  }
+
+  private target(decoded: string): Target {
+    if (LAST_RUN.test(decoded)) return { kind: 'last' };
+    const rec = STORE_RECORD.exec(decoded);
+    if (rec && this.ownStore(rec[1]!)) return this.recordTarget(rec[2]!);
+    const keys = STORE_KEYS.exec(decoded);
+    if (keys && this.ownStore(keys[1]!)) return { kind: 'keys' };
+    const run = RUN_RECORD.exec(decoded);
+    if (run && run[1] === this.o.runId) return this.recordTarget(run[2]!);
+    const runKeys = RUN_KEYS.exec(decoded);
+    if (runKeys && runKeys[1] === this.o.runId) return { kind: 'keys' };
+    return undefined;
+  }
+
+  private recordTarget(seg: string): Target {
+    let key: string;
+    try {
+      key = decodeURIComponent(seg);
+    } catch {
+      return { kind: 'badKey' };
+    }
+    return RECORD_KEY.test(key) ? { kind: 'record', key } : { kind: 'badKey' };
+  }
+
+  async beforeForward(req: ShimRequest): Promise<Response | undefined> {
+    const q = req.url.indexOf('?');
+    const path = q < 0 ? req.url : req.url.slice(0, q);
+    const query = q < 0 ? '' : req.url.slice(q + 1);
+    const decoded = unescapeUnreserved(path)
+      .replace(/\/{2,}/g, '/')
+      .replace(/(.)\/$/, '$1');
+    const target = this.target(decoded);
+    if (!target) return undefined;
+    const raw = req.body as IncomingMessage;
+    if (target.kind === 'last' || this.o.blockAll || !this.o.store) {
+      dropBody(raw);
+      return stopping();
+    }
+    // a request without the run's token is not the Actor's: a private run's records are never the API's
+    if (!this.ownRequest(req, query)) {
+      dropBody(raw);
+      return stopping();
+    }
+    if (target.kind === 'badKey') {
+      dropBody(raw);
+      return invalid('the record key is not valid');
+    }
+    const store = this.o.store;
+    if (target.kind === 'keys') {
+      dropBody(raw);
+      if (req.method !== 'GET') return methodNotAllowed('GET');
+      return this.listKeys(store, query);
+    }
+    const objectKey = this.objectKey(target.key);
+    switch (req.method) {
+      case 'GET':
+        dropBody(raw);
+        return this.guard(() => this.get(store, objectKey));
+      case 'HEAD':
+        dropBody(raw);
+        return this.guard(() => this.head(store, objectKey));
+      case 'DELETE':
+        dropBody(raw);
+        return this.guard(async () => {
+          await store.delete(objectKey);
+          return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
+        });
+      case 'PUT':
+        return this.put(store, objectKey, req);
+      default:
+        dropBody(raw);
+        return methodNotAllowed('GET, HEAD, PUT, DELETE');
+    }
+  }
+
+  private prefix(): string {
+    return `${this.o.workspaceId}/key-value-stores/${this.o.storeId}/records/`;
+  }
+
+  private objectKey(key: string): string {
+    return this.prefix() + key;
+  }
+
+  private async guard(f: () => Promise<Response>): Promise<Response> {
+    try {
+      return await f();
+    } catch (e) {
+      return this.failure(e);
+    }
+  }
+
+  /** Fixed answers for a bucket failure: nothing of the error's text, the bucket or its keys is passed on. */
+  private failure(e: unknown): Response {
+    if (!(e instanceof BucketError))
+      return unavailable(5, 'the record could not be stored right now');
+    switch (e.code) {
+      case 'not_found':
+        return notFound();
+      case 'access_denied':
+      case 'no_such_bucket':
+      case 'redirect':
+        try {
+          this.o.onPermanent?.(e.code);
+        } catch {
+          // a hook of the owner must not break the answer
+        }
+        return json(403, 'storage-refused', `record storage refused the request (${e.code})`);
+      case 'bad_request':
+        // refused by the client's key guard before any request
+        if (e.status === null) return invalid('the record key is not valid');
+        return unavailable(5, 'the record could not be stored right now');
+      case 'too_large':
+      case 'content_encoded':
+        return json(500, 'internal-error', 'the record could not be read');
+      default:
+        return unavailable(5, 'the record could not be stored right now');
+    }
+  }
+
+  private async get(store: RecordStore, key: string): Promise<Response> {
+    const obj = await store.getObject(key, {
+      maxBytes: this.o.testing?.maxRecordBytes ?? MAX_RECORD_BYTES,
+    });
+    return new Response(new Uint8Array(obj.body), {
+      status: 200,
+      headers: { 'content-type': safeType(obj.contentType), 'cache-control': 'no-store' },
+    });
+  }
+
+  private async head(store: RecordStore, key: string): Promise<Response> {
+    try {
+      const h = await store.head(key);
+      return new Response(null, {
+        status: 200,
+        headers: {
+          'content-type': safeType(h.contentType),
+          'content-length': String(h.size),
+          'cache-control': 'no-store',
+        },
+      });
+    } catch (e) {
+      // HEAD answers carry no body
+      if (e instanceof BucketError && e.code === 'not_found')
+        return new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } });
+      return this.failure(e);
+    }
+  }
+
+  private async listKeys(store: RecordStore, query: string): Promise<Response> {
+    const params = new URLSearchParams(query);
+    const rawLimit = params.get('limit');
+    let lim = MAX_LIST_KEYS;
+    if (rawLimit !== null && rawLimit !== '') {
+      if (!/^\d{1,9}$/.test(rawLimit) || Number(rawLimit) < 1)
+        return invalid('limit must be a positive integer');
+      lim = Math.min(Number(rawLimit), MAX_LIST_KEYS);
+    }
+    const start = params.get('exclusiveStartKey');
+    if (start !== null && start !== '' && !RECORD_KEY.test(start))
+      return invalid('exclusiveStartKey is not a valid record key');
+    const prefix = this.prefix();
+    return this.guard(async () => {
+      const page = await store.listPage(prefix, {
+        limit: lim,
+        ...(start ? { startAfter: prefix + start } : {}),
+      });
+      const items: { key: string; size: number }[] = [];
+      for (const it of page.items) {
+        if (!it.key.startsWith(prefix)) continue;
+        const k = it.key.slice(prefix.length);
+        if (RECORD_KEY.test(k)) items.push({ key: k, size: it.size });
+      }
+      const next = page.truncated && items.length > 0 ? items[items.length - 1]!.key : null;
+      return new Response(
+        JSON.stringify({
+          data: {
+            items,
+            count: items.length,
+            limit: lim,
+            exclusiveStartKey: start || null,
+            isTruncated: next !== null,
+            nextExclusiveStartKey: next,
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+        }
+      );
+    });
+  }
+
+  private async put(store: RecordStore, key: string, req: ShimRequest): Promise<Response> {
+    const raw = req.body as IncomingMessage;
+    const ct = req.headers['content-type'];
+    let type = 'application/octet-stream';
+    if (ct !== undefined) {
+      const v = Array.isArray(ct) ? ct[0]! : ct;
+      if (v.trim() !== '') {
+        if (!PRINTABLE.test(v.trim())) {
+          dropBody(raw);
+          return invalid('the content type is not valid');
+        }
+        type = v.trim();
+      }
+    }
+    if (this.writes >= (this.o.testing?.maxWrites ?? MAX_RECORD_WRITES)) {
+      dropBody(raw);
+      return unavailable(1, 'too many records are being written');
+    }
+    this.writes++;
+    let charged = 0;
+    try {
+      const read = await this.read(raw, req.headers['content-encoding'], (n) => {
+        const c = n + CHUNK_OVERHEAD;
+        if (this.mine + c > (this.o.testing?.maxHeldPerRun ?? MAX_HELD_PER_RUN)) return false;
+        if (!this.held.tryAdd(c)) return false;
+        charged += c;
+        this.mine += c;
+        return true;
+      });
+      if (!read.ok) {
+        if (!raw.complete) dropBody(raw);
+        return read.answer;
+      }
+      try {
+        await store.put(key, read.body, type);
+      } catch (e) {
+        return this.failure(e);
+      }
+      return new Response(null, { status: 201, headers: { 'cache-control': 'no-store' } });
+    } finally {
+      this.held.sub(charged);
+      this.mine -= charged;
+      this.writes--;
+    }
+  }
+
+  /** Reads and decodes the body, within the size, held-memory and idle limits. */
+  private read(
+    req: IncomingMessage,
+    encoding: string | undefined,
+    hold: (n: number) => boolean
+  ): Promise<Read> {
+    const max = this.o.testing?.maxRecordBytes ?? MAX_RECORD_BYTES;
+    const decoder = bodyDecoder(encoding);
+    if (decoder === undefined)
+      return Promise.resolve({
+        ok: false,
+        answer: json(415, 'unsupported-media-type', 'the content encoding is not supported'),
+      });
+    const cl = Number(req.headers['content-length']);
+    if (Number.isFinite(cl) && cl > max) return Promise.resolve({ ok: false, answer: tooLarge() });
+    const brotli = (encoding ?? '').trim().toLowerCase() === 'br';
+    return new Promise<Read>((resolve) => {
+      const chunks: Buffer[] = [];
+      let busy = false;
+      let idle: NodeJS.Timeout | undefined;
+      const arm = () => {
+        clearTimeout(idle);
+        idle = setTimeout(
+          () => req.destroy(new Error('stalled')),
+          this.o.testing?.bodyIdleMs ?? BODY_IDLE_MS
+        ).unref();
+      };
+      const sink = new Writable({
+        write: (c: Buffer, _e, cb) => {
+          if (!hold(c.length)) {
+            busy = true;
+            return cb(new Error('too much held'));
+          }
+          chunks.push(c);
+          cb();
+        },
+      });
+      const source = new PassThrough();
+      req.on('error', (e) => source.destroy(e));
+      req.once('close', () => {
+        if (!req.complete) source.destroy(new Error('aborted'));
+      });
+      req.pipe(source);
+      const stages: Array<Readable | Transform | Writable> = [source, limit(max)];
+      if (decoder) {
+        if (brotli) stages.push(brotliWindowGuard());
+        stages.push(decoder, limit(max));
+      }
+      stages.push(sink);
+      let done = false;
+      arm();
+      const cut = setTimeout(() => source.destroy(new Error('deadline')), BODY_DEADLINE_MS);
+      cut.unref();
+      req.on('data', () => {
+        if (!done) arm();
+      });
+      pipeline(
+        stages as [Readable, ...Transform[], Writable],
+        (e: NodeJS.ErrnoException | null) => {
+          done = true;
+          clearTimeout(idle);
+          clearTimeout(cut);
+          if (!e) return resolve({ ok: true, body: Buffer.concat(chunks) });
+          if (busy)
+            return resolve({
+              ok: false,
+              answer: unavailable(1, 'too many records are being written'),
+            });
+          if (e.code === 'ERR_DECODED_TOO_LARGE') return resolve({ ok: false, answer: tooLarge() });
+          if (e.code === 'ERR_BROTLI_WINDOW')
+            return resolve({
+              ok: false,
+              answer: json(413, 'payload-too-large', 'the brotli window is too large'),
+            });
+          if (
+            !req.complete &&
+            (req.destroyed ||
+              e.message === 'stalled' ||
+              e.message === 'deadline' ||
+              e.code === 'ECONNRESET')
+          )
+            return resolve({
+              ok: false,
+              answer: json(408, 'request-timeout', 'the request body stalled'),
+            });
+          resolve({ ok: false, answer: invalid('the body could not be decoded') });
+        }
+      );
+    });
+  }
+}
+
+/** A stored content type is answered only when it is plain printable text. */
+function safeType(t: string | undefined): string {
+  return t && PRINTABLE.test(t) ? t : 'application/octet-stream';
+}
