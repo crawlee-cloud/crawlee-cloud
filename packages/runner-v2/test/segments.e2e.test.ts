@@ -99,6 +99,8 @@ interface Rig {
   posts: string[];
   shims: ApiShim[];
   link: { connected: boolean; feature: boolean };
+  /** Makes the next shims fail to start (a restore that throws). */
+  shimFails?: boolean;
   /** Delay for the next `segment_reported` answers, in ms. */
   reportDelay: { ms: number; drop?: boolean };
   rm: RunManager;
@@ -204,6 +206,7 @@ async function rig(o: Opts = {}): Promise<Rig> {
         fetch: () => Promise.resolve(new Response(null, { status: 200 })),
         proxyGateway: gw,
         apiShim: (so: ShimOptions) => {
+          if (r.shimFails) throw new Error('no shim today');
           const s = new ApiShim({ ...so, host: '127.0.0.1' });
           r.shims.push(s);
           cleanup.push(() => s.close());
@@ -951,24 +954,27 @@ describe('storage modes through the run manager', () => {
   it.each([
     ['without a mode record', true],
     ['with segments=0 on the container', false],
-  ])('a restored private container %s stays blocked and forwards nothing', async (_n, dropRecord) => {
-    const r = await rig();
-    await r.start(spec({ storageMode: 'private' }));
-    r.rm.dispose();
-    await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
-    if (dropRecord) await rmDir(modeFile(r));
-    else {
-      const c = r.docker.containers.get(r.docker.first);
-      if (c) c.req.labels[LABEL_SEGMENTS] = '0';
+  ])(
+    'a restored private container %s stays blocked and forwards nothing',
+    async (_n, dropRecord) => {
+      const r = await rig();
+      await r.start(spec({ storageMode: 'private' }));
+      r.rm.dispose();
+      await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
+      if (dropRecord) await rmDir(modeFile(r));
+      else {
+        const c = r.docker.containers.get(r.docker.first);
+        if (c) c.req.labels[LABEL_SEGMENTS] = '0';
+      }
+      r.make();
+      expect(await r.rm.recover()).toBe(1);
+      await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+      expect(await raw(r, '/v2/datasets/ds1/items')).toBe(503);
+      expect(await raw(r, '/v2/datasets/named-ds/items')).toBe(503);
+      expect(forwarded(r)).toEqual([]);
+      expect(uploads(r)).toHaveLength(0);
     }
-    r.make();
-    expect(await r.rm.recover()).toBe(1);
-    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
-    expect(await raw(r, '/v2/datasets/ds1/items')).toBe(503);
-    expect(await raw(r, '/v2/datasets/named-ds/items')).toBe(503);
-    expect(forwarded(r)).toEqual([]);
-    expect(uploads(r)).toHaveLength(0);
-  });
+  );
 
   it.each([
     ['host to private', undefined, 'private'],
@@ -991,4 +997,45 @@ describe('storage modes through the run manager', () => {
     await until(() => r.docker.calls.filter((c) => c.startsWith('createContainer')).length === 2);
     expect(r.statuses()).not.toContain('FAILED');
   });
+
+  it('a recovered private run whose shim could not be restored is refused on metamorph: spec_storage_changed', async () => {
+    const r = await rig();
+    await r.start(spec({ storageMode: 'private' }));
+    r.rm.dispose();
+    r.shimFails = true;
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await pause(50);
+    r.rm.onMetamorph(metamorph(other({ storageMode: 'private' })));
+    await until(() => r.statuses().includes('FAILED'));
+    expect(String(lastStatus(r)?.statusMessage)).toMatch(/spec_storage_changed/);
+  });
+
+  it('a restored host-storage run with no record keeps the dataset its label names, not the env one', async () => {
+    const r = await rig();
+    await r.start();
+    r.rm.dispose();
+    await until(() => r.shims[0] && (r.shims[0] as unknown as { closed: boolean }).closed);
+    await rmDir(modeFile(r));
+    const c = r.docker.containers.get(r.docker.first);
+    if (c?.req.env) c.req.env.APIFY_DEFAULT_DATASET_ID = 'ds9';
+    r.make();
+    expect(await r.rm.recover()).toBe(1);
+    await until(() => r.shims.length === 2 && r.shims[1].address !== null);
+    expect(await raw(r, '/v2/datasets/ds1/items')).toBe(503);
+    expect(forwarded(r)).toEqual([]);
+  });
+
+  it.each(['/v2/datasets/ds1/items/', '/v2//datasets/ds1/items', '/v2/datasets//ds1/items/'])(
+    'a private run: %s is the same route, never forwarded',
+    async (path) => {
+      const r = await rig();
+      await r.start(spec({ storageMode: 'private' }));
+      const st = await raw(r, path);
+      expect([201, 503]).toContain(st);
+      expect(forwarded(r)).toEqual([]);
+      expect(await raw(r, path.replace('ds1', 'named'))).toBe(503);
+      expect(forwarded(r)).toEqual([]);
+    }
+  );
 });

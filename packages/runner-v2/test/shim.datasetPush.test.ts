@@ -704,14 +704,9 @@ describe("dataset push: the host's push route", () => {
 });
 
 describe('dataset push: which paths', () => {
-  it('other spellings of the path are forwarded; an unreserved escape is taken', async () => {
+  it('other spellings (case, a suffix) are forwarded; an unreserved escape is taken', async () => {
     const r = await rig();
-    for (const p of [
-      `/v2/datasets/${DS}/items/`,
-      `/v2/datasets//${DS}/items`,
-      `/v2/datasets/DS1/items`,
-      `/v2/datasets/${DS};x/items`,
-    ]) {
+    for (const p of [`/v2/datasets/DS1/items`, `/v2/datasets/${DS};x/items`]) {
       const res = await fetch(`${r.base}${p}`, {
         method: 'POST',
         headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
@@ -1067,5 +1062,36 @@ describe('dataset push: blockOthers (a private run)', () => {
     const r = await rig();
     expect((await post(r, '[{"a":1}]', {}, 'other')).status).toBe(200);
     expect(noRunId(r)).toHaveLength(1);
+  });
+
+  it.each([
+    `/v2/datasets/${DS}/items/`,
+    `/v2//datasets/${DS}/items`,
+    `/v2/datasets//${DS}/items//`,
+  ])('the odd spelling %s is the same route: taken over, not forwarded', async (path) => {
+    const r = await rig();
+    const res = await fetch(r.base + path, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: '[{"a":1}]',
+    });
+    expect(res.status).toBe(201);
+    expect(uploads(r)).toHaveLength(1);
+    expect(noRunId(r)).toEqual([]);
+  });
+
+  it.each([
+    '/v2/datasets/other/items/',
+    '/v2//datasets/other/items',
+    '/v2/actor-runs//x/dataset/items/',
+  ])('blockOthers: the odd spelling %s of another dataset is 503', async (path) => {
+    const r = await rig({ push: { blockOthers: true } });
+    const res = await fetch(r.base + path, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: '[{"a":1}]',
+    });
+    expect(res.status).toBe(503);
+    expect(noRunId(r)).toEqual([]);
   });
 });

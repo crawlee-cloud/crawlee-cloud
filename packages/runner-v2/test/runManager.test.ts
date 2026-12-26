@@ -3039,7 +3039,11 @@ describe('RunManager: bucket storage modes', () => {
     rm.onOffer(
       offer(
         mode('private', {
-          env: { APIFY_TOKEN: 'tok', APIFY_DEFAULT_DATASET_ID: 'ds1', ACTOR_DEFAULT_DATASET_ID: 'ds1' },
+          env: {
+            APIFY_TOKEN: 'tok',
+            APIFY_DEFAULT_DATASET_ID: 'ds1',
+            ACTOR_DEFAULT_DATASET_ID: 'ds1',
+          },
         })
       )
     );
@@ -3091,13 +3095,15 @@ describe('RunManager: bucket storage modes', () => {
     };
 
     it.each(['linked', 'private'])(
-      'a %s offer waits for the first result (at most 15 s) and is accepted when it is healthy',
+      'a %s offer waits for the first result (at most 8 s) and is accepted when it is healthy',
       async (m) => {
         const { st, bucket } = waiting();
         const rm = rig({ bucket });
         rm.onOffer(offer(mode(m)));
         expect(sent.some((x) => x.type === 'decline')).toBe(false);
-        expect(st.asked).toEqual([15_000]);
+        expect(st.asked).toHaveLength(1);
+        expect(st.asked[0]).toBeGreaterThan(7_500);
+        expect(st.asked[0]).toBeLessThanOrEqual(8_000);
         nothingReserved(rm);
         st.ok = true;
         st.release?.();
@@ -3116,7 +3122,7 @@ describe('RunManager: bucket storage modes', () => {
       nothingReserved(rm);
     });
 
-    it('a real health with no answer: bucket_unhealthy after 15 s, not before', async () => {
+    it('a real health with no answer: bucket_unhealthy after 8 s, not before', async () => {
       vi.useFakeTimers();
       try {
         const h = new BucketHealth(
@@ -3129,7 +3135,7 @@ describe('RunManager: bucket storage modes', () => {
         h.start();
         const rm = rig({ bucket: h });
         rm.onOffer(offer(mode('private')));
-        await vi.advanceTimersByTimeAsync(14_900);
+        await vi.advanceTimersByTimeAsync(7_900);
         expect(declined()).toBeUndefined();
         await vi.advanceTimersByTimeAsync(200);
         expect(declined()).toBe('bucket_unhealthy');
@@ -3137,6 +3143,89 @@ describe('RunManager: bucket storage modes', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    describe('against the host offer timeout', () => {
+      /** A health whose first result arrives `at` ms after the start (on the fake clock). */
+      const lateHealth = (at: number, ok: boolean) => {
+        const st = { done: false, ok: false, waiters: [] as Array<() => void> };
+        setTimeout(() => {
+          st.done = true;
+          st.ok = ok;
+          for (const w of st.waiters.splice(0)) w();
+        }, at);
+        return {
+          st,
+          bucket: {
+            ok: () => st.ok,
+            pending: () => !st.done,
+            settled: (ms: number) =>
+              new Promise<void>((r) => {
+                if (st.done) return r();
+                st.waiters.push(r);
+                setTimeout(r, ms);
+              }),
+          },
+        };
+      };
+      const fake = async (f: () => Promise<void>) => {
+        vi.useFakeTimers();
+        try {
+          await f();
+        } finally {
+          vi.useRealTimers();
+        }
+      };
+
+      it('a first result at 12 s: declined at 8 s, and no accept is ever sent', async () =>
+        fake(async () => {
+          const { bucket } = lateHealth(12_000, true);
+          const rm = rig({ bucket });
+          rm.onOffer(offer(mode('linked')));
+          await vi.advanceTimersByTimeAsync(7_900);
+          expect(declined()).toBeUndefined();
+          await vi.advanceTimersByTimeAsync(200);
+          expect(declined()).toBe('bucket_unhealthy');
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(sent.some((x) => x.type === 'accept')).toBe(false);
+          nothingReserved(rm);
+        }));
+
+      it('a first result at 3 s is accepted', async () =>
+        fake(async () => {
+          const { bucket } = lateHealth(3_000, true);
+          const rm = rig({ bucket });
+          rm.onOffer(offer(mode('private')));
+          await vi.advanceTimersByTimeAsync(3_100);
+          for (let i = 0; i < 20 && !sent.some((x) => x.type === 'accept'); i++)
+            await vi.advanceTimersByTimeAsync(50);
+          expect(sent.some((x) => x.type === 'accept')).toBe(true);
+          expect(declined()).toBeUndefined();
+        }));
+
+      it('lease_revoked during the wait: no accept, no reservation, no decline later', async () =>
+        fake(async () => {
+          const { bucket } = lateHealth(3_000, true);
+          const rm = rig({ bucket });
+          rm.onOffer(offer(mode('private')));
+          await vi.advanceTimersByTimeAsync(1_000);
+          rm.onRevoked('run1', 1);
+          await vi.advanceTimersByTimeAsync(12_000);
+          expect(sent.some((x) => x.type === 'accept')).toBe(false);
+          expect(declined()).toBeUndefined();
+          nothingReserved(rm);
+        }));
+
+      it('the same offer sent again while waiting does not start a second wait', async () =>
+        fake(async () => {
+          const { bucket } = lateHealth(3_000, false);
+          const rm = rig({ bucket });
+          const o = offer(mode('linked'));
+          rm.onOffer(o);
+          rm.onOffer(o);
+          await vi.advanceTimersByTimeAsync(3_100);
+          expect(sent.filter((x) => x.type === 'decline')).toHaveLength(1);
+        }));
     });
 
     it('an offer that arrives while the runner is draining after the wait is not started', async () => {

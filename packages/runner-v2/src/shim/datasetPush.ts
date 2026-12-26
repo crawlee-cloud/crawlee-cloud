@@ -297,7 +297,10 @@ export class DatasetPushInterceptor implements ShimInterceptor {
     if (req.method !== 'POST') return undefined;
     const q = req.url.indexOf('?');
     const path = q < 0 ? req.url : req.url.slice(0, q);
-    const decoded = unescapeUnreserved(path);
+    // `/v2//datasets/x/items/` is the same route to the API's router as the plain form
+    const decoded = unescapeUnreserved(path)
+      .replace(/\/{2,}/g, '/')
+      .replace(/(.)\/$/, '$1');
     const own = decoded === this.want || decoded === this.wantRun || this.namedOwn(decoded);
     const last = LAST_RUN_PATH.test(decoded);
     if (!own && !last) {

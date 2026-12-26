@@ -26,6 +26,7 @@ import {
   checkJobSpec,
   checkJobSpecProxy,
   MAX_REPORT_REF_LENGTH,
+  OFFER_TIMEOUT_MS,
   MAX_REPORT_REGISTRY_LENGTH,
   parseServerMessage,
   parseStorageMode,
@@ -118,6 +119,8 @@ export const LABEL_STORAGE = 'crawlee-cloud.storage';
 const SEGMENT_ID = /^[A-Za-z0-9]{1,64}$/;
 /** How long a linked or private offer waits for the first bucket self-test before it is judged. */
 const FIRST_SELF_TEST_WAIT_MS = 15_000;
+/** An offer is answered this long before the host's offer timeout. */
+const OFFER_ANSWER_MARGIN_MS = 2_000;
 
 /** The API's frame limit is 80 KB: stay clear of it, and of the 64 KB batch limit. */
 const MAX_FRAME_BYTES = 60_000;
@@ -243,6 +246,8 @@ export class RunManager {
   private watchdog: NodeJS.Timeout | null = null;
   /** The process is ending or the API let go of everything: no status goes out and no timer starts any more. */
   private disposed = false;
+  /** Offers waiting for the first self-test, as `runId:epoch`. */
+  private readonly waitingOffers = new Map<string, symbol>();
   private readonly proxies: RunProxies;
   private readonly shims: RunShims;
 
@@ -412,7 +417,7 @@ export class RunManager {
   // ── messages from the API ──
 
   /** `m` is a raw frame; anything but a well-formed offer is declined or dropped. */
-  onOffer(m: Record<string, unknown>, waited = false): void {
+  onOffer(m: Record<string, unknown>, waited = false, arrivedAt = Date.now()): void {
     const parsed = parseServerMessage(m);
     if (!parsed.ok || parsed.message.type !== 'offer') {
       if (typeof m.runId === 'string' && typeof m.epoch === 'number')
@@ -500,9 +505,23 @@ export class RunManager {
     // after the image checks, so a refused image keeps its own reason
     const storage = this.storageDecline(spec);
     if (storage === 'bucket_unhealthy' && !waited && this.deps.bucket?.pending?.()) {
-      // no self-test has finished yet (just started): give it a bounded time before judging
-      void (this.deps.bucket.settled?.(FIRST_SELF_TEST_WAIT_MS) ?? Promise.resolve()).then(() => {
-        if (!this.disposed) this.onOffer(m, true);
+      // no self-test has finished yet (just started): give it a bounded time before judging, and answer before the
+      // host gives the offer up (an accept after that would be for a withdrawn offer)
+      const key = `${runId}:${epoch}`;
+      if (this.waitingOffers.has(key)) return; // the same offer again
+      const token = Symbol(key);
+      this.waitingOffers.set(key, token);
+      const ms = Math.max(
+        0,
+        Math.min(
+          FIRST_SELF_TEST_WAIT_MS,
+          OFFER_TIMEOUT_MS - OFFER_ANSWER_MARGIN_MS - (Date.now() - arrivedAt)
+        )
+      );
+      void (this.deps.bucket.settled?.(ms) ?? Promise.resolve()).then(() => {
+        if (this.waitingOffers.get(key) !== token || this.disposed) return; // withdrawn meanwhile
+        this.waitingOffers.delete(key);
+        this.onOffer(m, true, arrivedAt);
       });
       return;
     }
@@ -584,6 +603,10 @@ export class RunManager {
 
   /** The API no longer holds this lease: stop the container at once and report nothing. */
   onRevoked(runId: string, epoch: number): void {
+    for (const k of [...this.waitingOffers.keys()]) {
+      const [r, e] = [k.slice(0, k.lastIndexOf(':')), Number(k.slice(k.lastIndexOf(':') + 1))];
+      if (r === runId && (epoch === 0 || epoch === e)) this.waitingOffers.delete(k);
+    }
     const run = this.runs.get(runId);
     if (!run || (epoch !== 0 && epoch !== run.epoch)) return;
     run.revoked = true;
@@ -1883,7 +1906,7 @@ export class RunManager {
   /** An interceptor that answers every dataset push of the run 503 (and, for a private run, every other one too). */
   private blocker(run: Run, dataset: string, token: string): ShimInterceptor {
     return new DatasetPushInterceptor({
-      datasetId: SEGMENT_ID.test(dataset) ? dataset : 'none',
+      datasetId: run.storage !== 'private' || SEGMENT_ID.test(dataset) ? dataset : 'none',
       runId: run.runId,
       token,
       blockAll: true,
@@ -1902,7 +1925,13 @@ export class RunManager {
     if (c.labels[LABEL_SEGMENTS] !== '1') {
       // a private run was never forwarded: without segment mode its pushes were blocked, and still are
       return run.storage === 'private'
-        ? [this.blocker(run, c.env?.APIFY_DEFAULT_DATASET_ID || dataset || '', c.env?.APIFY_TOKEN ?? '')]
+        ? [
+            this.blocker(
+              run,
+              c.env?.APIFY_DEFAULT_DATASET_ID || dataset || '',
+              c.env?.APIFY_TOKEN ?? ''
+            ),
+          ]
         : [];
     }
     const token = c.env?.APIFY_TOKEN;
@@ -1919,7 +1948,11 @@ export class RunManager {
     this.log(
       `run ${run.runId}: the container says its dataset goes to the host, but the runner has no matching record; its dataset pushes are refused`
     );
-    const own = c.env?.APIFY_DEFAULT_DATASET_ID || dataset;
+    // a host-storage run keeps the dataset its label names; a private one is blocked on the id the Actor was given
+    const own =
+      run.storage === 'private'
+        ? c.env?.APIFY_DEFAULT_DATASET_ID || dataset
+        : dataset || c.env?.APIFY_DEFAULT_DATASET_ID;
     if (!own && run.storage !== 'private') return [];
     return [this.blocker(run, own ?? '', token ?? '')];
   }
