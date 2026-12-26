@@ -270,6 +270,14 @@ export class KvRecordsInterceptor implements ShimInterceptor {
           // a hook of the owner must not break the answer
         }
         return json(403, 'storage-refused', `record storage refused the request (${e.code})`);
+      case 'bad_endpoint':
+        // a setup fault of the bucket: the owner may retest it, and the Actor is told to try again
+        try {
+          this.o.onPermanent?.(e.code);
+        } catch {
+          // a hook of the owner must not break the answer
+        }
+        return unavailable(5, 'the record could not be stored right now');
       case 'bad_request':
         // refused by the client's key guard before any request
         if (e.status === null) return invalid('the record key is not valid');

@@ -5,7 +5,7 @@ import { connect, type AddressInfo } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import { ApifyClient } from 'apify-client';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BucketClient } from '../src/bucket/client.js';
+import { BucketClient, BucketError } from '../src/bucket/client.js';
 import { BucketCredentials } from '../src/config.js';
 import { HeldBytes, dropBody } from '../src/shim/datasetPush.js';
 import { KvRecordsInterceptor, type KvRecordsOptions } from '../src/shim/kvRecords.js';
@@ -410,6 +410,21 @@ describe('records of the default store', () => {
     expect(j.error.message).toContain('(access_denied)');
     expect(r.permanent).toEqual(['access_denied']);
     expect(r.api.seen).toEqual([]);
+  });
+
+  it('answers 503 and asks for a retest when the bucket endpoint is bad', async () => {
+    const bad = new BucketError('bad_endpoint', 'put', null);
+    const store = {
+      put: () => Promise.reject(bad),
+      getObject: () => Promise.reject(bad),
+      head: () => Promise.reject(bad),
+      delete: () => Promise.reject(bad),
+      listPage: () => Promise.reject(bad),
+    };
+    const r = await rig({ store });
+    const res = await raw(r, 'PUT', `/v2/key-value-stores/${KVS}/records/OUTPUT`, { body: 'x' });
+    expect(res.status).toBe(503);
+    expect(r.permanent).toEqual(['bad_endpoint']);
   });
 
   it('answers 503 for a bucket that fails to answer reads', async () => {

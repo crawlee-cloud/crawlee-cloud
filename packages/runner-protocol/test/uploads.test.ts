@@ -3,6 +3,7 @@ import {
   RUNNER_FEATURES,
   BUCKET_SELF_TEST_CODES,
   parseStorageMode,
+  segmentKey,
   validateBucketSelfTest,
   RUNNER_FRAME_CAP_BYTES,
   UPLOAD_ERROR_CODES,
@@ -584,5 +585,22 @@ describe('validateBucketSelfTest', () => {
   it('is listed with dataset_preview in the runner features', () => {
     expect(RUNNER_FEATURES).toContain('bucket_self_test');
     expect(RUNNER_FEATURES).toContain('dataset_preview');
+  });
+});
+
+describe('segmentKey', () => {
+  const base = { workspaceId: 'ws1', datasetId: 'ds1', runId: 'run1', epoch: 2, seq: 7 };
+  it('is the exact layout, with an unpadded seq', () => {
+    expect(segmentKey(base)).toBe('ws1/datasets/ds1/run1/2/7.jsonl.gz');
+  });
+  it.each([
+    ['workspaceId', 'ws2'],
+    ['datasetId', 'ds2'],
+    ['runId', 'run2'],
+    ['epoch', 3],
+    ['seq', 8],
+  ] as const)('changes with %s', (field, v) => {
+    expect(segmentKey({ ...base, [field]: v })).not.toBe(segmentKey(base));
+    expect(segmentKey({ ...base, [field]: v })).toContain(String(v));
   });
 });

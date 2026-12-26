@@ -490,6 +490,20 @@ export function classifyUploadError(code: string): UploadErrorClass {
   }
 }
 
+/**
+ * The one key a runner accepts for a segment grant: `<workspaceId>/datasets/<datasetId>/<runId>/<epoch>/<seq>.jsonl.gz`
+ * (`epoch` and `seq` unpadded). A runner refuses any other key, in every storage mode.
+ */
+export function segmentKey(p: {
+  workspaceId: string;
+  datasetId: string;
+  runId: string;
+  epoch: number;
+  seq: number;
+}): string {
+  return `${p.workspaceId}/datasets/${p.datasetId}/${p.runId}/${p.epoch}/${p.seq}.jsonl.gz`;
+}
+
 // ---- spec: storage mode ----
 
 export type StorageMode = 'linked' | 'private' | 'host';
@@ -498,6 +512,10 @@ export type StorageMode = 'linked' | 'private' | 'host';
  * The job spec's `storageMode` as a closed choice. `linked` and `private` mean the runner uses its own bucket
  * credentials; any other string, or an absent field, is `host` (the host's own storage). A value that is neither a
  * string nor absent is malformed and gives null. The spec carries no bucket and no credentials.
+ *
+ * Rule for hosts: send `linked` or `private` only to a runner that has sent `bucket_self_test` with `ok: true` on the
+ * current connection. A runner without the feature never sends that frame and treats the value as the host's own
+ * storage, so it would write everything to host storage.
  */
 export function parseStorageMode(v: unknown): StorageMode | null {
   if (v === undefined) return 'host';

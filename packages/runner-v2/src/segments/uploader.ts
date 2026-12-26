@@ -17,6 +17,7 @@ import {
   MAX_SEGMENT_SEQ,
   MAX_UPLOAD_KEY_LENGTH,
   RUNNER_FRAME_CAP_BYTES,
+  segmentKey,
   classifyUploadError,
   parseSegmentReported,
   parseSegmentUploadUrl,
@@ -500,7 +501,14 @@ export class SegmentUploader {
     const grant = a.grant;
     // a host decides where a segment goes, but only inside this run's own prefix: nothing is written anywhere else
     if (
-      grant.key !== `${d.workspaceId}/datasets/${d.datasetId}/${d.runId}/${d.epoch}/${seq}.jsonl.gz`
+      grant.key !==
+      segmentKey({
+        workspaceId: d.workspaceId,
+        datasetId: d.datasetId,
+        runId: d.runId,
+        epoch: d.epoch,
+        seq,
+      })
     )
       throw new Permanent('invalid_grant');
     const receivedAt = d.now();

@@ -98,6 +98,7 @@ export {
   parseSegmentReported,
   parseUploadError,
   parseStorageMode,
+  segmentKey,
   validateBucketSelfTest,
   BUCKET_SELF_TEST_STEPS,
   BUCKET_SELF_TEST_CODES,

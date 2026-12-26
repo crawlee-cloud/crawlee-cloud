@@ -5,6 +5,7 @@ import {
   type Server as TcpServer,
   type Socket,
 } from 'node:net';
+import { segmentKey } from '@crawlee-cloud/runner-protocol';
 import type * as RunnerProtocol from '@crawlee-cloud/runner-protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encodeSegment, type EncodedSegment } from '../src/segments/format.js';
@@ -1041,6 +1042,13 @@ describe('fix round 2', () => {
 });
 
 describe('the granted key must be this run own layout', () => {
+  it("accepts exactly the protocol's segmentKey for the run", async () => {
+    const r = await rig();
+    r.host.grantKey = (g) =>
+      segmentKey({ workspaceId: 'ws1', datasetId: 'ds1', runId: 'run1', epoch: 1, seq: g.seq });
+    expect((await r.up.upload(r.seg)).ok).toBe(true);
+  });
+
   const bad: Array<[string, (g: { seq: number }) => string]> = [
     ['another workspace', (g) => `ws2/datasets/ds1/run1/1/${g.seq}.jsonl.gz`],
     ['another dataset', (g) => `ws1/datasets/ds2/run1/1/${g.seq}.jsonl.gz`],
