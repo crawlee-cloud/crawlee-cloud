@@ -198,7 +198,7 @@ async function rig(o: Opts = {}): Promise<Rig> {
   r.make = (x: Opts = o) => {
     const gw = (g: GatewayOptions) => new ProxyGateway({ ...g, host: '127.0.0.1' });
     const cfg = cfgFor(x);
-    const bucketClient = new BucketClient(cfg.bucket!);
+    const bucketClient = new BucketClient(cfg.bucket);
     cleanup.push(() => Promise.resolve(bucketClient.destroy()));
     const rm = new RunManager(
       cfg,
@@ -1153,7 +1153,7 @@ describe('bucket writes through the run manager', () => {
     const origFetches = r.fetches;
     const push = origFetches.push.bind(origFetches);
     origFetches.push = (...a) => {
-      order.push(`preview(${r.statuses().at(-1)})`);
+      order.push(`preview(${String(r.statuses().at(-1))})`);
       return push(...a);
     };
     await r.client().dataset('ds1').pushItems(item(1));
