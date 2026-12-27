@@ -23,6 +23,7 @@
     "prepack": "npm run clean && npm run build"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.729.0",
     "@crawlee-cloud/runner-protocol": "*",
     "ws": "^8.18.0"
   },

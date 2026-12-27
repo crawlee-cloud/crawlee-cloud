@@ -3,6 +3,7 @@
  * secret except the one-time enroll token and the optional Access service token, which are never logged.
  */
 import { cpus as osCpus, hostname, totalmem } from 'node:os';
+import { inspect } from 'node:util';
 import { isRawKey } from './rawKey.js';
 import { DEFAULT_NETWORK_POOL, parseNetworkPool } from './proxy/networkPool.js';
 import { parseAllowedImages, type ImagePattern } from './allowedImages.js';
@@ -49,6 +50,11 @@ export interface RunnerConfig {
    */
   apiShim: boolean;
   /**
+   * Whether a private run sends the host a dataset preview (`RUNNER_PRIVATE_PREVIEW`, on by default; `0` sends none): at
+   * most 100 items and 128 KiB of what the run pushed, once, before the terminal status.
+   */
+  privatePreview: boolean;
+  /**
    * Where each run's network gets its /24 (`RUNNER_NETWORK_POOL`, an IPv4 CIDR from /16 to /24, default
    * 10.213.0.0/16). Pick one that no network, VPN or host route of this machine uses.
    */
@@ -58,11 +64,97 @@ export interface RunnerConfig {
    * apify-mode job spec may name, in place of proxy.apify.com:8000. Never set it on a production runner.
    */
   apifyProxyUpstream?: { hostname: string; port: number } | null;
+  /** The owner's own S3-compatible bucket, or null when none is configured. */
+  bucket: BucketConfig | null;
+}
+
+/** The runner's own bucket (`RUNNER_BUCKET_*`). Credentials come only from here and are never logged or sent. */
+export interface BucketConfig {
+  /** Origin only: scheme, host, optional port. */
+  endpoint: string;
+  bucket: string;
+  region: string;
+  pathStyle: boolean;
+  /** Always explicit: the runner never uses ambient credentials (environment, profile, instance role). */
+  credentials: BucketCredentials;
+}
+
+/** Prints and serialises as redacted, so a logged config never carries the secret. */
+export class BucketCredentials {
+  constructor(
+    readonly accessKeyId: string,
+    readonly secretAccessKey: string
+  ) {}
+  toJSON(): string {
+    return '[redacted]';
+  }
+  [inspect.custom](): string {
+    return '[redacted]';
+  }
 }
 
 export class ConfigError extends Error {}
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+function loadBucketConfig(env: NodeJS.ProcessEnv): BucketConfig | null {
+  const get = (k: string) => env[k]?.trim() || undefined;
+  const endpoint = get('RUNNER_BUCKET_ENDPOINT');
+  const name = get('RUNNER_BUCKET_NAME');
+  const keyId = get('RUNNER_BUCKET_ACCESS_KEY_ID');
+  const secret = get('RUNNER_BUCKET_SECRET_ACCESS_KEY');
+  const region0 = get('RUNNER_BUCKET_REGION');
+  const ps0 = get('RUNNER_BUCKET_PATH_STYLE');
+  if (!endpoint && !name && !keyId && !secret && !region0 && !ps0) return null;
+  // Configured means all four required settings; the message names variables only, never a value.
+  const missing = (
+    [
+      ['RUNNER_BUCKET_ENDPOINT', endpoint],
+      ['RUNNER_BUCKET_NAME', name],
+      ['RUNNER_BUCKET_ACCESS_KEY_ID', keyId],
+      ['RUNNER_BUCKET_SECRET_ACCESS_KEY', secret],
+    ] as const
+  )
+    .filter(([, v]) => !v)
+    .map(([k]) => k);
+  if (missing.length || !endpoint || !name || !keyId || !secret)
+    throw new ConfigError(
+      `${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} missing: a bucket needs RUNNER_BUCKET_ENDPOINT, RUNNER_BUCKET_NAME, RUNNER_BUCKET_ACCESS_KEY_ID and RUNNER_BUCKET_SECRET_ACCESS_KEY.`
+    );
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new ConfigError('RUNNER_BUCKET_ENDPOINT is not a URL.');
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname)))
+    throw new ConfigError('RUNNER_BUCKET_ENDPOINT must use https.');
+  if (
+    (url.pathname !== '/' && url.pathname !== '') ||
+    url.search ||
+    url.hash ||
+    url.username ||
+    url.password ||
+    /^https?:\/\/[^/]*[?#]/i.test(endpoint)
+  )
+    throw new ConfigError(
+      'RUNNER_BUCKET_ENDPOINT is an origin only: no path, credentials, query or fragment.'
+    );
+  if (!/^(?!.*\.\.)[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(name))
+    throw new ConfigError('RUNNER_BUCKET_NAME is not a valid bucket name.');
+  const region = get('RUNNER_BUCKET_REGION') ?? 'us-east-1';
+  if (!/^[a-z0-9-]{1,64}$/.test(region))
+    throw new ConfigError('RUNNER_BUCKET_REGION must be 1 to 64 characters from a-z 0-9 -.');
+  const ps = get('RUNNER_BUCKET_PATH_STYLE') ?? '1';
+  if (ps !== '0' && ps !== '1') throw new ConfigError('RUNNER_BUCKET_PATH_STYLE must be 0 or 1.');
+  return {
+    endpoint: url.origin,
+    bucket: name,
+    region,
+    pathStyle: ps === '1',
+    credentials: new BucketCredentials(keyId, secret),
+  };
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
   const given = env.RUNNER_API_URL?.trim();
@@ -142,6 +234,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     apifyProxyUpstream = { hostname: m[1].replace(/^\[|\]$/g, ''), port };
   }
 
+  const privatePreview = env.RUNNER_PRIVATE_PREVIEW?.trim() || '1';
+  if (privatePreview !== '0' && privatePreview !== '1')
+    throw new ConfigError('RUNNER_PRIVATE_PREVIEW must be 0 or 1.');
+
   const networkPool = env.RUNNER_NETWORK_POOL?.trim() || DEFAULT_NETWORK_POOL;
   try {
     parseNetworkPool(networkPool);
@@ -168,7 +264,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     jobSpecSigningKey: specKey,
     selfContainer: self,
     apiShim: env.RUNNER_API_SHIM?.trim() === '1',
+    privatePreview: privatePreview === '1',
     networkPool,
     apifyProxyUpstream,
+    bucket: loadBucketConfig(env),
   };
 }

@@ -4,7 +4,12 @@ import { MAX_ID_LENGTH } from './validate.js';
  * Optional runner-to-host frames. A host lists the ones it accepts in `welcome.features`; a runner sends an optional
  * frame only when its feature is listed, so a host that predates a frame never sees it.
  */
-export const RUNNER_FEATURES = ['pull_report', 'segment_upload'] as const;
+export const RUNNER_FEATURES = [
+  'pull_report',
+  'segment_upload',
+  'bucket_self_test',
+  'dataset_preview',
+] as const;
 export type RunnerFeature = (typeof RUNNER_FEATURES)[number];
 
 /** `welcome.features`: at most this many entries, each at most this long. */

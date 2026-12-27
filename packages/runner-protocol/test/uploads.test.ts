@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   RUNNER_FEATURES,
+  BUCKET_SELF_TEST_CODES,
+  parseStorageMode,
+  segmentKey,
+  validateBucketSelfTest,
   RUNNER_FRAME_CAP_BYTES,
   UPLOAD_ERROR_CODES,
   classifyUploadError,
@@ -10,6 +14,7 @@ import {
   parseWelcomeFeatures,
   validateSegmentReport,
   validateSegmentUpload,
+  isPlainId,
 } from '../src/index.js';
 
 const SHA = 'a'.repeat(64);
@@ -476,4 +481,139 @@ describe('hostile input', () => {
     expect(validateSegmentReport({ ...rep(), blocks: [boom] }).ok).toBe(false);
     expect(validateSegmentReport({ ...rep(), blocks: {} }).ok).toBe(false);
   });
+});
+
+describe('parseStorageMode', () => {
+  it('reads linked and private, anything else is host', () => {
+    expect(parseStorageMode('linked')).toBe('linked');
+    expect(parseStorageMode('private')).toBe('private');
+    for (const v of ['anything-else', 'x', undefined, '']) expect(parseStorageMode(v)).toBe('host');
+    for (const v of [5, null, {}, true]) expect(parseStorageMode(v)).toBeNull();
+    for (const v of ['Linked', 'LINKED', 'private ', ' linked', 'Private', '\tPRIVATE\n'])
+      expect(parseStorageMode(v)).toBeNull();
+  });
+});
+
+describe('validateBucketSelfTest', () => {
+  const good = () => ({
+    type: 'bucket_self_test',
+    ok: false,
+    configured: true,
+    at: 1_700_000_000_000,
+    endpoint: 'https://s3.example.com:9000',
+    bucket: 'my-bucket',
+    region: 'eu-west-1',
+    pathStyle: true,
+    step: 'put',
+    code: 'access_denied',
+    status: 403,
+  });
+  it('accepts a failure and a success', () => {
+    expect(validateBucketSelfTest(good())).toEqual({ ok: true, value: good() });
+    const ok = { type: 'bucket_self_test', ok: true, configured: true, at: 1 };
+    expect(validateBucketSelfTest(ok)).toEqual({ ok: true, value: ok });
+    expect(
+      validateBucketSelfTest({ type: 'bucket_self_test', ok: false, configured: false, at: 1 }).ok
+    ).toBe(true);
+    expect(validateBucketSelfTest({ ...good(), status: null }).ok).toBe(true);
+  });
+  it('accepts every code', () => {
+    for (const code of BUCKET_SELF_TEST_CODES)
+      expect(validateBucketSelfTest({ ...good(), code }).ok).toBe(true);
+  });
+  it('refuses an unknown code, a code or step on ok:true, and ok without a bucket', () => {
+    expect(validateBucketSelfTest({ ...good(), code: 'boom' }).ok).toBe(false);
+    expect(validateBucketSelfTest({ ...good(), step: 'list' }).ok).toBe(false);
+    expect(validateBucketSelfTest({ ...good(), ok: true }).ok).toBe(false);
+    expect(
+      validateBucketSelfTest({
+        type: 'bucket_self_test',
+        ok: true,
+        configured: true,
+        at: 1,
+        code: 'timeout',
+      }).ok
+    ).toBe(false);
+    expect(
+      validateBucketSelfTest({ type: 'bucket_self_test', ok: true, configured: false, at: 1 }).ok
+    ).toBe(false);
+  });
+  it('refuses an endpoint with a path, userinfo, query or odd scheme', () => {
+    for (const endpoint of [
+      'https://s3.example.com/bucket',
+      'https://s3.example.com/',
+      'https://user:pw@s3.example.com',
+      'https://s3.example.com?x=1',
+      'ftp://s3.example.com',
+      's3.example.com',
+      'https://',
+    ])
+      expect(validateBucketSelfTest({ ...good(), endpoint }).ok).toBe(false);
+    expect(validateBucketSelfTest({ ...good(), endpoint: 'http://[::1]:9000' }).ok).toBe(true);
+  });
+  it('bounds bucket, region, status and at', () => {
+    expect(validateBucketSelfTest({ ...good(), bucket: 'a'.repeat(300) }).ok).toBe(false);
+    expect(validateBucketSelfTest({ ...good(), bucket: 'a b' }).ok).toBe(false);
+    expect(validateBucketSelfTest({ ...good(), region: 'r'.repeat(65) }).ok).toBe(false);
+    expect(validateBucketSelfTest({ ...good(), status: 99 }).ok).toBe(false);
+    expect(validateBucketSelfTest({ ...good(), at: -1 }).ok).toBe(false);
+    expect(validateBucketSelfTest({ ...good(), pathStyle: 'yes' }).ok).toBe(false);
+  });
+  it('strips unknown fields', () => {
+    const r = validateBucketSelfTest({ ...good(), extra: 1, body: '<xml/>' });
+    expect(r.ok && Object.keys(r.value).sort()).toEqual(Object.keys(good()).sort());
+  });
+  it('refuses any field named like key material', () => {
+    for (const k of ['accessKeyId', 'secretAccessKey', 'credentials', 'sessionToken', 'password'])
+      expect(validateBucketSelfTest({ ...good(), [k]: 'x' }).ok).toBe(false);
+  });
+  it('never throws on hostile input', () => {
+    for (const h of [
+      null,
+      1,
+      'x',
+      [],
+      () => 1,
+      Object.create(null),
+      {
+        get type(): string {
+          throw new Error('x');
+        },
+      },
+    ])
+      expect(() => validateBucketSelfTest(h)).not.toThrow();
+  });
+  it('is listed with dataset_preview in the runner features', () => {
+    expect(RUNNER_FEATURES).toContain('bucket_self_test');
+    expect(RUNNER_FEATURES).toContain('dataset_preview');
+  });
+});
+
+describe('segmentKey', () => {
+  const base = { workspaceId: 'ws1', datasetId: 'ds1', runId: 'run1', epoch: 2, seq: 7 };
+  it('is the exact layout, with an unpadded seq', () => {
+    expect(segmentKey(base)).toBe('ws1/datasets/ds1/run1/2/7.jsonl.gz');
+  });
+  it.each([
+    ['workspaceId', 'ws2'],
+    ['datasetId', 'ds2'],
+    ['runId', 'run2'],
+    ['epoch', 3],
+    ['seq', 8],
+  ] as const)('changes with %s', (field, v) => {
+    expect(segmentKey({ ...base, [field]: v })).not.toBe(segmentKey(base));
+    expect(segmentKey({ ...base, [field]: v })).toContain(String(v));
+  });
+});
+
+describe('isPlainId', () => {
+  it.each(['a', 'aB_9-xQ_r2-Zk7_mN3-pL', 'x'.repeat(64)])('accepts %j', (v) => {
+    expect(isPlainId(v)).toBe(true);
+  });
+  it.each(['', 'x'.repeat(65), 'a.b', 'a/b', 'a\\b', '../x', '..', 'a b', 5, null])(
+    'refuses %j',
+    (v) => {
+      expect(isPlainId(v)).toBe(false);
+    }
+  );
 });

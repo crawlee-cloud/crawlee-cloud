@@ -15,6 +15,7 @@ import net from 'node:net';
 import type { Duplex, Readable } from 'node:stream';
 import https from 'node:https';
 import { forward } from './forward.js';
+import { onSocketClose } from './socketClose.js';
 
 /** What an interceptor sees of a request that passed the checks. */
 export interface ShimRequest {
@@ -32,6 +33,8 @@ export interface ShimRequest {
 export interface ShimInterceptor {
   /** A response to answer with instead of forwarding, or `undefined` to let the request through. */
   beforeForward(req: ShimRequest): Response | undefined | Promise<Response | undefined>;
+  /** The shim is closing: whatever the interceptor still holds for unfinished answers is given back. */
+  close?(): void;
 }
 
 export interface ShimOptions {
@@ -171,6 +174,13 @@ export class ApiShim {
     for (const s of this.sockets) s.destroy();
     this.sockets.clear();
     this.agent.destroy();
+    for (const i of this.o.interceptors ?? []) {
+      try {
+        i.close?.();
+      } catch {
+        // one interceptor's failure must not keep the others from releasing
+      }
+    }
     // a start() still pending would otherwise leave its listener behind
     await this.starting?.catch(() => undefined);
     await new Promise<void>((r) => (this.server.listening ? this.server.close(() => r()) : r()));
@@ -255,12 +265,50 @@ export class ApiShim {
   }
 }
 
+/**
+ * A callback an interceptor attaches to its answer: `sendResponse` runs it once, when the response has been written out
+ * (the connection is done with it) or the client is gone, so a held resource outlives the stream that carries it.
+ */
+export const responseDone = new WeakMap<Response, () => void>();
+
 /** Writes an interceptor's answer; stops (and releases the body) as soon as the client is gone. */
 export async function sendResponse(res: http.ServerResponse, r: Response): Promise<void> {
+  const done = responseDone.get(r);
+  if (done) {
+    // the request's own connection: `res.socket` is null while the response is queued behind an unfinished one
+    const sock = res.req.socket;
+    let ran = false;
+    let offSock = () => {};
+    const once = () => {
+      if (ran) return;
+      ran = true;
+      res.off('finish', once);
+      res.off('close', once);
+      offSock();
+      try {
+        done();
+      } catch {
+        // a hook of the interceptor must not break the answer
+      }
+    };
+    // the first of the response finishing or closing and the connection closing (a queued, pipelined response may
+    // see only the latter)
+    if (res.destroyed || res.closed || sock.destroyed) once();
+    else {
+      res.once('finish', once);
+      res.once('close', once);
+      offSock = onSocketClose(sock, once);
+    }
+  }
+  await write(res, r);
+}
+
+async function write(res: http.ServerResponse, r: Response): Promise<void> {
   if (res.destroyed) return void (await r.body?.cancel().catch(() => {}));
   res.statusCode = r.status;
   for (const [k, v] of r.headers) res.setHeader(k, v);
   if (!r.body) return void res.end();
+  const sock = res.req.socket;
   const reader = r.body.getReader();
   try {
     for (;;) {
@@ -273,10 +321,12 @@ export async function sendResponse(res: http.ServerResponse, r: Response): Promi
           const wake = () => {
             res.off('drain', wake);
             res.off('close', wake);
+            sock.off('close', wake);
             ok();
           };
           res.once('drain', wake);
           res.once('close', wake);
+          sock.once('close', wake);
         });
     }
   } finally {

@@ -17,6 +17,7 @@ import {
   MAX_SEGMENT_SEQ,
   MAX_UPLOAD_KEY_LENGTH,
   RUNNER_FRAME_CAP_BYTES,
+  segmentKey,
   classifyUploadError,
   parseSegmentReported,
   parseSegmentUploadUrl,
@@ -26,6 +27,7 @@ import {
   type SegmentReport,
   type SegmentUploadUrl,
 } from '@crawlee-cloud/runner-protocol';
+import { BucketError } from '../bucket/client.js';
 import type { EncodedSegment } from './format.js';
 import type { PutRequest, PutResult } from './put.js';
 import { SeqExhausted, type SeqStore } from './seqStore.js';
@@ -66,16 +68,40 @@ export type UploadOutcome =
   | { ok: false; leaseLost: true }
   | { ok: false; code: string };
 
+/** The runner's own bucket as a write target (linked and private storage). */
+export interface BucketTarget {
+  put(
+    key: string,
+    body: Buffer,
+    contentType: string,
+    opts?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<void>;
+  /** A permanent bucket error met on the write path (`access_denied`, `no_such_bucket`, `redirect`, `bad_endpoint`). */
+  onPermanent?(code: string): void;
+}
+
+/** Content type of a segment object written to the runner's bucket. */
+export const BUCKET_CONTENT_TYPE = 'application/x-ndjson';
+/** Bucket errors that need the bucket's setup looked at, not a retry. */
+const BUCKET_SETUP_CODES = new Set(['access_denied', 'no_such_bucket', 'redirect', 'bad_endpoint']);
+
 export interface UploaderDeps {
   runId: string;
   epoch: number;
   datasetId: string;
+  /** The runner's workspace: the first part of every key the host may grant. */
+  workspaceId: string;
   store: SeqStore;
   /** Queue the frame on the connection; false when it could not be sent. */
   send(frame: Record<string, unknown>): boolean;
   /** Connected, and the host listed `segment_upload`. */
   canSend(): boolean;
   put(req: PutRequest): Promise<PutResult>;
+  /**
+   * Set for the whole run when its storage is `linked` or `private`: the segment is written to this bucket under the
+   * granted key and the grant's URL and headers are ignored. Chosen once, never switched, no fallback to the URL.
+   */
+  bucket?: BucketTarget;
   now(): number;
   /** Resolves after `ms`, or at once when `signal` aborts. */
   sleep(ms: number, signal?: AbortSignal): Promise<void>;
@@ -373,6 +399,45 @@ export class SegmentUploader {
     }
   }
 
+  /**
+   * One write to the runner's bucket, as a `PutResult`: 201 stored, `network` for what is worth trying again
+   * (timeout, transport, 5xx, 429). Anything else is permanent and ends the upload with the bucket's error code.
+   */
+  private async bucketPut(
+    b: BucketTarget,
+    key: string,
+    body: Buffer,
+    timeoutMs: number
+  ): Promise<PutResult> {
+    try {
+      // the close signal and the grant's deadline end a slow write too
+      await b.put(key, body, BUCKET_CONTENT_TYPE, { signal: this.closeAc.signal, timeoutMs });
+      return { kind: 'status', status: 201, retryAfterMs: null };
+    } catch (e) {
+      if (!(e instanceof BucketError)) throw new Permanent('bucket_error');
+      const retry =
+        e.code === 'timeout' ||
+        e.code === 'network_error' ||
+        (e.code === 'put_failed' && (e.status === null || e.status >= 500 || e.status === 429));
+      if (retry) return { kind: 'network' };
+      if (BUCKET_SETUP_CODES.has(e.code)) {
+        try {
+          b.onPermanent?.(e.code);
+        } catch {
+          // a hook of the owner must not change the outcome
+        }
+      }
+      // only the client's own key guard (no HTTP status) is a bad key; a store that answers 400 failed the write
+      throw new Permanent(
+        e.code === 'bad_request' && e.status === null
+          ? 'bad_key'
+          : e.code === 'bad_request'
+            ? 'put_failed'
+            : e.code
+      );
+    }
+  }
+
   /** Classifies a host refusal: returns normally for `bump`, throws for the rest. */
   private async refusal(code: string, retryLater: (c: string) => Promise<never>): Promise<never> {
     switch (classifyUploadError(code)) {
@@ -434,6 +499,18 @@ export class SegmentUploader {
     d.store.settle();
     h.granted();
     const grant = a.grant;
+    // a host decides where a segment goes, but only inside this run's own prefix: nothing is written anywhere else
+    if (
+      grant.key !==
+      segmentKey({
+        workspaceId: d.workspaceId,
+        datasetId: d.datasetId,
+        runId: d.runId,
+        epoch: d.epoch,
+        seq,
+      })
+    )
+      throw new Permanent('invalid_grant');
     const receivedAt = d.now();
     // The frame carries no issue time and the host's clock may be skewed. The host's lifetime counts from when it
     // answered, which is not later than receipt and not earlier than the request, so it is counted from the request.
@@ -447,13 +524,20 @@ export class SegmentUploader {
     for (let attempt = 0; ; attempt++) {
       this.checkOpen();
       if (d.now() >= deadline) throw new Restart();
-      const r = await d.put({
-        url: grant.url,
-        headers: grant.headers,
-        body: seg.bytes,
-        timeoutMs: Math.max(1, Math.min(d.putTimeoutMs ?? PUT_TIMEOUT_MS, deadline - d.now())),
-        signal: this.closeAc.signal,
-      });
+      const r = d.bucket
+        ? await this.bucketPut(
+            d.bucket,
+            grant.key,
+            seg.bytes,
+            Math.max(1, Math.min(d.putTimeoutMs ?? PUT_TIMEOUT_MS, deadline - d.now()))
+          )
+        : await d.put({
+            url: grant.url,
+            headers: grant.headers,
+            body: seg.bytes,
+            timeoutMs: Math.max(1, Math.min(d.putTimeoutMs ?? PUT_TIMEOUT_MS, deadline - d.now())),
+            signal: this.closeAc.signal,
+          });
       this.checkOpen();
       if (r.kind === 'refused') throw new Permanent('refused_address');
       if (r.kind === 'network' || r.status === 500 || r.status === 503) {

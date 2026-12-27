@@ -25,6 +25,8 @@ export interface FakeApi {
   dropAnswers: number;
   /** Raw base64 key the enroll answer pins for job specs (null: an older API that sends none). */
   jobSpecSigningKey: string | null;
+  /** The workspace id the enroll answer carries. */
+  workspaceId: string;
   /** The `features` field of the next welcomes (anything; undefined: the field is left out). */
   welcomeFeatures?: unknown;
   close(): Promise<void>;
@@ -47,10 +49,11 @@ export async function startFakeApi(): Promise<FakeApi> {
     spendTokens: false,
     dropAnswers: 0,
     jobSpecSigningKey: null,
+    workspaceId: 'ws_test',
     close: async () => {},
   };
   const enrollData = (runnerId: string) => ({
-    workspaceId: 'ws_test',
+    workspaceId: api.workspaceId,
     runnerId,
     ...(api.jobSpecSigningKey ? { jobSpecSigningKey: api.jobSpecSigningKey } : {}),
   });
@@ -211,6 +214,12 @@ export interface FakeUploadHost {
   /** Keys that already exist (reported, compacted or granted): a request for one is refused `segment_exists`. */
   existingKeys: Set<string>;
   workspaceId: string;
+  /** Whether the runner's own bucket holds this key (linked and private runs write there, not to the grant URL). */
+  bucketHas?: (key: string) => boolean;
+  /** Grant this key instead of the usual one (a hostile or broken host). */
+  grantKey?:
+    | string
+    | ((g: { seq: number; datasetId: string; runId: string; epoch: number }) => string);
   hits: FakePutHit[];
   received: Array<Record<string, unknown>>;
   grants: Map<number, FakeGrant>;
@@ -267,7 +276,18 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
         const runKey = String(f.runId);
         if (seq <= (host.perRunMarks ? (marks.get(runKey) ?? 0) : host.mark))
           return err('stale_seq');
-        const key = `${host.workspaceId}/datasets/${String(f.datasetId)}/${String(f.runId)}/${String(f.epoch)}/${seq}.jsonl.gz`;
+        const gk =
+          typeof host.grantKey === 'function'
+            ? host.grantKey({
+                seq,
+                datasetId: String(f.datasetId),
+                runId: String(f.runId),
+                epoch: f.epoch,
+              })
+            : host.grantKey;
+        const key =
+          gk ??
+          `${host.workspaceId}/datasets/${String(f.datasetId)}/${String(f.runId)}/${String(f.epoch)}/${seq}.jsonl.gz`;
         if (host.existingKeys.has(key)) return err('segment_exists');
         // a grant counts as open until its report window has closed (the URL's life plus ten minutes), not until the URL expires
         const open = [...host.grants.values()].filter(
@@ -305,7 +325,8 @@ export async function startFakeUploadHost(now: () => number): Promise<FakeUpload
         // a report already accepted is answered again whenever it is repeated; only a first report has a window
         if (!g || g.key !== f.key || (!g.reported && host.now() > g.expiresAt + REPORT_WINDOW))
           return err('grant_expired');
-        if (!g.stored) return err('segment_conflict');
+        // a segment written to the runner's own bucket is "stored" when that bucket holds the granted key
+        if (!g.stored && !host.bucketHas?.(g.key)) return err('segment_conflict');
         const created = !g.reported;
         g.reported = true;
         return out({
