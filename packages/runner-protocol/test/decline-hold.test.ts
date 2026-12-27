@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createState, step, type ProtocolState } from '../src/index.js';
+import { getRun, step, type ProtocolState } from '../src/index.js';
 import { Sim } from './sim.js';
 
 const ids = (n: number) => Array.from({ length: n }, (_, i) => `run${String(i).padStart(3, '0')}`);
@@ -49,10 +49,10 @@ describe('a run every fitting runner declined waits for its wake', () => {
     });
   }
 
-  for (const decliderSlots of [1, 4]) {
-    it(`decliner (slots=${decliderSlots}) + accepter: all runs go to the accepter in order`, () => {
+  for (const declinerSlots of [1, 4]) {
+    it(`decliner (slots=${declinerSlots}) + accepter: all runs go to the accepter in order`, () => {
       const sim = new Sim();
-      sim.enroll('a-decliner', { slots: decliderSlots });
+      sim.enroll('a-decliner', { slots: declinerSlots });
       sim.enroll('z-accepter', { slots: 1 });
       let declines = 0;
       const accepted: string[] = [];
@@ -166,7 +166,7 @@ describe('a run every fitting runner declined waits for its wake', () => {
     expect(sim.run('run000').status).toBe('ABORTED');
     expect(sim.run('run000').offerHoldUntil).toBeUndefined();
 
-    // A run that was held, then offered, accepted, lost and requeued: no hold.
+    // A held run offered after its hold, then left unanswered: a fresh hold, none carried over.
     sim.send({ type: 'api.create_run', runId: 'run001', maxRetriesOnLost: 0 });
     sim.send({
       type: 'runner.decline',
@@ -185,30 +185,78 @@ describe('a run every fitting runner declined waits for its wake', () => {
     expect(sim.run('run001').offerHoldUntil).toBeGreaterThan(sim.now);
   });
 
-  it('state round trip: old state without the field and state with it both work', () => {
+  it('an early wake of a held run is re-armed for the hold', () => {
+    const s = new Sim();
+    s.enroll('r', { slots: 1 });
+    s.send({ type: 'api.create_run', runId: 'x' });
+    s.send({ type: 'runner.decline', runnerId: 'r', connectionId: 'r-c1', runId: 'x', epoch: 1 });
+    const t = s.timers.get('offer:x');
+    s.timers.delete('offer:x');
+    s.now = t.at - 1;
+    s.send({ type: 'timer.fired', timer: t.timer });
+    expect(s.timers.get('offer:x')?.at).toBe(t.at);
+    s.advance(1);
+    expect(s.run('x')).toMatchObject({ status: 'LEASED', runnerId: 'r', epoch: 2 });
+  });
+
+  it('a runner that frees up after the decliner was removed gets the held run at once', () => {
     const sim = new Sim();
-    sim.enroll('r', { slots: 1 });
-    sim.send({ type: 'api.create_run', runId: 'run000' });
+    sim.enroll('r2', { slots: 1 });
+    sim.startRun('a', 'r2');
+    sim.enroll('r1', { slots: 1 });
+    sim.send({ type: 'api.create_run', runId: 'x' });
+    expect(sim.run('x')).toMatchObject({ runnerId: 'r1' });
     sim.send({
       type: 'runner.decline',
-      runnerId: 'r',
-      connectionId: 'r-c1',
-      runId: 'run000',
-      epoch: sim.run('run000').epoch,
+      runnerId: 'r1',
+      connectionId: 'r1-c1',
+      runId: 'x',
+      epoch: 1,
     });
+    expect(sim.run('x').status).toBe('QUEUED');
+    sim.send({ type: 'host.runner_removed', runnerId: 'r1' });
+    sim.report('a', 'r2', 1, 2, 'SUCCEEDED');
+    expect(sim.run('x')).toMatchObject({ status: 'LEASED', runnerId: 'r2' });
+  });
+
+  it('a resurrected run carries no hold or declines', () => {
+    const sim = new Sim();
+    sim.enroll('r', { slots: 1 });
+    sim.send({ type: 'api.create_run', runId: 'x' });
+    sim.send({ type: 'runner.decline', runnerId: 'r', connectionId: 'r-c1', runId: 'x', epoch: 1 });
+    expect(sim.run('x').offerHoldUntil).toBeDefined();
+    sim.send({ type: 'api.abort', runId: 'x' });
+    sim.send({ type: 'api.resurrect_run', runId: 'x' } as never);
+    expect(sim.run('x')).toMatchObject({ status: 'LEASED', runnerId: 'r', declinedBy: [] });
+    expect(sim.run('x').offerHoldUntil).toBeUndefined();
+  });
+
+  it('state round trip: the field survives JSON; old states without it behave as before', () => {
+    const sim = new Sim();
+    sim.enroll('r', { slots: 1 });
+    sim.send({ type: 'api.create_run', runId: 'x' });
+    sim.send({ type: 'runner.decline', runnerId: 'r', connectionId: 'r-c1', runId: 'x', epoch: 1 });
+    const hold = sim.now + sim.state.config.offerTimeoutMs;
     const held: ProtocolState = JSON.parse(JSON.stringify(sim.state));
-    const hold = sim.run('run000').offerHoldUntil;
-    expect(hold).toBe(sim.now + sim.state.config.offerTimeoutMs);
-    const r1 = step(held, { type: 'runner.ping', runnerId: 'r', connectionId: 'r-c1' }, sim.now);
-    expect(r1.rejection).toBeUndefined();
-    // Strip the field as an old state would have it.
+    const ping = { type: 'runner.ping', runnerId: 'r', connectionId: 'r-c1' } as const;
+    expect(getRun(held, 'x')?.offerHoldUntil).toBe(hold);
+    const before = step(held, ping, hold - 1);
+    expect(getRun(before.state, 'x')?.status).toBe('QUEUED');
+    const after = step(held, ping, hold);
+    expect(getRun(after.state, 'x')).toMatchObject({ status: 'LEASED', epoch: 2 });
+    expect(getRun(after.state, 'x')?.offerHoldUntil).toBeUndefined();
+
+    // An old state: no field, declinedBy already covering the only runner -> held afresh.
     const old: ProtocolState = JSON.parse(JSON.stringify(sim.state));
-    for (const shard of Object.values(old.runShards)) {
+    for (const shard of Object.values(old.runShards))
       for (const run of Object.values(shard))
         delete (run as { offerHoldUntil?: number }).offerHoldUntil;
-    }
-    const r2 = step(old, { type: 'runner.ping', runnerId: 'r', connectionId: 'r-c1' }, sim.now);
-    expect(r2.rejection).toBeUndefined();
-    expect(createState()).toBeDefined();
+    const oldStep = step(old, ping, sim.now);
+    expect(getRun(oldStep.state, 'x')).toMatchObject({ status: 'QUEUED', offerHoldUntil: hold });
+    expect(oldStep.effects.some((e) => e.type === 'schedule_timer')).toBe(true);
+    // An old state with declinedBy [] is offered on the next step.
+    for (const shard of Object.values(old.runShards))
+      for (const run of Object.values(shard)) run.declinedBy = [];
+    expect(getRun(step(old, ping, sim.now).state, 'x')).toMatchObject({ status: 'LEASED' });
   });
 });

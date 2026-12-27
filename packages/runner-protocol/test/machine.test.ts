@@ -226,7 +226,7 @@ describe('offers and dispatch', () => {
     sim.enroll('r1');
     sim.send({ type: 'api.create_run', runId: 'run1' });
     sim.advance(OFFER_TIMEOUT_MS + 1);
-    // Only r1 exists: the run waits one step before going back to it.
+    // Only r1 exists: the run waits for its wake before going back to it.
     expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 1 });
     expect(sim.accept('run1', 'r1', 1).rejection?.code).toBe('offer_not_pending');
     sim.advance(OFFER_TIMEOUT_MS);

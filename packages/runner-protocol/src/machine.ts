@@ -1938,9 +1938,14 @@ function onDisconnected(tx: Tx, m: Extract<Message, { type: 'runner.disconnected
 function runTimerDeadline(run: RunRecord, kind: RunTimerKind): number | null {
   if (isTerminal(run.status)) return null;
   switch (kind) {
-    // A QUEUED run's re-offer wake-up has no deadline: any step re-offers it.
+    // A QUEUED run's re-offer wake-up has no deadline, except while it is held:
+    // then the wake stands for the hold, and an early firing is armed again.
     case 'offer':
-      return run.status === 'LEASED' ? run.offerExpiresAt : null;
+      return run.status === 'LEASED'
+        ? run.offerExpiresAt
+        : run.status === 'QUEUED'
+          ? (run.offerHoldUntil ?? null)
+          : null;
     case 'lease':
       return run.status !== 'LOST' && run.lease !== null ? run.lease.expiresAt : null;
     case 'grace':
@@ -2139,7 +2144,10 @@ function reviveFromPings(tx: Tx): void {
  * run that fits a runner with a free slot. Runs of one requirement class fit
  * the same runners, and usage only grows during a pass, so only the head of
  * each class is looked at, and a class that fits nothing is done for the pass.
- * Cost: O(classes) per offer, not O(queued runs).
+ * Cost: O(classes) per offer when nothing is held. Held runs (every fitting
+ * runner declined them, for at most offerTimeoutMs) at a class head are skipped
+ * one by one while any runner has a free slot, so a pass is O(held runs) and a
+ * wake cycle in which a runner declines all of them is O(held^2).
  */
 function dispatch(tx: Tx): void {
   const classes = tx.queuedClasses();
@@ -2173,7 +2181,7 @@ function dispatch(tx: Tx): void {
       );
     });
 
-  // Per class: how many runs at its head were skipped this pass (declines reset).
+  // Per class: how many runs at its head were skipped this pass (skipped runs: all declined, held).
   const skipped = new Map<string, number>(classes.map((c) => [c, 0]));
   for (;;) {
     if (!anyFree()) return;
