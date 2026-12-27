@@ -113,6 +113,14 @@ export interface RunRecord {
   offerExpiresAt: number | null;
   /** Runners that declined or let an offer for this run expire. */
   declinedBy: string[];
+  /**
+   * Set when every fitting runner has declined a queued run: it is not offered
+   * again before this time (its offer wake fires then), so a runner that
+   * declines every offer is asked once per offer timeout, not at round-trip
+   * speed. Absent means no hold (also a record stored before the field
+   * existed); removed when the run leaves QUEUED.
+   */
+  offerHoldUntil?: number;
   lease: RunLease | null;
   lost: RunLost | null;
   /**

@@ -436,6 +436,7 @@ class Tx {
     const from = run.status;
     if (!canTransition(from, to)) throw new InvariantError(`illegal transition ${from} → ${to}`);
     run.status = to;
+    if (to !== 'QUEUED') delete run.offerHoldUntil;
     const fromIndex = indexFor(from);
     const toIndex = indexFor(to);
     if (fromIndex !== toIndex) {
@@ -1272,6 +1273,7 @@ function onResurrect(tx: Tx, m: Extract<Message, { type: 'api.resurrect_run' }>)
   run.finishedAt = null;
   run.timeoutAt = null;
   run.declinedBy = [];
+  delete run.offerHoldUntil;
   run.retryRunId = null;
   if (m.timeoutMs !== undefined) run.timeoutMs = m.timeoutMs || null;
   if (m.labels !== undefined) run.labels = [...m.labels];
@@ -2193,16 +2195,31 @@ function dispatch(tx: Tx): void {
     }
     if (best === null) return;
     const { cls, q, fits } = best;
-    const candidates = fits.filter((r) => !q.declinedBy.includes(r.id));
+    // A hold that has passed ends the declines: everyone is asked again.
+    const holdOver = q.offerHoldUntil !== undefined && q.offerHoldUntil <= tx.now;
+    const candidates = fits.filter((r) => holdOver || !q.declinedBy.includes(r.id));
+    if (candidates.length === 0 && q.offerHoldUntil !== undefined) {
+      skipped.set(cls, skipped.get(cls)! + 1); // held: nothing to change
+      continue;
+    }
     const run = tx.mutRun(q.id);
-    if (candidates.length === 0) {
-      // Every runner that fits has declined: start over, but not in this
-      // pass, so a lone runner that keeps declining isn't re-offered at
-      // round-trip speed. The next step offers again; the wake-up bounds
-      // when that is (a late accept that expired the offer itself cancelled
-      // the offer timer, and a host that answers pings may send nothing).
+    if (holdOver) {
       run.declinedBy = [];
-      tx.schedule({ kind: 'offer', runId: run.id }, tx.now + tx.config.offerTimeoutMs);
+      delete run.offerHoldUntil;
+    }
+    if (candidates.length === 0) {
+      // Every runner that fits has declined. Hold the run until its wake-up
+      // (now + offerTimeoutMs): a runner that declines every offer is asked
+      // once per offer timeout, not at round-trip speed (a start-over in the
+      // same pass made the declines of N runs count like a binary counter).
+      // The declines stay recorded during the hold, so a runner that connects
+      // or frees a slot meanwhile and has not declined the run still gets it,
+      // and the runs behind it are offered in this pass. When the wake fires
+      // the hold is over and everyone is asked again.
+      if (run.offerHoldUntil === undefined) {
+        run.offerHoldUntil = tx.now + tx.config.offerTimeoutMs;
+        tx.schedule({ kind: 'offer', runId: run.id }, run.offerHoldUntil);
+      }
       skipped.set(cls, skipped.get(cls)! + 1);
       continue;
     }

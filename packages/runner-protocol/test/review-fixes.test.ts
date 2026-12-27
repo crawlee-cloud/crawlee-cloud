@@ -348,7 +348,7 @@ describe('re-offer after every fitting runner declined', () => {
     s.timers.clear(); // the offer timer is late; the accept arrives first
     s.now += offerTimeout + 1;
     expect(s.accept('x', 'r1', 1).rejection?.code).toBe('offer_not_pending');
-    expect(s.run('x')).toMatchObject({ status: 'QUEUED', declinedBy: [] });
+    expect(s.run('x')).toMatchObject({ status: 'QUEUED', declinedBy: ['r1'] });
     // Only the timers fire from here on: the wake-up re-offers.
     s.advance(offerTimeout);
     expect(s.run('x')).toMatchObject({ status: 'LEASED', runnerId: 'r1', epoch: 2 });
