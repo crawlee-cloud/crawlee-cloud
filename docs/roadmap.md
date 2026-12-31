@@ -2,7 +2,7 @@
 
 A CLI-first platform for running large-scale scrapers on your own infrastructure.
 
-## Current Version: v1.7.0
+## Current Version: v1.7.1
 
 - MCP support for AI agents: the stock Apify MCP server (`@apify/actors-mcp-server`) works unmodified through Apify API parity ([setup](./mcp.md))
 - `apify-client` parity: `/v2/actors` paths, `username~name` actor IDs, the Apify run-start body, `waitForFinish` long-polling, build input schemas and `builds/default`, `GET /v2/store`, dataset `fields`/`omit`/`desc`

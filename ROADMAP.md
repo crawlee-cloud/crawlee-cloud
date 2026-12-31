@@ -2,7 +2,7 @@
 
 A CLI-first platform for running large-scale scrapers on your own infrastructure.
 
-## Current Version: v1.7.0 ✅
+## Current Version: v1.7.1 ✅
 
 - Apify-compatible REST API
 - Docker-based Actor execution with auto-scaling runners

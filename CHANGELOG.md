@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.7.1] - 2026-12-31
+
+Security patch for the API. **Upgrading from v1.7.0** needs no database migration or configuration change: update the API and restart it.
+
+### Security
+
+- **Oversized invalid request bodies can't exhaust the API's memory** — an authenticated user could crash the API with one request holding a very long list of invalid values, because every invalid value was recorded as a separate validation error. List lengths are now checked before the items, and string maps (`headers`, `envVars`) stop at the first invalid value. New limits: 100 `eventTypes` per webhook and 1,000 `errorMessages` per request.
+
 ## [1.7.0] - 2026-11-09
 
 MCP support for AI agents through Apify API parity: the stock Apify MCP server (`@apify/actors-mcp-server`) now works unmodified against a Crawlee Cloud instance by setting `APIFY_API_BASE_URL`, so Claude Desktop, Claude Code, Cursor and other MCP clients can search, run and inspect your actors and read their datasets and key-value stores (setup: [docs/mcp.md](docs/mcp.md)). The same fixes make plain `apify-client` work better: current clients' `/v2/actors` paths, `username/name` actor IDs, `actor.call(input)` keeping its input, `waitForFinish` long-polling instead of a tight polling loop, default builds with input schemas, and dataset `fields`/`omit`/`desc`. **Behaviour changes** (details below): `GET /v2/users/me` returns a username slug in `username` and the email in a new `email` field; aborting a finished run returns 200 with the run instead of 404; unknown routes return a `page-not-found` error envelope; run start reads the body as the actor input (the legacy `{ input, ... }` wrapper still works and is kept as a documented extension); `crc call` no longer defaults `--timeout`/`--memory`; invalid boolean query values are a 400; `crc push` fails on a missing or malformed referenced input schema or README; `actorDefinition` without an image is a 400; `text/plain` run-start bodies are a 415.
