@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { zBoundedArray, zStringRecord } from './common.js';
 
 // Version env vars: Apify's shape is an array of `{ name, value }` (what
 // apify-client 3 sends and what GET returns); the `{ NAME: value }` map is
@@ -6,15 +7,15 @@ import { z } from 'zod';
 // map. Secret version env vars aren't supported (GET returns every value), so
 // `isSecret: true` is rejected rather than stored and echoed back.
 const VersionEnvVarsSchema = z.union([
-  z.record(z.string()),
-  z
-    .array(
-      z.object({
-        name: z.string().min(1).max(256),
-        value: z.string(),
-        isSecret: z.boolean().nullish(),
-      })
-    )
+  zStringRecord,
+  zBoundedArray(
+    z.object({
+      name: z.string().min(1).max(256),
+      value: z.string(),
+      isSecret: z.boolean().nullish(),
+    }),
+    { max: 1000 }
+  )
     .refine((vars) => new Set(vars.map((v) => v.name)).size === vars.length, {
       message: 'envVars names must be unique',
     })

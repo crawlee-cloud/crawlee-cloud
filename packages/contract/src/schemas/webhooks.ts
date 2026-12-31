@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { zBoundedArray, zStringRecord } from './common.js';
 
 // Webhook event types Crawlee Cloud actually fires. Apify defines two more
 // (ACTOR.RUN.CREATED, ACTOR.RUN.RESURRECTED) that we don't yet emit; rejecting
@@ -36,7 +37,7 @@ export const WebhookConditionSchema = z
   );
 
 export const CreateWebhookSchema = z.object({
-  eventTypes: z.array(z.enum(SUPPORTED_WEBHOOK_EVENTS)).min(1),
+  eventTypes: zBoundedArray(z.enum(SUPPORTED_WEBHOOK_EVENTS), { min: 1, max: 100 }),
   requestUrl: z.string().url(),
   payloadTemplate: z.string().max(10000).nullish(),
   // Crawlee Cloud extension, kept for the dashboard and existing callers:
@@ -46,7 +47,7 @@ export const CreateWebhookSchema = z.object({
   // `null` or `{}` = global (GET returns `{}` for a global webhook), so a
   // GET -> PUT round trip of the same object validates.
   condition: WebhookConditionSchema.nullish(),
-  headers: z.record(z.string()).nullish(),
+  headers: zStringRecord.nullish(),
   // Apify shape: headers as a JSON-string object. Used when `headers` is
   // absent; delivered statically, like per-run webhooks (no {{var}} templating).
   headersTemplate: z.string().max(10_000).nullish(),
