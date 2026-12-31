@@ -203,9 +203,12 @@ describe('offers and dispatch', () => {
       runId: 'run1',
       epoch: 2,
     });
-    // Everyone declined: the list resets, but nothing is re-offered in the
-    // same step (no instant re-offer loop). The next message offers again.
-    expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 2, declinedBy: [] });
+    // Everyone declined: nothing is re-offered in the same step (no instant
+    // re-offer loop); the run is held until its wake, then offered again.
+    expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 2 });
+    sim.send({ type: 'runner.ping', runnerId: 'r1', connectionId: 'r1-c1' });
+    expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 2 });
+    sim.advance(OFFER_TIMEOUT_MS);
     sim.send({ type: 'runner.ping', runnerId: 'r1', connectionId: 'r1-c1' });
     expect(sim.run('run1')).toMatchObject({ status: 'LEASED', runnerId: 'r1', epoch: 3 });
     const bad = sim.send({
@@ -223,10 +226,10 @@ describe('offers and dispatch', () => {
     sim.enroll('r1');
     sim.send({ type: 'api.create_run', runId: 'run1' });
     sim.advance(OFFER_TIMEOUT_MS + 1);
-    // Only r1 exists: the run waits one step before going back to it.
+    // Only r1 exists: the run waits for its wake before going back to it.
     expect(sim.run('run1')).toMatchObject({ status: 'QUEUED', epoch: 1 });
     expect(sim.accept('run1', 'r1', 1).rejection?.code).toBe('offer_not_pending');
-    sim.send({ type: 'runner.ping', runnerId: 'r1', connectionId: 'r1-c1' });
+    sim.advance(OFFER_TIMEOUT_MS);
     expect(sim.run('run1').epoch).toBe(2);
     expect(sim.accept('run1', 'r1', 1).rejection?.code).toBe('stale_epoch');
     expect(sim.accept('run1', 'r1', 2).rejection).toBeUndefined();

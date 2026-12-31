@@ -67,31 +67,33 @@ export class RunShims {
     this.factory = o.factory ?? ((s) => new ApiShim(s));
   }
 
-  private options(host: string, port: number): ShimOptions {
+  private options(host: string, port: number, extra: ShimInterceptor[] = []): ShimOptions {
+    const interceptors = [...(this.o.interceptors ?? []), ...extra];
     return {
       host,
       port,
       upstream: this.o.upstream,
       extraHeaders: this.o.extraHeaders,
-      ...(this.o.interceptors ? { interceptors: this.o.interceptors } : {}),
+      ...(interceptors.length > 0 ? { interceptors } : {}),
       log: this.o.log,
     };
   }
 
   /**
-   * Starts the run's shim on `networkId` (made here, under `name`, when the run has no network yet). On failure
+   * Starts the run's shim (with the shim-wide interceptors and this run's own `interceptors`) on `networkId` (made here, under `name`, when the run has no network yet). On failure
    * whatever was made is left for `release` (it finds the network by its labels).
    */
   async open(
     name: string,
     labels: Record<string, string>,
     networkId: string | null,
-    keep: (h: ShimHandle) => void
+    keep: (h: ShimHandle) => void,
+    interceptors?: ShimInterceptor[]
   ): Promise<ShimHandle> {
     const net = networkId
       ? await this.proxies.joined(networkId)
       : await this.proxies.network(name, labels);
-    const shim = this.factory(this.options(net.host, 0));
+    const shim = this.factory(this.options(net.host, 0, interceptors));
     const h: ShimHandle = { shim, networkId: net.networkId, host: net.host, env: {} };
     keep(h);
     let port: number;
@@ -122,7 +124,11 @@ export class RunShims {
    * (read from the container's env). The runner joins the run network at its old address when that is free. Anything
    * that does not match throws; the caller leaves the run running without its shim.
    */
-  async restore(labels: Record<string, string>, c: ContainerInfo): Promise<ShimHandle> {
+  async restore(
+    labels: Record<string, string>,
+    c: ContainerInfo,
+    interceptors?: ShimInterceptor[]
+  ): Promise<ShimHandle> {
     const env = c.env ?? {};
     let host = '';
     let port = 0;
@@ -141,7 +147,7 @@ export class RunShims {
     if (net.host !== host) throw new ProxySetupError("the shim's address changed");
     const ip = c.networks?.[net.networkId];
     if (!ip) throw new ProxySetupError("the container has no address on the run's network");
-    const shim = this.factory(this.options(host, port));
+    const shim = this.factory(this.options(host, port, interceptors));
     const h: ShimHandle = {
       shim,
       networkId: net.networkId,

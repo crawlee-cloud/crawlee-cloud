@@ -89,6 +89,10 @@ function checkRun(run: RunRecord, where: () => string): void {
   const s = run.status;
   const fail = (what: string) => () =>
     `${where()}: run ${run.id} (${s}) ${what}: ${JSON.stringify(run)}`;
+  check(
+    run.offerHoldUntil === undefined || s === 'QUEUED',
+    fail('holds an offer while not queued')
+  );
   if (s === 'QUEUED') {
     check(
       run.runnerId === null && run.offerExpiresAt === null && run.lease === null,
@@ -942,6 +946,16 @@ function runSequence(seed: number, steps: number, edges: Set<string>, seen: Set<
           : run.stopDeadlineAt === null,
         () =>
           `${where()}: ${run.id} is ${run.status} with stopDeadlineAt ${run.stopDeadlineAt}, lease ${run.lease?.expiresAt}`
+      );
+    }
+    // A held QUEUED run has its offer wake pending, not after the hold.
+    for (const run of listRuns(next)) {
+      if (run.status !== 'QUEUED' || run.offerHoldUntil === undefined) continue;
+      if (run.offerHoldUntil <= now) continue;
+      const t = timers.get(timerKey({ kind: 'offer', runId: run.id }));
+      check(
+        t !== undefined && t.at <= run.offerHoldUntil,
+        () => `${where()}: held run ${run.id} has no offer wake by ${run.offerHoldUntil}`
       );
     }
     // No run timer is left pending once a run is terminal.

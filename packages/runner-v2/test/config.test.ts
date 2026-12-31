@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isAllowed, parseAllowedImages, repositoryOf } from '../src/allowedImages.js';
+import { inspect } from 'node:util';
 import { ConfigError, loadConfig } from '../src/config.js';
+import { TEST_KEY_ID, TEST_SECRET } from './bucketSecrets.js';
 
 const base = { RUNNER_API_URL: 'https://api.example.com', RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*' };
 
@@ -164,6 +166,16 @@ describe('config: API shim', () => {
     expect(loadConfig({ ...base, RUNNER_API_SHIM: '1' }).apiShim).toBe(true);
     expect(loadConfig({ ...base, RUNNER_API_SHIM: ' 1 ' }).apiShim).toBe(true);
   });
+
+  it('RUNNER_PRIVATE_PREVIEW is on by default, off with 0, and refuses anything else', () => {
+    expect(loadConfig(base).privatePreview).toBe(true);
+    expect(loadConfig({ ...base, RUNNER_PRIVATE_PREVIEW: '' }).privatePreview).toBe(true);
+    expect(loadConfig({ ...base, RUNNER_PRIVATE_PREVIEW: '1' }).privatePreview).toBe(true);
+    expect(loadConfig({ ...base, RUNNER_PRIVATE_PREVIEW: ' 0 ' }).privatePreview).toBe(false);
+    expect(() => loadConfig({ ...base, RUNNER_PRIVATE_PREVIEW: 'no' })).toThrow(
+      /RUNNER_PRIVATE_PREVIEW/
+    );
+  });
 });
 
 describe('config: machine id', () => {
@@ -199,5 +211,140 @@ describe('config: machine id', () => {
     }
     expect(message).toMatch(/RUNNER_MACHINE_ID/);
     expect(message).not.toMatch(/bad value|zzz|example\.com|acme/);
+  });
+});
+
+describe('config: bucket', () => {
+  const bucket = {
+    ...base,
+    RUNNER_BUCKET_ENDPOINT: 'https://s3.example.com',
+    RUNNER_BUCKET_NAME: 'my-bucket',
+    RUNNER_BUCKET_ACCESS_KEY_ID: TEST_KEY_ID,
+    RUNNER_BUCKET_SECRET_ACCESS_KEY: TEST_SECRET,
+  };
+  const SECRET = TEST_SECRET;
+  it('is null when nothing is set', () => {
+    expect(loadConfig(base).bucket).toBeNull();
+  });
+  it('reads the settings with their defaults', () => {
+    expect(loadConfig(bucket).bucket).toEqual({
+      endpoint: 'https://s3.example.com',
+      bucket: 'my-bucket',
+      region: 'us-east-1',
+      pathStyle: true,
+      credentials: { accessKeyId: TEST_KEY_ID, secretAccessKey: TEST_SECRET },
+    });
+    const c = loadConfig({
+      ...bucket,
+      RUNNER_BUCKET_REGION: 'eu-central-1',
+      RUNNER_BUCKET_PATH_STYLE: '0',
+      RUNNER_BUCKET_ACCESS_KEY_ID: 'id',
+      RUNNER_BUCKET_SECRET_ACCESS_KEY: SECRET,
+    }).bucket;
+    expect(c).toMatchObject({
+      region: 'eu-central-1',
+      pathStyle: false,
+      credentials: { accessKeyId: 'id', secretAccessKey: SECRET },
+    });
+  });
+  it('accepts http only to this machine', () => {
+    expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_ENDPOINT: 'http://minio:9000' })).toThrow(
+      /RUNNER_BUCKET_ENDPOINT must use https/
+    );
+    expect(
+      loadConfig({ ...bucket, RUNNER_BUCKET_ENDPOINT: 'http://127.0.0.1:9000' }).bucket?.endpoint
+    ).toBe('http://127.0.0.1:9000');
+    expect(
+      loadConfig({ ...bucket, RUNNER_BUCKET_ENDPOINT: 'http://[::1]:9000/' }).bucket?.endpoint
+    ).toBe('http://[::1]:9000');
+  });
+  it.each([
+    'https://s3.example.com/path',
+    'https://u:p@s3.example.com',
+    'https://s3.example.com/?a=1',
+    'https://s3.example.com?a=1',
+    'https://s3.example.com/#f',
+    'https://s3.example.com#f',
+    'nonsense',
+  ])('refuses the endpoint %s', (RUNNER_BUCKET_ENDPOINT) => {
+    expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_ENDPOINT })).toThrow(ConfigError);
+  });
+  it('refuses a bad name, region and path-style value', () => {
+    for (const n of ['a', 'A-bucket', 'a..b', '-ab', 'ab-', 'x'.repeat(64)])
+      expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_NAME: n })).toThrow(/RUNNER_BUCKET_NAME/);
+    expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_REGION: 'US East' })).toThrow(
+      /RUNNER_BUCKET_REGION/
+    );
+    expect(() => loadConfig({ ...bucket, RUNNER_BUCKET_PATH_STYLE: 'yes' })).toThrow(
+      /RUNNER_BUCKET_PATH_STYLE/
+    );
+  });
+  it.each([
+    ['RUNNER_BUCKET_ENDPOINT', ['RUNNER_BUCKET_ENDPOINT']],
+    ['RUNNER_BUCKET_NAME', ['RUNNER_BUCKET_NAME']],
+    ['RUNNER_BUCKET_ACCESS_KEY_ID', ['RUNNER_BUCKET_ACCESS_KEY_ID']],
+    ['RUNNER_BUCKET_SECRET_ACCESS_KEY', ['RUNNER_BUCKET_SECRET_ACCESS_KEY']],
+  ])('without %s the config is refused, naming it and no value', (drop, named) => {
+    const env: Record<string, string> = { ...bucket };
+    delete env[drop];
+    let msg = '';
+    try {
+      loadConfig(env);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    for (const n of named) expect(msg).toContain(n);
+    for (const v of [TEST_KEY_ID, TEST_SECRET, 'my-bucket', 's3.example.com'])
+      expect(msg).not.toContain(v);
+  });
+  it.each([
+    { RUNNER_BUCKET_REGION: 'eu-central-1' },
+    { RUNNER_BUCKET_PATH_STYLE: '0' },
+    { RUNNER_BUCKET_NAME: 'my-bucket' },
+    { RUNNER_BUCKET_ACCESS_KEY_ID: 'x' },
+    { RUNNER_BUCKET_ENDPOINT: 'https://s3.example.com' },
+  ])('any single bucket setting (%j) without the full required set is refused', (one) => {
+    expect(() => loadConfig({ ...base, ...one })).toThrow(ConfigError);
+  });
+  it('an endpoint and a name without keys is refused, naming both key variables and no values', () => {
+    let msg = '';
+    try {
+      loadConfig({
+        ...base,
+        RUNNER_BUCKET_ENDPOINT: 'https://s3.example.com',
+        RUNNER_BUCKET_NAME: 'my-bucket',
+      });
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).toContain(
+      'RUNNER_BUCKET_ACCESS_KEY_ID and RUNNER_BUCKET_SECRET_ACCESS_KEY are missing'
+    );
+    expect(msg).not.toContain('s3.example.com');
+    expect(msg).not.toContain('my-bucket');
+  });
+  it('names every missing variable', () => {
+    expect(() => loadConfig({ ...base, RUNNER_BUCKET_REGION: 'eu-west-1' })).toThrow(
+      /ENDPOINT and RUNNER_BUCKET_NAME and RUNNER_BUCKET_ACCESS_KEY_ID and RUNNER_BUCKET_SECRET_ACCESS_KEY are missing/
+    );
+  });
+  it('the credentials print and serialise as redacted', () => {
+    const c = loadConfig(bucket);
+    expect(JSON.stringify(c)).not.toContain(TEST_SECRET);
+    expect(inspect(c, { depth: 5 })).not.toContain(TEST_SECRET);
+    expect(`${JSON.stringify(c.bucket)} ${inspect(c.bucket)}`).not.toContain(TEST_KEY_ID);
+    expect(c.bucket?.credentials.secretAccessKey).toBe(TEST_SECRET);
+  });
+  it('writes nothing to the console while loading', () => {
+    const spy = vi.spyOn(console, 'log');
+    const err = vi.spyOn(console, 'error');
+    loadConfig({
+      ...bucket,
+      RUNNER_BUCKET_ACCESS_KEY_ID: 'id',
+      RUNNER_BUCKET_SECRET_ACCESS_KEY: SECRET,
+    });
+    expect(JSON.stringify([...spy.mock.calls, ...err.mock.calls])).not.toContain(SECRET);
+    spy.mockRestore();
+    err.mockRestore();
   });
 });

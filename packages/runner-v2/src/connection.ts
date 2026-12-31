@@ -22,6 +22,7 @@ import {
   type RunnerFeature,
 } from '@crawlee-cloud/runner-protocol';
 import WebSocket from 'ws';
+import type { BucketHealth } from './bucket/selfTest.js';
 import type { RunnerConfig } from './config.js';
 import { signChallenge, type Identity } from './identity.js';
 import type { RunManager } from './runManager.js';
@@ -52,6 +53,8 @@ export interface ConnectionDeps {
   metricsMs?: number;
   /** Executes runs; absent when this runner takes none. */
   runs?: RunManager;
+  /** The runner's bucket health: its latest self-test result goes to hosts that list `bucket_self_test`. */
+  bucket?: Pick<BucketHealth, 'latest' | 'onResult'>;
 }
 
 const FATAL_CLOSES = new Map([
@@ -91,10 +94,13 @@ export class RunnerConnection {
       if (this.ws && this.connected) this.send(this.ws, m);
     });
     deps.runs?.setOptionalSender((feature, m) => this.sendOptional(feature, m));
+    // each new self-test result goes out on the socket that is signed in now; a welcome sends the latest one
+    deps.bucket?.onResult((r) => void this.sendOptional('bucket_self_test', { ...r }));
     // log output waits while the socket is down or has a lot queued (the API closes a socket that floods it)
     deps.runs?.setLink({
       connected: () => this.connected && this.ws?.readyState === WebSocket.OPEN,
       congested: () => (this.ws?.bufferedAmount ?? 0) > CONGESTED_BYTES,
+      canSend: (feature) => this.canSend(feature),
     });
   }
 
@@ -184,6 +190,7 @@ export class RunnerConnection {
       this.connected = false;
       this.features = new Set();
       if (this.ws === ws) this.ws = null;
+      if (was) this.deps.runs?.onLinkDown();
       if (was) this.log(`disconnected (${code}${reason.length ? ` ${String(reason)}` : ''})`);
       const why = fatal ?? FATAL_CLOSES.get(code);
       if (why) {
@@ -292,6 +299,10 @@ export class RunnerConnection {
         );
         this.deps.runs?.renewed(); // the API took the hello: it holds our leases
         this.deps.runs?.resync();
+        {
+          const latest = this.deps.bucket?.latest();
+          if (latest) this.sendOptional('bucket_self_test', { ...latest });
+        }
         return;
       case 'offer':
         if (this.deps.runs) return this.deps.runs.onOffer(m);
@@ -299,6 +310,9 @@ export class RunnerConnection {
         if (typeof m.runId === 'string' && typeof m.epoch === 'number')
           this.send(ws, { type: 'decline', runId: m.runId, epoch: m.epoch });
         return;
+      case 'segment_upload_url':
+      case 'segment_reported':
+        return this.deps.runs?.onUploadFrame(m);
       case 'metamorph':
         return this.deps.runs?.onMetamorph(m);
       case 'reboot':
@@ -333,6 +347,15 @@ export class RunnerConnection {
       }
       case 'error':
         if (m.code === 'backpressure') this.deps.runs?.onBackpressure();
+        // an answer to a segment request names the run and the seq: the run's uploader takes it. Only the code is
+        // logged for it, never the host's text.
+        if (typeof m.seq === 'number' && typeof m.runId === 'string') {
+          this.deps.runs?.onUploadFrame(m);
+          this.log(
+            `API error: ${typeof m.code === 'string' && /^[a-z0-9_]{1,64}$/.test(m.code) ? m.code : 'invalid'}`
+          );
+          return;
+        }
         this.log(
           `API error: ${typeof m.code === 'string' ? m.code : ''} ${typeof m.message === 'string' ? m.message : ''}`.trim()
         );
