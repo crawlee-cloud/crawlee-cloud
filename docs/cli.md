@@ -375,6 +375,8 @@ crc ls --runs --json
 
 ### `migrate`
 
+> **Unreleased:** not in CLI 1.7.0. It ships with the next release; until then, run it from a source checkout.
+
 Copy your resources from one Apify-compatible API (the active profile, or `--profile <name>`) to another.
 
 ```bash
