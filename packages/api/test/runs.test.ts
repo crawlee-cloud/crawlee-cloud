@@ -212,7 +212,9 @@ describe('Actor Runs Routes', () => {
       });
       const [countSql, countParams] = mockQuery.mock.calls[0] as [string, unknown[]];
       expect(countSql).toContain('COALESCE(r.started_at, r.created_at) >= $2');
-      expect(countSql).toContain('COALESCE(r.started_at, r.created_at) <= $3');
+      expect(countSql).toContain(
+        "date_trunc('milliseconds', COALESCE(r.started_at, r.created_at)) <= $3"
+      );
       expect(countSql).not.toContain('r.created_at <');
       expect(countParams).toEqual([
         'test-user-id',
