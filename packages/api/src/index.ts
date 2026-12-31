@@ -2,7 +2,8 @@ import Fastify from 'fastify';
 import { config } from './config.js';
 import { API_BODY_LIMIT, configureHttp } from './http-setup.js';
 import { enforceSecurityConfig, assertPlatformConfig } from './config-validator.js';
-import { initDatabase } from './db/index.js';
+import { initDatabase, pool } from './db/index.js';
+import { assertSchemaMigrated } from './db/schema-check.js';
 import { initS3 } from './storage/s3.js';
 import { initRedis } from './storage/redis.js';
 import { authRoutes } from './routes/auth.js';
@@ -102,6 +103,7 @@ await app.register(async (instance) => {
 async function start() {
   // Initialize database connection first
   await initDatabase();
+  await assertSchemaMigrated(pool);
 
   // Initialize S3 storage
   await initS3();
