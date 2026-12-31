@@ -29,8 +29,8 @@ docker compose up -d --build
 
 The API container runs the database migrations each time it starts, so there is no separate migration step. This brings up the API (which also runs the cron scheduler), Runner, Dashboard, PostgreSQL, Redis, and MinIO, which creates the storage bucket on first start.
 
-::: warning Dev admin credentials
-The stock `docker-compose.yml` hard-codes the admin login `admin@crawlee.cloud` / `crawlee.cloud` and does **not** read a `.env` file. `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env` only apply to the non-Docker flow and to the production Compose file (`deploy/vps/docker-compose.prod.yml`). Note that `.env.example` does not include these keys — add them if you use those flows.
+::: tip Dev admin credentials
+The stock `docker-compose.yml` uses the admin login `admin@crawlee.cloud` / `crawlee.cloud` unless `ADMIN_EMAIL` / `ADMIN_PASSWORD` are set in `.env`, which Compose reads for substitution. Note that `.env.example` does not include these keys — add them if you want to change the login.
 :::
 
 Wait a moment for services to initialize, then verify:

@@ -334,6 +334,34 @@ describe('stock docker-compose.yml', () => {
     );
   });
 
+  it('takes the admin login and secrets from .env, keeping the dev values as defaults', () => {
+    // Compose substitutes ${VAR:-default} from .env; a hard-coded literal
+    // silently ignores whatever the operator set there. Expand the same
+    // syntax here to check the value the api actually receives.
+    const environmentLine = (key: string) =>
+      compose.match(new RegExp(`^ {6}- ${key}=.*$`, 'm'))?.[0] ?? '';
+    const expand = (line: string, env: Record<string, string>) =>
+      line.replace(
+        /\$\{(\w+):-([^}]*)\}/g,
+        (_, name: string, fallback: string) => env[name] || fallback
+      );
+    const value = (key: string, env: Record<string, string>) =>
+      expand(environmentLine(key), env).slice(`      - ${key}=`.length);
+
+    expect(environmentLine('ADMIN_EMAIL')).toContain('${ADMIN_EMAIL:-admin@crawlee.cloud}');
+    expect(value('ADMIN_EMAIL', {})).toBe('admin@crawlee.cloud');
+    expect(value('ADMIN_EMAIL', { ADMIN_EMAIL: 'ops@example.com' })).toBe('ops@example.com');
+    expect(value('ADMIN_PASSWORD', { ADMIN_PASSWORD: 's3cret-pass' })).toBe('s3cret-pass');
+    expect(value('ADMIN_PASSWORD', {})).toBe('crawlee.cloud');
+    expect(environmentLine('API_SECRET')).toContain('${API_SECRET:-');
+    expect(value('API_SECRET', { API_SECRET: 'x'.repeat(32) })).toBe('x'.repeat(32));
+
+    // MinIO reads its root credentials only on first volume init, so the
+    // S3 keys and MinIO root stay literal and are not taken from .env.
+    expect(compose).toMatch(/^ {6}MINIO_ROOT_PASSWORD: minioadmin$/m);
+    expect(compose).toMatch(/^ {6}- S3_SECRET_KEY=minioadmin$/m);
+  });
+
   it('uses a network name that does not depend on the checkout directory and differs from the VPS stack', () => {
     expect(compose).toMatch(/\n {2}crawlee-network:\n {4}name: crawlee-network\n/);
     expect(compose).toMatch(/^ {6}- DOCKER_NETWORK=crawlee-network$/m);

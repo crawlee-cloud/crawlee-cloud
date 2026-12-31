@@ -20,21 +20,23 @@ services:
       - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/crawlee_cloud
       - REDIS_URL=redis://redis:6379
       - S3_ENDPOINT=http://minio:9000
+      # Tied to MinIO's root user, which MinIO only reads on first volume init,
+      # so these stay literal: a .env value would not match an existing minio_data.
       - S3_ACCESS_KEY=minioadmin
       - S3_SECRET_KEY=minioadmin
       - S3_BUCKET=crawlee-cloud
       - S3_REGION=us-east-1
       - S3_FORCE_PATH_STYLE=true
       # API secret must be 32+ chars in production
-      - API_SECRET=docker-compose-dev-secret-32chars-change-me
+      - API_SECRET=${API_SECRET:-docker-compose-dev-secret-32chars-change-me}
       # CORS origins whitelist
       - CORS_ORIGINS=http://localhost:3000,http://localhost:3001,http://dashboard:3001
       # Where `consoleUrl` in API responses points (the dashboard below).
       - DASHBOARD_URL=http://localhost:3001
       - RATE_LIMIT_MAX=1000
       - LOG_LEVEL=info
-      - ADMIN_EMAIL=admin@crawlee.cloud
-      - ADMIN_PASSWORD=crawlee.cloud
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@crawlee.cloud}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-crawlee.cloud}
       # Actor image ownership and webhooks (docs/runner.md). Keep these
       # identical on the runner; values come from the shell or ./.env.
       - IMAGE_REGISTRY=${IMAGE_REGISTRY:-}
@@ -151,6 +153,7 @@ services:
     # startup, so no separate mc init job is needed.
     image: bitnamilegacy/minio:2025.7.23-debian-12-r5
     environment:
+      # Read on first volume init only; keep in sync with the S3_* keys on the api.
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
       MINIO_DEFAULT_BUCKETS: crawlee-cloud
