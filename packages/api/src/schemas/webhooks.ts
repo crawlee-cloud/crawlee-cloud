@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { zBoundedArray, zStringRecord } from './common.js';
+
 // Webhook event types Crawlee Cloud actually fires. Apify defines two more
 // (ACTOR.RUN.CREATED, ACTOR.RUN.RESURRECTED) that we don't yet emit; rejecting
 // subscriptions to them at submit-time is louder than accepting rows that
@@ -12,11 +14,11 @@ export const SUPPORTED_WEBHOOK_EVENTS = [
 ] as const;
 
 export const CreateWebhookSchema = z.object({
-  eventTypes: z.array(z.enum(SUPPORTED_WEBHOOK_EVENTS)).min(1),
+  eventTypes: zBoundedArray(z.enum(SUPPORTED_WEBHOOK_EVENTS), { min: 1, max: 100 }),
   requestUrl: z.string().url(),
   payloadTemplate: z.string().max(10000).optional(),
   actorId: z.string().max(21).optional(),
-  headers: z.record(z.string()).optional(),
+  headers: zStringRecord.optional(),
   description: z.string().max(1000).optional(),
   isEnabled: z.boolean().optional(),
 });

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { zBoolQuery } from './common.js';
+import { zBoolQuery, zBoundedArray, zStringRecord } from './common.js';
 import { SUPPORTED_WEBHOOK_EVENTS } from './webhooks.js';
 
 // Size caps for the build's actorDefinition (#112). Measured in UTF-8 bytes
@@ -127,7 +127,7 @@ export const CreateActorSchema = z.object({
       // Per-actor env vars merged into every run's container environment.
       // Lower precedence than runtime `-e` overrides (which live in Redis
       // per-run); runtime overrides win on key conflict.
-      envVars: z.record(z.string()).optional(),
+      envVars: zStringRecord.optional(),
     })
     .optional(),
   maxRetries: z.number().int().min(0).max(10).optional(),
@@ -151,7 +151,7 @@ export const CreateActorSchema = z.object({
 export const UpdateActorSchema = CreateActorSchema.partial();
 
 export const RunWebhookSchema = z.object({
-  eventTypes: z.array(z.enum(SUPPORTED_WEBHOOK_EVENTS)).min(1),
+  eventTypes: zBoundedArray(z.enum(SUPPORTED_WEBHOOK_EVENTS), { min: 1, max: 100 }),
   requestUrl: z.string().url(),
   payloadTemplate: z.string().max(10_000).optional(),
   headersTemplate: z.string().max(10_000).optional(),
@@ -161,8 +161,8 @@ export const ActorRunSchema = z.object({
   input: z.unknown().optional(),
   timeout: z.number().int().positive().max(86_400).optional(), // Max 24h
   memory: z.number().int().positive().max(16_384).optional(), // Max 16GB
-  envVars: z.record(z.string()).optional(),
-  webhooks: z.array(RunWebhookSchema).max(20).optional(),
+  envVars: zStringRecord.optional(),
+  webhooks: zBoundedArray(RunWebhookSchema, { max: 20 }).optional(),
 });
 
 /**
@@ -193,10 +193,10 @@ function zBase64Json<T extends z.ZodTypeAny>(schema: T) {
 export const ActorRunQuerySchema = z.object({
   timeout: z.coerce.number().int().positive().max(86_400).optional(),
   memory: z.coerce.number().int().positive().max(16_384).optional(),
-  webhooks: zBase64Json(z.array(RunWebhookSchema).max(20)).optional(),
+  webhooks: zBase64Json(zBoundedArray(RunWebhookSchema, { max: 20 })).optional(),
   // Crawlee Cloud extension (Apify has no per-run env vars): base64 JSON
   // object of strings, used by the CLI's `-e`.
-  envVars: zBase64Json(z.record(z.string())).optional(),
+  envVars: zBase64Json(zStringRecord).optional(),
   // Accepted for apify-client compatibility; no storage or behaviour yet.
   build: z.string().optional(),
   maxItems: z.coerce.number().nonnegative().optional(),
