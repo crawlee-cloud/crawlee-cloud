@@ -32,6 +32,15 @@ AI agents (Claude Desktop, Claude Code, Cursor, …) can find, run and inspect a
 
 ---
 
+## On `main`, not released yet
+
+- **Security:** each Actor container gets its own per-run token instead of the runner's key; webhook delivery checks every resolved address and blocks private networks unless allowed ([details](docs/runner.md))
+- **Compatibility:** responses pass `apify-client` 3 / Apify SDK 4 validation ([reference](docs/apify-compatibility.md))
+- **CLI:** `crc migrate` copies resources between Apify-compatible APIs ([guide](docs/cli.md#migrate))
+- **In development:** a second-generation runner that connects outbound to the API and needs no database or Redis access. The API does not support it yet; the current runner is unchanged
+
+---
+
 ## Proposed — RFC open
 
 Not committed to a version yet — each has an open discussion gathering input before implementation is scoped:

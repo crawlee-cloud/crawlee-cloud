@@ -19,7 +19,8 @@ This is a monorepo managed with npm workspaces and Turborepo:
 - `packages/dashboard` - Next.js web UI for monitoring and management
 - `packages/cli` - Command-line tool for deploying and running Actors
 - `packages/contract` - `@crawlee-cloud/contract`: the Apify v2 request schemas (Zod) and pure helpers, shared with any other server that implements the same API. Runtime-neutral: no Node built-ins (its tsconfig has no Node types). Published to npm with each `v*` release by `publish-cli.yml` (zod is a peer dependency; the first version is published by hand, see its README)
-- `packages/runner-protocol` - `@crawlee-cloud/runner-protocol`: the runner protocol v2 server-side state machine (`step(state, message, now) → { state, effects }`: runs, leases with epochs, timers as effects, `LOST`, drain) plus pure runner-side guards. Pure and runtime-neutral (no Node types, no dependencies, no clock or I/O); hosts own persistence, sockets and timers. Not wired into the API or runner yet. Published to npm with each `v*` release by `publish-cli.yml`, like the contract (the first version is published by hand, see its README)
+- `packages/runner-protocol` - `@crawlee-cloud/runner-protocol`: the runner protocol v2 server-side state machine (`step(state, message, now) → { state, effects }`: runs, leases with epochs, timers as effects, `LOST`, drain) plus pure runner-side guards. Pure and runtime-neutral (no Node types, no dependencies, no clock or I/O); hosts own persistence, sockets and timers. Used by `packages/runner-v2`; the API in this repo does not host it yet, and `packages/runner` does not use it. Published to npm with each `v*` release by `publish-cli.yml`, like the contract (the first version is published by hand, see its README)
+- `packages/runner-v2` - `@crawlee-cloud/runner-v2` (private, not published): the runner for protocol v2. Enrolls once with a one-time token and keeps one outbound signed WebSocket; no database or Redis access. Executes nothing unless `RUNNER_SLOTS` is above 0, and needs a host that speaks the protocol, so it does not work against this repo's API yet and is not in the Compose or deploy files (image: `docker/Dockerfile.runner-v2`). Optional per-run API shim (`src/shim/`), dataset segment uploads (`src/segments/`), the owner's own S3 bucket (`src/bucket/`) and proxy gateway (`src/proxy/`). `packages/runner` stays the production runner. See its README
 - `packages/contract-suite` - private HTTP contract suite: scenarios run with the real `apify-client` against any Apify-compatible base URL (`CONTRACT_BASE_URL`), compared to golden answers recorded from real Apify (`npm run record`, needs `APIFY_TOKEN`; never in CI). `npm test` there runs only its unit tests; the suite runs via `npm run contract`, and in CI as the allowed-to-fail `contract-suite` job. See its README
 
 ## Commands
@@ -133,6 +134,8 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `schedules.ts` - Cron-based scheduled runs
   - `scaler.ts` - Autoscaler status (admin-only)
   - `system.ts` - System info and retention status (admin-only)
+  - `store.ts` - `GET /v2/store`: searches the caller's own actors (there is no public store)
+  - `not-found.ts` - 404 envelope for unknown routes (`page-not-found`, deliberately not `record-not-found`)
 
 - **Validation Schemas** (`packages/contract/src/schemas/`, imported from `@crawlee-cloud/contract`) - Zod schemas for request validation:
   - `actors.ts` - Actor create/update/run schemas
@@ -140,6 +143,8 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `key-value-stores.ts` - KV store create schema
   - `request-queues.ts` - Queue create, add request, batch add, update request schemas
   - `runs.ts` - Run update schema
+  - `registry.ts`, `schedules.ts`, `store.ts`, `users.ts`, `webhooks.ts` - schemas for the matching routes
+  - `common.ts` - shared pieces
 
 - **Configuration** (`src/`):
   - `config.ts` - Typed configuration with dev defaults and production enforcement
@@ -154,6 +159,10 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `health.ts` - Liveness/readiness probes (`/health/live`, `/health/ready`)
   - `lib/run-cost.ts` - Compute-unit cost attribution for runs
   - `lib/safe-http.ts` - SSRF-safe outbound HTTP for user-supplied URLs (webhook test dispatch); BYTE-IDENTICAL copy of the runner's `safe-http.ts`, enforced by a test in each package
+  - `lib/run-body.ts` - Run-start body parsing (Apify contract plus the permanent legacy wrapper)
+  - `lib/resolve-actor.ts` - Actor lookup for every `:actorId` route (ID, name, `username~name`)
+  - `lib/image-policy.ts` / `lib/image-ownership.ts` - Actor image ownership rule and its database side; `image-policy.ts` is IDENTICAL to the runner's copy, keep in sync
+  - `lib/public-urls.ts` - `consoleUrl` / `recordPublicUrl` fields that `apify-client` 3 validates
   - `webhooks/apply-template.ts` - Apify-compatible webhook payload templating (kept in sync with the runner's copy)
 
 - **Storage Layer** (`src/storage/`):
@@ -191,6 +200,10 @@ Docker orchestration service:
   - `proxy-resolver.ts` / `proxy-crypto.ts` - Three-tier proxy resolution (actor → user → platform) with AES-256-GCM credential decryption (`PROXY_ENCRYPTION_KEY`, required in production)
   - `webhook-template.ts` - Webhook payload templating + retry processor (KEEP-IN-SYNC copy of the API's `webhooks/apply-template.ts`)
   - `safe-http.ts` - SSRF-safe outbound HTTP used for every webhook delivery (DNS resolved once, every address checked, connection pinned to the checked IP, manual redirects re-checked per hop, timeout + body cap). Byte-identical to the API's `lib/safe-http.ts`; the shared vectors live in `test/safe-http.suite.ts`
+  - `image-guard.ts` / `image-policy.ts` - Re-check image ownership at claim time and decide how the image is fetched
+  - `registry-auth.ts` - Registry credentials for pulls (`IMAGE_REGISTRY*`, then Docker config and credential helpers)
+  - `startup-checks.ts` - Refuses to start on invalid platform settings (keep in sync with `assertPlatformConfig()` in the API's `config-validator.ts`)
+  - `client-errors.ts` - Keeps dropped Postgres/Redis connections from crashing the runner
   - `wait.ts` - Readiness/wait helpers
 
 ### Database Schema
@@ -211,6 +224,8 @@ Key tables (see `packages/api/src/db/migrate.ts`):
 - `webhook_deliveries` - Webhook delivery attempts and retry state
 - `schedules` - Cron schedules for actor runs
 - `retention_tombstones` - Markers for retention-deleted resources
+- `run_tokens` - Per-run container tokens (SHA-256 only)
+- `image_repository_owners` - Which users own which Actor image repository
 
 ### CLI (packages/cli)
 
@@ -227,6 +242,7 @@ Commands:
 - `list` (alias `ls`) - List actors and runs
 - `info` - Show current profile/connection info
 - `profile` - Manage named auth profiles (`list`/`use`/`rm`)
+- `migrate` - Copy resources to another Apify-compatible API (`--dry-run` plans, `--yes` writes)
 
 Configuration stored in `~/.crawlee-cloud/config.json`
 

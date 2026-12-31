@@ -29,12 +29,16 @@ npm run build
 ```
 crawlee-cloud/
 ├── packages/
-│   ├── api/        # Fastify REST API server
-│   ├── runner/     # Docker-based Actor executor
-│   ├── dashboard/  # Next.js web interface
-│   └── cli/        # Command-line tool
-├── docker/         # Docker configurations
-└── docs/           # Documentation
+│   ├── api/              # Fastify REST API server
+│   ├── runner/           # Docker-based Actor executor
+│   ├── dashboard/        # Next.js web interface
+│   ├── cli/              # Command-line tool
+│   ├── contract/         # Shared Apify v2 request schemas (Zod)
+│   ├── contract-suite/   # HTTP contract tests against any Apify-compatible API
+│   ├── runner-protocol/  # Runner protocol v2 state machine (in development)
+│   └── runner-v2/        # Runner for protocol v2 (in development)
+├── docker/               # Docker configurations
+└── docs/                 # Documentation
 ```
 
 ## Submitting Changes
