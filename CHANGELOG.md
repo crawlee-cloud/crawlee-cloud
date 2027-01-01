@@ -8,8 +8,8 @@ Security patch for the API and the dashboard. **Upgrading from v1.7.0** needs no
 
 ### Security
 
-- **Oversized invalid request bodies can't exhaust the API's memory** — an authenticated user could crash the API with one request holding a very long list of invalid values, because every invalid value was recorded as a separate validation error. List lengths are now checked before the items, and string maps (`headers`, `envVars`) stop at the first invalid value. New limits: 100 `eventTypes` per webhook and 1,000 `errorMessages` per request.
-- **Patched `next` and `fastify`** — the dashboard moves to `next` 16.4.5 (from 16.3.0), which fixes critical remote-code-execution advisories, including in the image optimizer. The API moves to `fastify` 5.12.10 (from 5.11.3), which fixes high-severity authentication and request-validation bypasses. `sharp`, `fast-uri` and `source-map-js` are updated with them.
+- **Oversized invalid request bodies can't exhaust the API's memory** — an authenticated user could crash the API with one request holding a very long list of invalid values, because every invalid value was recorded as a separate validation error. Validation now stops early instead. Requests that were valid on v1.7.0 are still accepted; a rejected one may list fewer errors in `details`.
+- **Patched `next` and `fastify`** — the dashboard moves to `next` 16.4.5 (from 16.3.0), which fixes critical remote-code-execution advisories, including in the image optimizer. The API moves to `fastify` 5.12.8 (from 5.11.3), which fixes high-severity authentication and request-validation bypasses. `sharp`, `fast-uri` and `source-map-js` are updated with them.
 
 ## [1.7.0] - 2026-11-09
 
