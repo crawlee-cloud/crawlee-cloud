@@ -32,7 +32,10 @@ describe('HTTP compatibility', () => {
         return reply.send(Buffer.from('{"a":1}'));
       });
     });
-    app.post('/webhook', (request) => CreateWebhookSchema.parse(request.body));
+    app.post('/webhook', (request) => {
+      CreateWebhookSchema.parse(request.body);
+      return { ok: true };
+    });
     await app.ready();
   });
   afterAll(() => app.close());
