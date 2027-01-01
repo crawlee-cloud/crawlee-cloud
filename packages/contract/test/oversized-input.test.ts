@@ -82,6 +82,17 @@ describe('valid input is unchanged', () => {
     expect(AddRequestSchema.parse({ url, headers }).headers).toEqual(headers);
   });
 
+  it('accepts any number of valid errorMessages, eventTypes and version envVars', () => {
+    const errorMessages = Array<string>(5000).fill('boom');
+    expect(UpdateRequestSchema.parse({ errorMessages }).errorMessages).toHaveLength(5000);
+    const webhook = { requestUrl: url, eventTypes: Array<string>(500).fill('ACTOR.RUN.FAILED') };
+    expect(CreateWebhookSchema.parse(webhook).eventTypes).toHaveLength(500);
+    expect(RunWebhookSchema.parse(webhook).eventTypes).toHaveLength(500);
+    const envVars = Array.from({ length: 2000 }, (_, i) => ({ name: `V${String(i)}`, value: 'x' }));
+    const version = CreateVersionSchema.parse({ versionNumber: '1', envVars });
+    expect(Object.keys(version.envVars ?? {})).toHaveLength(2000);
+  });
+
   it('names the invalid key of a string record', () => {
     const result = AddRequestSchema.safeParse({ url, headers: { ok: 'v', bad: 1 } });
     expect(result.error?.issues[0]?.path).toEqual(['headers', 'bad']);

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 import { decodeBase64Utf8, utf8ByteLength } from '../encoding.js';
-import { zBoolQuery, zBoundedArray, zStringRecord } from './common.js';
+import { zBoolQuery, zBoundedArray, zFailFastArray, zStringRecord } from './common.js';
 import { SUPPORTED_WEBHOOK_EVENTS } from './webhooks.js';
 
 // Size caps for the build's actorDefinition (#112). Measured in UTF-8 bytes
@@ -166,7 +166,7 @@ export const CreateActorSchema = z.object({
 export const UpdateActorSchema = CreateActorSchema.partial();
 
 export const RunWebhookSchema = z.object({
-  eventTypes: zBoundedArray(z.enum(SUPPORTED_WEBHOOK_EVENTS), { min: 1, max: 100 }),
+  eventTypes: zFailFastArray(z.enum(SUPPORTED_WEBHOOK_EVENTS), 1),
   requestUrl: z.string().url(),
   payloadTemplate: z.string().max(10_000).optional(),
   headersTemplate: z.string().max(10_000).optional(),
@@ -177,7 +177,7 @@ export const ActorRunSchema = z.object({
   timeout: z.number().int().positive().max(86_400).optional(), // Max 24h
   memory: z.number().int().positive().max(16_384).optional(), // Max 16GB
   envVars: zStringRecord.optional(),
-  webhooks: zBoundedArray(RunWebhookSchema, { max: 20 }).optional(),
+  webhooks: zBoundedArray(RunWebhookSchema, 20).optional(),
 });
 
 /**
@@ -208,7 +208,7 @@ function zBase64Json<T extends z.ZodTypeAny>(schema: T) {
 export const ActorRunQuerySchema = z.object({
   timeout: z.coerce.number().int().positive().max(86_400).optional(),
   memory: z.coerce.number().int().positive().max(16_384).optional(),
-  webhooks: zBase64Json(zBoundedArray(RunWebhookSchema, { max: 20 })).optional(),
+  webhooks: zBase64Json(zBoundedArray(RunWebhookSchema, 20)).optional(),
   // Crawlee Cloud extension (Apify has no per-run env vars): base64 JSON
   // object of strings, used by the CLI's `-e`.
   envVars: zBase64Json(zStringRecord).optional(),
