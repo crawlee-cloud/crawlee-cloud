@@ -63,6 +63,16 @@ describe('valid input is unchanged', () => {
     expect(AddRequestSchema.parse({ url, headers }).headers).toEqual(headers);
   });
 
+  // v1.7.0 had no upper limit on these two, so a patch release can't add one.
+  it('accepts any number of valid errorMessages and eventTypes', () => {
+    const errorMessages = Array<string>(5000).fill('boom');
+    expect(UpdateRequestSchema.parse({ errorMessages }).errorMessages).toHaveLength(5000);
+    const many = Array<string>(500).fill('ACTOR.RUN.FAILED');
+    const webhook = { requestUrl: url, eventTypes: many };
+    expect(CreateWebhookSchema.parse(webhook).eventTypes).toHaveLength(500);
+    expect(RunWebhookSchema.parse(webhook).eventTypes).toHaveLength(500);
+  });
+
   it('names the invalid key of a string record', () => {
     const result = AddRequestSchema.safeParse({ url, headers: { ok: 'v', bad: 1 } });
     expect(result.error?.issues[0]?.path).toEqual(['headers', 'bad']);

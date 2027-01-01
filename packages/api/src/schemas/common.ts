@@ -13,7 +13,7 @@ export const zBoolQuery = z
   .transform((v) => (v === undefined ? undefined : v === true || v === 'true' || v === '1'));
 
 /**
- * Array of `min` to `max` items whose length is checked BEFORE the items are.
+ * Array of at most `max` items whose length is checked BEFORE the items are.
  *
  * Use this instead of `z.array(item).max(n)` for request bodies: zod 3 still
  * validates every item after `.max()` has failed and records an issue for each
@@ -24,18 +24,50 @@ export const zBoolQuery = z
  * only marks the value dirty, and refinements chained after this schema would
  * then run on items that were never validated.
  */
-export function zBoundedArray<T extends z.ZodTypeAny>(
-  item: T,
-  { min = 0, max }: { min?: number; max: number }
-) {
+export function zBoundedArray<T extends z.ZodTypeAny>(item: T, max: number) {
   return z
     .array(z.unknown())
     .superRefine((items, ctx) => {
-      const shared = { type: 'array', inclusive: true, exact: false, fatal: true } as const;
-      if (items.length > max) {
-        ctx.addIssue({ code: z.ZodIssueCode.too_big, maximum: max, ...shared });
-      } else if (items.length < min) {
-        ctx.addIssue({ code: z.ZodIssueCode.too_small, minimum: min, ...shared });
+      if (items.length <= max) return;
+      ctx.addIssue({
+        code: z.ZodIssueCode.too_big,
+        maximum: max,
+        type: 'array',
+        inclusive: true,
+        exact: false,
+        fatal: true,
+      });
+    })
+    .pipe(z.array(item));
+}
+
+/**
+ * Array with no upper limit that stops at the first invalid item, for the same
+ * reason as zBoundedArray. Use it where a limit would reject input that used to
+ * be valid. Items are parsed twice, so keep `item` cheap.
+ */
+export function zFailFastArray<T extends z.ZodTypeAny>(item: T, min = 0) {
+  return z
+    .array(z.unknown())
+    .superRefine((items, ctx) => {
+      if (items.length < min) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.too_small,
+          minimum: min,
+          type: 'array',
+          inclusive: true,
+          exact: false,
+          fatal: true,
+        });
+        return;
+      }
+      for (const [index, value] of items.entries()) {
+        const result = item.safeParse(value);
+        if (result.success) continue;
+        for (const issue of result.error.issues) {
+          ctx.addIssue({ ...issue, path: [index, ...issue.path], fatal: true });
+        }
+        return;
       }
     })
     .pipe(z.array(item));

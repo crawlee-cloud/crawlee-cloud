@@ -73,7 +73,8 @@ export async function configureHttp(app: FastifyInstance): Promise<void> {
         error: {
           type: 'validation_error',
           message: 'Validation failed',
-          details: error.errors,
+          // `fatal` only tells zod to stop parsing; it isn't part of the API.
+          details: error.errors.map((issue) => ({ ...issue, fatal: undefined })),
         },
       });
     }

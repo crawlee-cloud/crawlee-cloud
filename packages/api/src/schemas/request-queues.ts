@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { zBoundedArray, zStringRecord } from './common.js';
+import { zBoundedArray, zFailFastArray, zStringRecord } from './common.js';
 
 export const LockSecsSchema = z.coerce.number().int().positive().max(86400).default(60);
 
@@ -26,11 +26,11 @@ export const AddRequestSchema = z.object({
   noRetry: z.boolean().default(false),
 });
 
-export const BatchAddRequestSchema = zBoundedArray(AddRequestSchema, { max: 1000 });
+export const BatchAddRequestSchema = zBoundedArray(AddRequestSchema, 1000);
 
 export const UpdateRequestSchema = z.object({
   handledAt: z.string().datetime().nullable().optional(),
   retryCount: z.number().int().min(0).optional(),
-  errorMessages: zBoundedArray(z.string(), { max: 1000 }).optional(),
+  errorMessages: zFailFastArray(z.string()).optional(),
   userData: z.record(z.unknown()).optional(),
 });
