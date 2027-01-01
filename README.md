@@ -223,7 +223,7 @@ See [deploy/](deploy/) for detailed instructions.
 
 ## What's New
 
-**v1.7.1** — security patch: an oversized invalid request can no longer run the API out of memory. No migration needed from v1.7.0.
+**v1.7.1** — security patch: an oversized invalid request can no longer run the API out of memory, and `next` and `fastify` are updated to patched versions. No migration needed from v1.7.0.
 
 **v1.7.0** — MCP support for AI agents through Apify API parity. The stock Apify MCP server (`@apify/actors-mcp-server`) now works unmodified against your instance: point its `APIFY_API_BASE_URL` at your API, and Claude Desktop, Claude Code, Cursor and other MCP clients can search, run and inspect your actors and read their datasets and key-value stores ([setup](docs/mcp.md)). The same work makes plain `apify-client` behave as it does on Apify: `/v2/actors` paths, `username~name` actor IDs, `actor.call(input)` keeping its input (see the [run-start contract](docs/apify-compatibility.md#run-start-contract)), `waitForFinish` long-polling, default builds with input schemas, `GET /v2/store`, and dataset `fields`/`omit`/`desc`. It also fixes two cross-user leaks: webhooks now fire only for their owner's runs, and actor version and build routes are scoped to the caller. The API also no longer crashes when Postgres drops a pooled connection (failover, restart). Several API responses change shape; see the [full changelog](CHANGELOG.md#170---2026-11-09).
 

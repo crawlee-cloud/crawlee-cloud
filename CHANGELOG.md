@@ -2,13 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.7.1] - 2026-12-31
+## [1.7.1] - 2027-01-01
 
-Security patch for the API. **Upgrading from v1.7.0** needs no database migration or configuration change: update the API and restart it.
+Security patch for the API and the dashboard. **Upgrading from v1.7.0** needs no database migration or configuration change: update both and restart them.
 
 ### Security
 
 - **Oversized invalid request bodies can't exhaust the API's memory** — an authenticated user could crash the API with one request holding a very long list of invalid values, because every invalid value was recorded as a separate validation error. List lengths are now checked before the items, and string maps (`headers`, `envVars`) stop at the first invalid value. New limits: 100 `eventTypes` per webhook and 1,000 `errorMessages` per request.
+- **Patched `next` and `fastify`** — the dashboard moves to `next` 16.4.5 (from 16.3.0), which fixes critical remote-code-execution advisories, including in the image optimizer. The API moves to `fastify` 5.12.10 (from 5.11.3), which fixes high-severity authentication and request-validation bypasses. `sharp`, `fast-uri` and `source-map-js` are updated with them.
 
 ## [1.7.0] - 2026-11-09
 
