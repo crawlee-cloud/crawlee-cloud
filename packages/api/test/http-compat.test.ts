@@ -3,6 +3,16 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { configureHttp } from '../src/http-setup.js';
 import { CreateWebhookSchema } from '@crawlee-cloud/contract';
 
+// Records saved by v1.7.0 can carry a malformed type; clients decode by it.
+// [stored type, type returned]
+const storedTypes: [string, string][] = [
+  ['application/json; utf-8', 'application/json; utf-8'],
+  ['application/json; charset=', 'application/json; charset='],
+  ['image/png', 'image/png'],
+  ['application/json; charset=utf-8', 'application/json; charset=utf-8'],
+  ['foo; x', 'application/octet-stream'],
+];
+
 // Requests that v1.7.0 accepted and that dependency updates must not break.
 // fastify 5.12.10 fails the malformed content types here: it answers 415 and
 // rewrites stored types to application/octet-stream. 5.12.8 is fine.
@@ -16,9 +26,11 @@ describe('HTTP compatibility', () => {
       contentType: request.headers['content-type'],
       body: request.body,
     }));
-    app.get<{ Querystring: { type: string } }>('/record', (request, reply) => {
-      reply.header('content-type', request.query.type);
-      return reply.send(Buffer.from('{"a":1}'));
+    storedTypes.forEach(([stored], index) => {
+      app.get(`/record/${String(index)}`, (_request, reply) => {
+        reply.header('content-type', stored);
+        return reply.send(Buffer.from('{"a":1}'));
+      });
     });
     app.post('/webhook', (request) => CreateWebhookSchema.parse(request.body));
     await app.ready();
@@ -53,18 +65,14 @@ describe('HTTP compatibility', () => {
     }
   );
 
-  // Records saved by v1.7.0 can carry a malformed type; clients decode by it.
-  it.each([
-    ['application/json; utf-8', 'application/json; utf-8'],
-    ['application/json; charset=', 'application/json; charset='],
-    ['image/png', 'image/png'],
-    ['application/json; charset=utf-8', 'application/json; charset=utf-8'],
-    ['foo; x', 'application/octet-stream'],
-  ])('returns a record stored as %j with type %j', async (stored, expected) => {
-    const res = await app.inject({ url: '/record', query: { type: stored } });
-    expect(res.headers['content-type']).toBe(expected);
-    expect(res.payload).toBe('{"a":1}');
-  });
+  it.each(storedTypes.map(([stored, expected], index) => ({ stored, expected, index })))(
+    'returns a record stored as $stored with type $expected',
+    async ({ expected, index }) => {
+      const res = await app.inject({ url: `/record/${String(index)}` });
+      expect(res.headers['content-type']).toBe(expected);
+      expect(res.payload).toBe('{"a":1}');
+    }
+  );
 
   it('keeps the shape of validation error details', async () => {
     const payload = { requestUrl: 'https://example.com', eventTypes: [] };
