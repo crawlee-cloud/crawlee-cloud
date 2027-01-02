@@ -27,6 +27,7 @@ import {
 import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
 import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
+import { resolveActor, ACTOR_NOT_FOUND } from '../lib/resolve-actor.js';
 
 export interface RunRow {
   id: string;
@@ -106,7 +107,10 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
    * Query params (all optional):
    *   status   = READY|RUNNING|SUCCEEDED|FAILED|TIMING-OUT|TIMED-OUT|ABORTING|ABORTED,
    *              or a comma-separated list of them (any-of)
-   *   actorId  = filter to one actor
+   *   actorId  = filter to one actor (extension): its id, name,
+   *              `username~name` or `username/name`, resolved with the same
+   *              user-scoped lookup as GET /acts/:actorId/runs; an actor the
+   *              caller doesn't own (or none at all) is a 404 record-not-found
    *   since    = ISO datetime, runs created at >= this (extension)
    *   until    = ISO datetime, runs created at <  this (extension)
    *   startedAfter / startedBefore = ISO datetime, run start time (created
@@ -118,8 +122,18 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
    * Returns Apify-shaped { data: { total, count, offset, limit, desc, items } }
    * where total is the *real* count of matching rows (not the page size).
    */
-  fastify.get('/actor-runs', async (request) => {
+  fastify.get('/actor-runs', async (request, reply) => {
     const q = ListRunsQuerySchema.parse(request.query);
+    if (q.actorId !== undefined) {
+      // listRuns matches a resolved actors.id only; a raw name ref would
+      // silently match nothing (#141).
+      const actor = await resolveActor(q.actorId, request.user!.id);
+      if (!actor) {
+        reply.status(404);
+        return ACTOR_NOT_FOUND;
+      }
+      q.actorId = actor.id;
+    }
     return { data: await listRuns(request.user!.id, q, publicUrls(request)) };
   });
 
@@ -1199,8 +1213,8 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
  * Shared WHERE/ORDER/COUNT builder behind GET /v2/actor-runs and
  * GET /v2/acts/:actorId/runs, so both list endpoints filter, paginate and
  * order identically. Always scoped to `userId`; `q.actorId` must already be
- * a resolved `actors.id` (the per-actor route passes the looked-up id, never
- * the raw path param, which may be a name).
+ * a resolved `actors.id` (both routes pass the looked-up id, never the raw
+ * path param or query value, which may be a name).
  *
  * Returns the Apify-shaped page `{ total, count, offset, limit, desc, items }`
  * where total is the *real* count of matching rows (not the page size).
