@@ -141,6 +141,17 @@ CREATE INDEX IF NOT EXISTS idx_runs_user_status_created
 CREATE INDEX IF NOT EXISTS idx_runs_user_actor_created
   ON runs(user_id, actor_id, created_at DESC);
 
+-- An actor's stats.lastRunStartedAt (GET /v2/acts, GET /v2/acts/:actorId,
+-- GET /v2/store) is its newest started_at: WHERE user_id = ? AND actor_id = ?
+-- AND started_at IS NOT NULL ORDER BY started_at DESC LIMIT 1 (or MAX).
+-- created_at order says nothing about start order (a run queued earlier can
+-- start later), so idx_runs_user_actor_created would mean reading every run
+-- of the actor. Partial: runs that never started have no entry. started_at
+-- is written once, when the run is claimed, in an UPDATE that also changes
+-- status (already indexed), so the extra write cost is one index insert.
+CREATE INDEX IF NOT EXISTS idx_runs_user_actor_started
+  ON runs(user_id, actor_id, started_at DESC) WHERE started_at IS NOT NULL;
+
 -- Webhooks
 CREATE TABLE IF NOT EXISTS webhooks (
   id VARCHAR(21) PRIMARY KEY,

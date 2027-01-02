@@ -432,9 +432,12 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     // LIMIT/OFFSET paging doesn't drop or duplicate rows when two actors
     // share the same created_at (ms-precision ties happen on bulk imports).
     //
-    // `stats.lastRunStartedAt` is the newest run per actor. The lateral
-    // subquery filters on user_id as well as actor_id so it walks
-    // idx_runs_user_actor_created (user_id, actor_id, created_at DESC) —
+    // `stats.lastRunStartedAt` is the start time of the actor's most
+    // recently started run, as on Apify: runs that never started (READY,
+    // aborted before start) have no start time and are skipped, so an actor
+    // with only such runs omits it. The lateral subquery filters on user_id
+    // as well as actor_id so it walks idx_runs_user_actor_started
+    // (user_id, actor_id, started_at DESC) WHERE started_at IS NOT NULL —
     // there's no index on runs.actor_id alone.
     const [countResult, pageResult] = await Promise.all([
       query<{ total: string }>(
@@ -442,13 +445,14 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         params
       ),
       query<ActorListRow>(
-        `SELECT a.*, u.username, lr.created_at AS last_run_started_at
+        `SELECT a.*, u.username, lr.started_at AS last_run_started_at
            FROM actors a
            LEFT JOIN users u ON u.id = a.user_id
            LEFT JOIN LATERAL (
-             SELECT r.created_at FROM runs r
+             SELECT r.started_at FROM runs r
               WHERE r.user_id = a.user_id AND r.actor_id = a.id
-              ORDER BY r.created_at DESC
+                AND r.started_at IS NOT NULL
+              ORDER BY r.started_at DESC
               LIMIT 1
            ) lr ON true
           WHERE ${where}
@@ -1221,7 +1225,9 @@ interface ActorDetails {
 /**
  * The versions and stats of one of `userId`'s actors, for the Apify actor
  * object (apify-client 3 requires `versions` and `stats`). Runs are counted
- * through `user_id` so the query walks idx_runs_user_actor_created.
+ * through `user_id` so the queries walk idx_runs_user_actor_created and
+ * idx_runs_user_actor_started. `lastRunStartedAt` is the newest start time,
+ * as in the list and GET /v2/store: runs that never started don't count.
  */
 async function loadActorDetails(actorId: string, userId: string | null): Promise<ActorDetails> {
   const [versions, stats] = await Promise.all([
@@ -1233,7 +1239,7 @@ async function loadActorDetails(actorId: string, userId: string | null): Promise
       `/* actor-details */ SELECT
          (SELECT COUNT(*) FROM actor_builds WHERE actor_id = $1)::int AS total_builds,
          (SELECT COUNT(*) FROM runs WHERE user_id = $2 AND actor_id = $1)::int AS total_runs,
-         (SELECT MAX(created_at) FROM runs WHERE user_id = $2 AND actor_id = $1)
+         (SELECT MAX(started_at) FROM runs WHERE user_id = $2 AND actor_id = $1)
            AS last_run_started_at`,
       [actorId, userId]
     ),

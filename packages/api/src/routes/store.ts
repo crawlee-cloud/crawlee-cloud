@@ -132,7 +132,9 @@ export const storeRoutes: FastifyPluginAsync = async (fastify) => {
     // Page the actors first, then aggregate runs for that page only: the
     // aggregate below the LIMIT would scan every run of every matching actor.
     // The runs subquery filters on user_id as well as actor_id so it walks
-    // idx_runs_user_actor_created (there's no index on runs.actor_id alone).
+    // idx_runs_user_actor_created for the count and
+    // idx_runs_user_actor_started for the MAX (there's no index on
+    // runs.actor_id alone).
     // `lastRunStartedAt` is the newest actual start: runs that never started
     // (READY, aborted before start) count in totalRuns but have no start
     // time, so an actor with only such runs reports null.
