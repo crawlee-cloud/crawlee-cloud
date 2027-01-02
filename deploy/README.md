@@ -14,7 +14,9 @@ Choose your deployment method:
 
 > **Railway:** the template references `${{Postgres.*}}` / `${{Redis.*}}` variables from Railway's database plugins — the file itself does not provision them, so add the PostgreSQL and Redis plugins in the Railway dashboard before deploying.
 >
-> **Render:** known gap — the blueprint's `REDIS_URL` references a `crawlee-redis` service that `render.yaml` does not define (consistent with the "not yet verified" status in the main README).
+> **Render:** the blueprint asks for two values at deploy time. `PROXY_ENCRYPTION_KEY` must be exactly 64 hex characters (`openssl rand -hex 32`); Render's generated values are base64, which the API refuses, so it cannot be generated for you. `CORS_ORIGINS` is the dashboard's URL (e.g. `https://crawlee-dashboard.onrender.com`). The S3 credentials, `API_SECRET` and `ADMIN_PASSWORD` are generated.
+>
+> **Both (Railway, Render):** the API runs its database migrations before it starts, and its health check is `/health/ready`, so a deploy goes green only once PostgreSQL, Redis and the bundled MinIO answer. Neither blueprint has been through a real deploy yet (see the "not yet verified" status in the main README). Keep the `PROXY_ENCRYPTION_KEY` value (on Railway it is generated: copy it from the API service's variables): the Runner in Step 2 needs the same one.
 
 > **DigitalOcean:** the deploy form asks for two secrets the API will not start without: `API_SECRET` (32 or more characters) and `PROXY_ENCRYPTION_KEY` (exactly 64 hex characters; generate one with `openssl rand -hex 32`). Keep the `PROXY_ENCRYPTION_KEY` value: the Runner in Step 2 needs the same one.
 

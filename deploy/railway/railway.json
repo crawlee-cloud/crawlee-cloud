@@ -12,8 +12,8 @@
         "dockerfilePath": "docker/Dockerfile.api"
       },
       "deploy": {
-        "startCommand": "node packages/api/dist/index.js",
-        "healthcheckPath": "/v2/health"
+        "startCommand": "sh -c \"node packages/api/dist/db/migrate.js && exec node packages/api/dist/index.js\"",
+        "healthcheckPath": "/health/ready"
       },
       "networking": {
         "serviceDomain": {}
@@ -24,7 +24,9 @@
         "DATABASE_URL": "${{Postgres.DATABASE_URL}}",
         "REDIS_URL": "${{Redis.REDIS_URL}}",
         "S3_ENDPOINT": "http://${{minio.RAILWAY_PRIVATE_DOMAIN}}:9000",
-        "S3_ACCESS_KEY": "minioadmin",
+        "S3_ACCESS_KEY": {
+          "generator": "secret"
+        },
         "S3_SECRET_KEY": {
           "generator": "secret"
         },
@@ -34,6 +36,7 @@
         "API_SECRET": {
           "generator": "secret"
         },
+        "PROXY_ENCRYPTION_KEY": "${{secret(64, \"abcdef0123456789\")}}",
         "ADMIN_EMAIL": "admin@crawlee.cloud",
         "ADMIN_PASSWORD": {
           "generator": "secret"
@@ -65,7 +68,7 @@
         }
       },
       "variables": {
-        "MINIO_ROOT_USER": "minioadmin",
+        "MINIO_ROOT_USER": "${{api.S3_ACCESS_KEY}}",
         "MINIO_ROOT_PASSWORD": "${{api.S3_SECRET_KEY}}",
         "MINIO_DEFAULT_BUCKETS": "crawlee-cloud",
         "RAILWAY_RUN_UID": "0"
