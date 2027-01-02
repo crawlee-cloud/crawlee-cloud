@@ -138,6 +138,9 @@ describe('Auth Routes', () => {
       });
 
       expect(response.statusCode).toBe(401);
+      expect(response.json()).toEqual({
+        error: { type: 'invalid-credentials', message: 'Invalid credentials' },
+      });
     });
   });
 

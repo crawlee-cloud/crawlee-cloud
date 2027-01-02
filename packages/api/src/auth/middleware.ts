@@ -44,7 +44,9 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
   const token = headerToken ?? (typeof queryToken === 'string' ? queryToken : null);
 
   if (!token) {
-    reply.status(401).send({ error: { message: 'Authentication required' } });
+    reply
+      .status(401)
+      .send({ error: { type: 'token-not-provided', message: 'Authentication required' } });
     return;
   }
 
@@ -53,7 +55,7 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
   if (token.startsWith(RUN_TOKEN_PREFIX)) {
     const runToken = await validateRunToken(token);
     if (!runToken) {
-      reply.status(401).send({ error: { message: 'Invalid token' } });
+      reply.status(401).send({ error: { type: 'invalid-token', message: 'Invalid token' } });
       return;
     }
     if (
@@ -65,7 +67,9 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
         runToken.running
       )
     ) {
-      reply.status(403).send({ error: { message: 'Not allowed for a run-scoped token' } });
+      reply.status(403).send({
+        error: { type: 'insufficient-permissions', message: 'Not allowed for a run-scoped token' },
+      });
       return;
     }
     request.user = { id: runToken.userId, email: '', role: 'user', runId: runToken.runId };
@@ -108,7 +112,7 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
     }
   }
 
-  reply.status(401).send({ error: { message: 'Invalid token' } });
+  reply.status(401).send({ error: { type: 'invalid-token', message: 'Invalid token' } });
 }
 
 /**
@@ -169,7 +173,9 @@ export async function requireAdmin(request: FastifyRequest, reply: FastifyReply)
   if (reply.sent) return;
 
   if (request.user?.role !== 'admin') {
-    reply.status(403).send({ error: { message: 'Admin access required' } });
+    reply
+      .status(403)
+      .send({ error: { type: 'insufficient-permissions', message: 'Admin access required' } });
   }
 }
 

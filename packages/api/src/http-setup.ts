@@ -11,9 +11,18 @@
 import type { FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import compress from '@fastify/compress';
+import pg from 'pg';
 import { ZodError } from 'zod';
 import { config } from './config.js';
 import { setPlatformNotFoundHandler } from './routes/not-found.js';
+
+/**
+ * SQLSTATEs Postgres raises for text it cannot store: a NUL character in a
+ * text value (22021, character_not_in_repertoire) or a `\u0000` escape in a
+ * jsonb value (22P05, untranslatable_character). Both come from request
+ * input, so they are a 400, not a 500.
+ */
+const PG_UNSTORABLE_TEXT_CODES = new Set(['22021', '22P05']);
 
 // Increase body limit for batch requests (10MB)
 export const API_BODY_LIMIT = 10 * 1024 * 1024;
@@ -74,6 +83,15 @@ export async function configureHttp(app: FastifyInstance): Promise<void> {
           type: 'validation_error',
           message: 'Validation failed',
           details: error.errors,
+        },
+      });
+    }
+
+    if (error instanceof pg.DatabaseError && PG_UNSTORABLE_TEXT_CODES.has(error.code ?? '')) {
+      return reply.status(400).send({
+        error: {
+          type: 'invalid-input',
+          message: 'Text values must not contain NUL (\\u0000) characters',
         },
       });
     }

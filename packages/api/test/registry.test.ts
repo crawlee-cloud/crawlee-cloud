@@ -494,6 +494,25 @@ describe('Registry Routes', () => {
       expect(mockRedisLrange).toHaveBeenCalledWith('build_logs:build-1', 0, 99);
       expect(response.json().data.count).toBe(0);
     });
+
+    // Found by the input robustness suite (#217): NaN and out-of-range bounds
+    // went to LRANGE as-is, and Redis's refusal answered 500.
+    it.each([
+      ['offset=abc&limit=abc', 0, 99],
+      ['offset=-5&limit=0', 0, 99],
+      ['offset=99999999999999999999&limit=5000', 2 ** 32, 2 ** 32 + 999],
+    ])('clamps %s to a valid LRANGE window', async (qs, start, stop) => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ '?column?': 1 }] });
+      mockRedisLrange.mockResolvedValueOnce([]);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/v2/acts/actor-1/builds/build-1/logs?${qs}`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(mockRedisLrange).toHaveBeenCalledWith('build_logs:build-1', start, stop);
+    });
   });
 
   // #77: every registry route resolves :actorId to one of the caller's own

@@ -137,6 +137,44 @@ describe('Logs Routes', () => {
     });
   });
 
+  describe('POST /actor-runs/:runId/logs with a body that is not an object', () => {
+    // With the production error handler, so a ZodError answers 400.
+    let strictApp: FastifyInstance;
+
+    beforeAll(async () => {
+      const { configureHttp } = await import('../src/http-setup.js');
+      strictApp = Fastify();
+      await configureHttp(strictApp);
+      await strictApp.register(logsRoutes);
+      await strictApp.ready();
+    });
+
+    afterAll(async () => {
+      await strictApp.close();
+    });
+
+    // Found by the input robustness suite (#217): these reached the
+    // destructuring of request.body and answered 500.
+    it.each([
+      ['no body', undefined],
+      ['null', 'null'],
+      ['an array', '[]'],
+      ['a number', '42'],
+    ])('answers %s with a 400 and stores nothing', async (_name, payload) => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ id: 'run-1' }] });
+      const response = await strictApp.inject({
+        method: 'POST',
+        url: '/actor-runs/run-1/logs',
+        ...(payload !== undefined
+          ? { payload, headers: { 'content-type': 'application/json' } }
+          : {}),
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ error: { type: 'validation_error' } });
+      expect(redis.rpush).not.toHaveBeenCalled();
+    });
+  });
+
   describe('GET /actor-runs/:runId/logs', () => {
     it('should get logs for owned run', async () => {
       // Run exists and belongs to user

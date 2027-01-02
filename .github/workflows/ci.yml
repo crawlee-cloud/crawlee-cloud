@@ -179,3 +179,83 @@ jobs:
       - name: API log
         if: always()
         run: tail -n 200 packages/contract-suite/.core-api.log || true
+
+  # Input robustness suite (packages/api/test/robustness, #217): hostile
+  # bodies and query strings against every route of the built API, running
+  # with a 256 MiB heap. Failures known today are listed in
+  # expected-failures.json; the suite fails on any other failure and on a
+  # listed case that passes, so a regression turns this job red.
+  #
+  # Allowed to fail until #216 lands: that PR fixes the out-of-memory crashes
+  # in the list, so merging it turns their entries stale and this job red
+  # until they are removed. Once the list matches main again, drop
+  # continue-on-error so a regression blocks the merge.
+  input-robustness:
+    name: Input robustness (allowed to fail until #216)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: crawlee_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      minio:
+        image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+        ports:
+          - 9000:9000
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+          MINIO_DEFAULT_BUCKETS: crawlee-test
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Run the input robustness suite
+        env:
+          DATABASE_URL: postgresql://test:test@localhost:5432/crawlee_test
+          REDIS_URL: redis://localhost:6379
+          S3_ENDPOINT: http://localhost:9000
+          S3_ACCESS_KEY: minioadmin
+          S3_SECRET_KEY: minioadmin
+          S3_BUCKET: crawlee-test
+          S3_REGION: us-east-1
+          S3_FORCE_PATH_STYLE: 'true'
+          API_SECRET: integration-test-secret-at-least-32-characters
+          CORS_ORIGINS: http://localhost:3000
+          ROBUSTNESS_REPORT: ${{ runner.temp }}/robustness-report.json
+        run: npm run test:robustness --workspace=@crawlee-cloud/api
+      - name: Upload the failure report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: input-robustness-report
+          path: ${{ runner.temp }}/robustness-report.json
+          if-no-files-found: ignore

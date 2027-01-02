@@ -155,6 +155,40 @@ describe('Key-Value Store Routes', () => {
       const body = JSON.parse(response.body);
       expect(body.data.items).toHaveLength(2);
     });
+
+    // Found by the input robustness suite (#217): an unparsable or
+    // out-of-range limit went to S3 as MaxKeys and answered 500.
+    it.each([
+      ['abc', 100],
+      ['-1', 1],
+      ['0', 100],
+      ['5000', 1000],
+    ])('clamps limit=%s to %d', async (limit, expected) => {
+      mockQuery.mockResolvedValueOnce({
+        rows: [
+          {
+            id: 'kv-1',
+            name: 'store-1',
+            user_id: null,
+            created_at: new Date(),
+            modified_at: new Date(),
+            accessed_at: new Date(),
+          },
+        ],
+      });
+      mockListKVKeys.mockResolvedValueOnce({ keys: [], isTruncated: false });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/v2/key-value-stores/kv-1/keys?limit=${limit}`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(mockListKVKeys).toHaveBeenLastCalledWith('kv-1', {
+        limit: expected,
+        exclusiveStartKey: undefined,
+      });
+    });
   });
 
   describe('GET /v2/key-value-stores/:storeId/records/:key', () => {

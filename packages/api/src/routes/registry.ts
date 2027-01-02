@@ -483,8 +483,10 @@ export const registryRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       return BUILD_NOT_FOUND;
     }
 
-    const offset = parseInt(request.query.offset || '0', 10);
-    const limit = parseInt(request.query.limit || '100', 10);
+    // Clamped like the other list params: Redis refuses an LRANGE bound that
+    // is NaN or outside 64-bit integers. 2^32 is far past any build log.
+    const offset = Math.min(2 ** 32, Math.max(0, parseInt(request.query.offset || '0', 10) || 0));
+    const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     const logs = await redis.lrange(`build_logs:${buildId}`, offset, offset + limit - 1);
 

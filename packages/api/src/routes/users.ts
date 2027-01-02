@@ -129,7 +129,7 @@ export const usersRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.put<{ Body: { proxyPassword?: string | null } }>('/users/me', async (request, reply) => {
     if (!request.user) {
       reply.status(401);
-      return { error: { message: 'Authentication required' } };
+      return { error: { type: 'token-not-provided', message: 'Authentication required' } };
     }
     let body: ReturnType<typeof UpdateUserSchema.parse>;
     try {
@@ -137,7 +137,7 @@ export const usersRoutes: FastifyPluginAsync = async (fastify) => {
     } catch (err) {
       if (err instanceof ZodError) {
         reply.status(400);
-        return { error: { message: err.message } };
+        return { error: { type: 'validation_error', message: err.message } };
       }
       throw err;
     }

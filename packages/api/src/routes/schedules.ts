@@ -62,7 +62,12 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
       nextRunAt = computeNextRun(data.cronExpression, data.timezone ?? 'UTC');
     } catch (err) {
       reply.status(400);
-      return { error: { message: `Invalid cron expression: ${(err as Error).message}` } };
+      return {
+        error: {
+          type: 'invalid-cron-expression',
+          message: `Invalid cron expression: ${(err as Error).message}`,
+        },
+      };
     }
 
     const id = nanoid();
@@ -211,7 +216,12 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
         recomputedNextRunAt = computeNextRun(effectiveCron, effectiveTz);
       } catch (err) {
         reply.status(400);
-        return { error: { message: `Invalid cron expression: ${(err as Error).message}` } };
+        return {
+          error: {
+            type: 'invalid-cron-expression',
+            message: `Invalid cron expression: ${(err as Error).message}`,
+          },
+        };
       }
     }
 

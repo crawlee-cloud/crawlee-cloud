@@ -55,13 +55,17 @@ export async function authRoutes(app: FastifyInstance) {
 
     const user = result.rows[0];
     if (!user) {
-      return reply.status(401).send({ error: { message: 'Invalid credentials' } });
+      return reply
+        .status(401)
+        .send({ error: { type: 'invalid-credentials', message: 'Invalid credentials' } });
     }
 
     const isValid = await verifyPassword(body.password, user.password_hash);
 
     if (!isValid) {
-      return reply.status(401).send({ error: { message: 'Invalid credentials' } });
+      return reply
+        .status(401)
+        .send({ error: { type: 'invalid-credentials', message: 'Invalid credentials' } });
     }
 
     const token = createToken({
@@ -90,7 +94,10 @@ export async function authRoutes(app: FastifyInstance) {
      */
     instance.get('/v2/auth/me', async (request, reply) => {
       const user = request.user;
-      if (!user) return reply.status(401).send({ error: { message: 'Not authenticated' } });
+      if (!user)
+        return reply
+          .status(401)
+          .send({ error: { type: 'token-not-provided', message: 'Not authenticated' } });
 
       const result = await pool.query<{
         id: string;
@@ -102,7 +109,9 @@ export async function authRoutes(app: FastifyInstance) {
       }>('SELECT id, email, username, name, role, created_at FROM users WHERE id = $1', [user.id]);
 
       if (result.rows.length === 0) {
-        return reply.status(404).send({ error: { message: 'User not found' } });
+        return reply
+          .status(404)
+          .send({ error: { type: 'record-not-found', message: 'User not found' } });
       }
 
       return reply.send({ data: result.rows[0] });
@@ -113,7 +122,10 @@ export async function authRoutes(app: FastifyInstance) {
      */
     instance.post('/v2/auth/api-keys', async (request, reply) => {
       const user = request.user;
-      if (!user) return reply.status(401).send({ error: { message: 'Not authenticated' } });
+      if (!user)
+        return reply
+          .status(401)
+          .send({ error: { type: 'token-not-provided', message: 'Not authenticated' } });
 
       const body = apiKeySchema.parse(request.body);
 
@@ -143,7 +155,10 @@ export async function authRoutes(app: FastifyInstance) {
      */
     instance.get('/v2/auth/api-keys', async (request, reply) => {
       const user = request.user;
-      if (!user) return reply.status(401).send({ error: { message: 'Not authenticated' } });
+      if (!user)
+        return reply
+          .status(401)
+          .send({ error: { type: 'token-not-provided', message: 'Not authenticated' } });
 
       const result = await pool.query<{
         id: string;
@@ -180,7 +195,10 @@ export async function authRoutes(app: FastifyInstance) {
      */
     instance.delete('/v2/auth/api-keys/:keyId', async (request, reply) => {
       const user = request.user;
-      if (!user) return reply.status(401).send({ error: { message: 'Not authenticated' } });
+      if (!user)
+        return reply
+          .status(401)
+          .send({ error: { type: 'token-not-provided', message: 'Not authenticated' } });
 
       const { keyId } = request.params as { keyId: string };
 
@@ -190,7 +208,9 @@ export async function authRoutes(app: FastifyInstance) {
       );
 
       if (result.rows.length === 0) {
-        return reply.status(404).send({ error: { message: 'API key not found' } });
+        return reply
+          .status(404)
+          .send({ error: { type: 'record-not-found', message: 'API key not found' } });
       }
 
       // Evict from this replica's auth cache immediately; other replicas
