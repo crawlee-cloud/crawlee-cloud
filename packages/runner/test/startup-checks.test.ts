@@ -32,6 +32,19 @@ describe('platformConfigProblems', () => {
     ]);
   });
 
+  it('accepts an unset or valid RUNNER_ALLOWED_IMAGES and refuses a malformed one', () => {
+    expect(platformConfigProblems({ ...ok, runnerAllowedImages: '' })).toEqual([]);
+    expect(
+      platformConfigProblems({ ...ok, runnerAllowedImages: 'ghcr.io/acme/*,crawlee-cloud/actor-*' })
+    ).toEqual([]);
+    expect(platformConfigProblems({ ...ok, runnerAllowedImages: '*' })).toEqual([
+      expect.stringMatching(/^RUNNER_ALLOWED_IMAGES can't be "\*"/),
+    ]);
+    expect(platformConfigProblems({ ...ok, runnerAllowedImages: 'ghcr.io/acme/x:1' })).toEqual([
+      expect.stringMatching(/^RUNNER_ALLOWED_IMAGES pattern ghcr.io\/acme\/x:1 has a tag/),
+    ]);
+  });
+
   it('refuses a REGISTRY_AUTH_PREFIXES entry that is a whole registry', () => {
     expect(platformConfigProblems({ ...ok, registryAuthPrefixes: 'ghcr.io' })).toEqual([
       expect.stringMatching(/^REGISTRY_AUTH_PREFIXES: ghcr.io must name a repository path/),

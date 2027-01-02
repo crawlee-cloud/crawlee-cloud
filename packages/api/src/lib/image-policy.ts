@@ -33,6 +33,10 @@
  * migrateImageOwnership in the API); ownership is never inferred from
  * actor names at run time, since names are only unique per user and can
  * be changed.
+ *
+ * Before the rule, the optional operator allow-list RUNNER_ALLOWED_IMAGES
+ * (parseAllowedImages) applies to every user, admins included: an image
+ * outside it is refused and never claimed.
  */
 
 /** A parsed, normalised image reference. */
@@ -143,6 +147,109 @@ export function repositoryHasPrefix(repository: string, prefix: string): boolean
 /** Whether the image is under one of the allowlisted public prefixes. */
 export function isPublicImage(image: ParsedImageRef, allowedPrefixes: string[]): boolean {
   return allowedPrefixes.some((p) => repositoryHasPrefix(image.repository, p));
+}
+
+/**
+ * RUNNER_ALLOWED_IMAGES: the operator's allow-list of actor images.
+ * Optional; unset (or empty) allows every image, as before. When set, an
+ * image must match one of its patterns whoever uses it, admins included,
+ * and it is checked before the ownership rule (a refused image is never
+ * claimed). The same variable and `*` syntax as runner-v2's (required
+ * there; packages/runner-v2/src/allowedImages.ts), except that patterns
+ * are normalised like references and ones with a tag are refused:
+ *
+ *   - Comma- (or whitespace-) separated. `*` matches any characters, `/`
+ *     included; anything else is literal. A pattern ending in `/` is a
+ *     prefix: `ghcr.io/acme/` means `ghcr.io/acme/*`.
+ *   - Matched against the normalised *repository* (tag and digest
+ *     stripped), so `ghcr.io/acme/*` allows `ghcr.io/acme/x:1.0` and
+ *     `ghcr.io/acme/x@sha256:…`. A pattern is normalised the same way as a
+ *     reference (lowercase, Docker Hub aliases, `docker.io/` when the
+ *     first component names no registry host, `library/` for one-name
+ *     Docker Hub images): `redis`, `docker.io/redis` and
+ *     `docker.io/library/redis` are one pattern, and
+ *     `crawlee-cloud/actor-*` matches the runner's local fallback images.
+ *     A pattern whose first component contains `*` is matched as written
+ *     against the whole repository, registry host included
+ *     (`*.example.com/actors/*`).
+ *   - Patterns name repositories: one with a tag or digest is refused, as
+ *     is a bare `*` (leave the variable unset to allow everything).
+ */
+export interface ImageAllowPattern {
+  /** The pattern as configured. */
+  source: string;
+  re: RegExp;
+}
+
+const ALLOW_PATTERN_RE = /^[a-zA-Z0-9*][a-zA-Z0-9._:/*-]*$/;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeAllowPattern(pattern: string): string {
+  const components = pattern.replace(/\/$/, '/*').toLowerCase().split('/');
+  if (components[0]!.includes('*')) return components.join('/');
+  let registry = 'docker.io';
+  if (components.length > 1 && isRegistryHost(components[0]!)) {
+    registry = normalizeRegistry(components.shift()!);
+  }
+  if (registry === 'docker.io' && components.length === 1) components.unshift('library');
+  return `${registry}/${components.join('/')}`;
+}
+
+/**
+ * Parse RUNNER_ALLOWED_IMAGES. Null when unset or empty (every image is
+ * allowed); throws on an invalid pattern (see allowedImagesProblem).
+ */
+export function parseAllowedImages(value: string | undefined): ImageAllowPattern[] | null {
+  if (!value || !value.trim()) return null;
+  const parts = value.split(/[\s,]+/).filter(Boolean);
+  if (parts.length === 0) throw new Error('RUNNER_ALLOWED_IMAGES lists no images');
+  return parts.map((source) => {
+    if (!ALLOW_PATTERN_RE.test(source)) {
+      throw new Error(`RUNNER_ALLOWED_IMAGES has an invalid pattern: ${source}`);
+    }
+    if (source === '*') {
+      throw new Error(
+        'RUNNER_ALLOWED_IMAGES can\'t be "*": leave it unset to allow every image, or name the registry paths your images use'
+      );
+    }
+    const normalized = normalizeAllowPattern(source);
+    // A ':' after the registry host is a tag: patterns name repositories.
+    const path = normalized.slice(normalized.indexOf('/') + 1);
+    if (path.includes(':')) {
+      throw new Error(
+        `RUNNER_ALLOWED_IMAGES pattern ${source} has a tag; patterns name repositories (tag and digest are not matched)`
+      );
+    }
+    const re = new RegExp(`^${normalized.split('*').map(escapeRegExp).join('.*')}$`);
+    return { source, re };
+  });
+}
+
+/** Why a RUNNER_ALLOWED_IMAGES value can't be used, or null if it can. */
+export function allowedImagesProblem(value: string | undefined): string | null {
+  try {
+    parseAllowedImages(value);
+    return null;
+  } catch (err) {
+    return (err as Error).message;
+  }
+}
+
+/** Whether the allow-list admits the image (null: no allow-list, all allowed). */
+export function isImageAllowlisted(
+  image: ParsedImageRef,
+  patterns: ImageAllowPattern[] | null
+): boolean {
+  if (patterns === null) return true;
+  return patterns.some((p) => p.re.test(image.repository));
+}
+
+/** Operator-facing explanation of an allow-list refusal. */
+export function describeImageNotAllowlisted(ref: string): string {
+  return `Image not allowed by RUNNER_ALLOWED_IMAGES: ${ref}`;
 }
 
 /**

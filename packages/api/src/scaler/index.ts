@@ -181,8 +181,8 @@ export function getCloudInitScript(
       .split(/[\s,]+/)
       .filter(Boolean)
       .join(',');
-  // The image-ownership and webhook settings must match the API's, or a
-  // scaled runner decides differently (e.g. treats an allowlisted public
+  // The image-ownership, image allow-list and webhook settings must match
+  // the API's, or a scaled runner decides differently (e.g. treats an allowlisted public
   // image as claimable and records the first user as its owner).
   const envFileBlock = `# Configure runner
 cat > /etc/crawlee-runner.env << 'ENVEOF'
@@ -203,6 +203,7 @@ PROXY_ENCRYPTION_KEY=${process.env.PROXY_ENCRYPTION_KEY || ''}
 REGISTRY_AUTH_PREFIXES=${envFileList(process.env.REGISTRY_AUTH_PREFIXES)}
 ALLOWED_IMAGE_PREFIXES=${envFileList(process.env.ALLOWED_IMAGE_PREFIXES)}
 IMAGE_OWNER_PREFIX=${(process.env.IMAGE_OWNER_PREFIX ?? '').trim()}
+RUNNER_ALLOWED_IMAGES=${envFileList(process.env.RUNNER_ALLOWED_IMAGES)}
 WEBHOOK_ALLOW_PRIVATE_CIDRS=${envFileList(process.env.WEBHOOK_ALLOW_PRIVATE_CIDRS)}
 ${tlsEnvFileLine}
 ENVEOF

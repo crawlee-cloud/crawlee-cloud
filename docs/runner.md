@@ -174,7 +174,7 @@ Infrastructure failures also get a small retry floor: image-pull failures and mi
 
 ## Actor Image Ownership
 
-Crawlee Cloud is built for one team: registration is disabled and the only account is the admin created from `ADMIN_EMAIL`. **On such an install image ownership changes nothing**, because admins may use any image (rule 0 below). It exists for non-admin users, should an install add them. The rest of this section applies to them.
+Crawlee Cloud is built for one team: registration is disabled and the only account is the admin created from `ADMIN_EMAIL`. **On such an install image ownership changes nothing**, because admins may use any image (rule 0 below). It exists for non-admin users, should an install add them. The rest of this section applies to them, except the [image allow-list](#image-allow-list-runner_allowed_images), which limits every user, admins included.
 
 An actor's image (`defaultRunOptions.image`, written by `crc push`) is pulled with the runner's registry credential and may reuse images cached on the runner host, so a non-admin user must not be able to point an actor at another user's image. Ownership is tracked per **repository** — the reference normalised to `registry/path`, with tag and digest stripped and Docker Hub's `docker.io/library/` made explicit — in the `image_repository_owners` table. Owning `ghcr.io/org/actor-x` covers every tag and digest of it.
 
@@ -199,7 +199,7 @@ The API applies the rule to every request that sets an image (`POST /v2/acts` cr
 | `ALLOWED_IMAGE_PREFIXES` | Comma-separated public base-image prefixes any user may run, e.g. `apify,docker.io/library`. A prefix without a registry host means Docker Hub. Matches only on `/` boundaries.                                                                                                                                                                                                                                                              | _(empty)_ |
 | `IMAGE_OWNER_PREFIX`     | Per-user namespace template, e.g. `registry.example.com/{username}`. **Recommended for any install with more than one user.** When set, users can only claim new repositories inside their own namespace. This closes the first-claim gap on a shared registry. It must contain `{username}`; the API and runner refuse to start otherwise (`{userId}` is not supported: user IDs are case-sensitive and not always valid repository names). | _(empty)_ |
 
-Set both variables to the same values on the API and on every runner (`docker-compose.yml` passes them, and `WEBHOOK_ALLOW_PRIVATE_CIDRS`, through from the shell or `./.env`). The runner claims no runs until the API's migrations have created `image_repository_owners` and `run_tokens`. The API also reads `IMAGE_REGISTRY` (as given to runners) so that the migration records owners for the registry fallback images.
+Set both variables to the same values on the API and on every runner (`docker-compose.yml` passes them, `RUNNER_ALLOWED_IMAGES` and `WEBHOOK_ALLOW_PRIVATE_CIDRS` through from the shell or `./.env`). The runner claims no runs until the API's migrations have created `image_repository_owners` and `run_tokens`. The API also reads `IMAGE_REGISTRY` (as given to runners) so that the migration records owners for the registry fallback images.
 
 **Upgrading.** The migration (`npm run db:migrate`) creates `image_repository_owners` once and grandfathers existing images. Every image currently set on an actor, and every image recorded on its successful deploy builds, becomes owned by that actor's owner. If several users already share a repository, it is grandfathered for each of them, and the migration logs a warning so you can review it. A single-user installation needs no configuration.
 
@@ -210,6 +210,23 @@ Set both variables to the same values on the API and on every runner (`docker-co
 - **Neither recorded** (older CLI, or the image was set by hand): the runner keeps the previous behaviour. It pulls images under `IMAGE_REGISTRY` on every run, and runs other images from the local cache by tag. The ownership check still applies.
 
 The registry credential (`IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`) is sent only for repositories under `IMAGE_REGISTRY`, never to other hosts an image might name. Credentials from the runner's Docker config are used only under `IMAGE_REGISTRY` and `REGISTRY_AUTH_PREFIXES`, and matched to the image's own registry host (see [How the runner finds registry credentials](#how-the-runner-finds-registry-credentials)).
+
+### Image allow-list (`RUNNER_ALLOWED_IMAGES`)
+
+Ownership decides _whose_ images a user may run; it never limits _which_ registries the runner pulls from. To restrict that, set `RUNNER_ALLOWED_IMAGES` to the images the runner may run, e.g. `RUNNER_ALLOWED_IMAGES=ghcr.io/acme/*,crawlee-cloud/actor-*`. Unset (the default) allows every image, as before. When it is set, an image outside it is refused for **every user, admins included**, and before the ownership rule, so a refused image is never claimed. `ALLOWED_IMAGE_PREFIXES` is no exception: a public image must be on the list too.
+
+- **Patterns.** Comma- or whitespace-separated. `*` matches any characters, `/` included; everything else is literal. A pattern ending in `/` is a prefix: `ghcr.io/acme/` means `ghcr.io/acme/*`. A pattern matches the image's repository, tag and digest stripped, so `ghcr.io/acme/*` allows `ghcr.io/acme/scraper:1.0` and `ghcr.io/acme/scraper@sha256:…`, but not `ghcr.io/acme-evil/x`.
+- **Normalisation.** Patterns are normalised like image references: lowercase, Docker Hub aliases folded into `docker.io`, `docker.io/` added when the first component is not a registry host, and `library/` for one-name Docker Hub images. So `redis`, `docker.io/redis` and `docker.io/library/redis` are the same pattern, and `crawlee-cloud/actor-*` matches the local fallback images. A pattern whose first component contains `*` is matched as written against the whole repository, registry host included (`*.example.com/actors/*`).
+- **Refused at startup.** A bare `*` (leave the variable unset instead), a pattern with a tag (`ghcr.io/acme/x:1.0`) or digest, or any other character. The API and the runner both refuse to start.
+
+The same variable and `*` syntax as [runner-v2](../packages/runner-v2/README.md), where it is required. The only differences are the normalisation above and that tagged patterns are refused.
+
+Where it is checked:
+
+- **API**, on every request that sets an image (the same requests as the ownership rule). A refused image returns `403 insufficient-permissions` with `Image not allowed by RUNNER_ALLOWED_IMAGES: <image>`, and nothing is written.
+- **Runner**, when it claims a run, on the resolved image (including the name-derived fallback `<IMAGE_REGISTRY>/actor-<name>` or `crawlee-cloud/actor-<name>`, which never passes through the API), and again on the reference that is actually run (digest-pinned when one is recorded) right before the image is pulled or the container is created. The check runs before the cache lookup, so an image already on the host is refused too. The run fails with the log line `Run failed: Image not allowed by RUNNER_ALLOWED_IMAGES: <image>`; nothing is pulled or created. It is a policy refusal, not an infrastructure failure, so the platform retry floor does not re-run it (the actor's own `max_retries` still apply).
+
+The runner enforces its own value; the API's value only makes users see the error early. Set the same value on both (the scaler writes the API's value into each scaled runner's env file).
 
 ---
 

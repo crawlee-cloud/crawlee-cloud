@@ -18,6 +18,7 @@ const mockConfig = vi.hoisted(() => ({
   corsOrigins: 'https://app.example.com',
   webhookAllowPrivateCidrs: '',
   imageOwnerPrefix: '',
+  runnerAllowedImages: '',
 }));
 vi.mock('../src/config.js', () => ({ config: mockConfig }));
 
@@ -167,6 +168,7 @@ describe('assertPlatformConfig', () => {
   afterEach(() => {
     mockConfig.webhookAllowPrivateCidrs = '';
     mockConfig.imageOwnerPrefix = '';
+    mockConfig.runnerAllowedImages = '';
     vi.restoreAllMocks();
   });
 
@@ -184,5 +186,13 @@ describe('assertPlatformConfig', () => {
     mockConfig.webhookAllowPrivateCidrs = '';
     mockConfig.imageOwnerPrefix = 'ghcr.io/org/{userId}';
     expect(() => assertPlatformConfig()).toThrow(/\{userId\}/);
+  });
+
+  it('refuses to start on a malformed RUNNER_ALLOWED_IMAGES, accepts a valid one', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockConfig.runnerAllowedImages = 'ghcr.io/acme/*,crawlee-cloud/actor-*';
+    expect(() => assertPlatformConfig()).not.toThrow();
+    mockConfig.runnerAllowedImages = '*';
+    expect(() => assertPlatformConfig()).toThrow(/RUNNER_ALLOWED_IMAGES can't be "\*"/);
   });
 });

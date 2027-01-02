@@ -60,6 +60,12 @@ export interface Config {
   allowedImagePrefixes: string;
   /** IMAGE_OWNER_PREFIX: per-user namespace template; must contain {username}. */
   imageOwnerPrefix: string;
+  /**
+   * RUNNER_ALLOWED_IMAGES: optional operator allow-list of actor image
+   * patterns (parseAllowedImages), enforced for every user on write; the
+   * runner enforces its own value before any pull or container create.
+   */
+  runnerAllowedImages: string;
   /** WEBHOOK_ALLOW_PRIVATE_CIDRS: opt-in private ranges webhooks may reach. */
   webhookAllowPrivateCidrs: string;
   /**
@@ -229,6 +235,7 @@ export const config: Config = {
 
   allowedImagePrefixes: envOptional('ALLOWED_IMAGE_PREFIXES') ?? '',
   imageOwnerPrefix: envOptional('IMAGE_OWNER_PREFIX') ?? '',
+  runnerAllowedImages: envOptional('RUNNER_ALLOWED_IMAGES') ?? '',
   webhookAllowPrivateCidrs: envOptional('WEBHOOK_ALLOW_PRIVATE_CIDRS') ?? '',
   imageRegistry: envOptional('IMAGE_REGISTRY') ?? '',
 

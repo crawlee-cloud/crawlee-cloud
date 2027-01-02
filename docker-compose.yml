@@ -40,6 +40,7 @@ services:
       - IMAGE_REGISTRY=${IMAGE_REGISTRY:-}
       - ALLOWED_IMAGE_PREFIXES=${ALLOWED_IMAGE_PREFIXES:-}
       - IMAGE_OWNER_PREFIX=${IMAGE_OWNER_PREFIX:-}
+      - RUNNER_ALLOWED_IMAGES=${RUNNER_ALLOWED_IMAGES:-}
       # Private ranges webhooks may reach, e.g. this network's subnet for a
       # receiver such as http://n8n:5678 in the same Compose project.
       - WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
@@ -76,6 +77,7 @@ services:
       - REGISTRY_AUTH_PREFIXES=${REGISTRY_AUTH_PREFIXES:-}
       - ALLOWED_IMAGE_PREFIXES=${ALLOWED_IMAGE_PREFIXES:-}
       - IMAGE_OWNER_PREFIX=${IMAGE_OWNER_PREFIX:-}
+      - RUNNER_ALLOWED_IMAGES=${RUNNER_ALLOWED_IMAGES:-}
       - WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

@@ -34,6 +34,10 @@ export interface Config {
   allowedImagePrefixes: string;
   // IMAGE_OWNER_PREFIX: per-user namespace template; must contain {username}.
   imageOwnerPrefix: string;
+  // RUNNER_ALLOWED_IMAGES: optional allow-list of image patterns
+  // (parseAllowedImages), for every user, checked before any pull or
+  // container create. Unset: every image is allowed.
+  runnerAllowedImages: string;
   // WEBHOOK_ALLOW_PRIVATE_CIDRS: opt-in private ranges webhooks may reach.
   webhookAllowPrivateCidrs: string;
 
@@ -142,6 +146,7 @@ export const config: Config = {
 
   allowedImagePrefixes: env('ALLOWED_IMAGE_PREFIXES', ''),
   imageOwnerPrefix: env('IMAGE_OWNER_PREFIX', ''),
+  runnerAllowedImages: env('RUNNER_ALLOWED_IMAGES', ''),
   webhookAllowPrivateCidrs: env('WEBHOOK_ALLOW_PRIVATE_CIDRS', ''),
 
   defaultMemoryMb: envInt('DEFAULT_MEMORY_MB', 1024),

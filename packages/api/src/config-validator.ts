@@ -11,7 +11,7 @@
 import { config } from './config.js';
 import constants from './security-constants.json' with { type: 'json' };
 import { parsePrivateAllowlist } from './lib/safe-http.js';
-import { imageOwnerPrefixProblem } from './lib/image-policy.js';
+import { imageOwnerPrefixProblem, allowedImagesProblem } from './lib/image-policy.js';
 
 const WEAK_SECRETS: string[] = constants.weakSecrets;
 const INSECURE_DB_PASSWORDS: string[] = constants.insecureDbPasswords;
@@ -142,6 +142,8 @@ export function assertPlatformConfig(): void {
   }
   const prefixProblem = imageOwnerPrefixProblem(config.imageOwnerPrefix);
   if (prefixProblem) problems.push(prefixProblem);
+  const allowedImages = allowedImagesProblem(config.runnerAllowedImages);
+  if (allowedImages) problems.push(allowedImages);
   if (problems.length > 0) {
     for (const problem of problems) console.error(`[CONFIG ERROR] ${problem}`);
     throw new Error(`Invalid configuration: ${problems.join('; ')}`);

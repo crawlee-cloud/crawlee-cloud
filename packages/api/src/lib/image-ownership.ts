@@ -13,16 +13,37 @@ import {
   parseImageRef,
   parseImagePrefixList,
   isPublicImage,
+  parseAllowedImages,
+  isImageAllowlisted,
+  describeImageNotAllowlisted,
   decideImageAccess,
   describeImageDenial,
   fallbackRepositories,
   CLAIMING_REASONS,
   type ImageAccessDecision,
+  type ParsedImageRef,
 } from './image-policy.js';
 
 export type ImageAuthorization =
   | { ok: true; reason: Extract<ImageAccessDecision, { allowed: true }>['reason'] }
   | { ok: false; statusCode: 400 | 403; body: { error: { type: string; message: string } } };
+
+/**
+ * The operator allow-list (RUNNER_ALLOWED_IMAGES) refusal for `ref`, or
+ * null when it is allowed. Applies to every user, admins included, and is
+ * checked before ownership so a refused image is never claimed. The
+ * setting is validated at startup (assertPlatformConfig).
+ */
+function allowlistRefusal(ref: string, image: ParsedImageRef): ImageAuthorization | null {
+  if (isImageAllowlisted(image, parseAllowedImages(config.runnerAllowedImages))) return null;
+  return {
+    ok: false,
+    statusCode: 403,
+    body: {
+      error: { type: 'insufficient-permissions', message: describeImageNotAllowlisted(ref) },
+    },
+  };
+}
 
 /**
  * Check that `userId` may use image `ref` and record a first claim inside an
@@ -42,6 +63,9 @@ export async function authorizeImageInTransaction(
       body: { error: { type: 'validation_error', message: describeImageDenial(ref, 'invalid') } },
     };
   }
+
+  const refused = allowlistRefusal(ref, image);
+  if (refused) return refused;
 
   const allowedPrefixes = parseImagePrefixList(config.allowedImagePrefixes);
   // Public images are never claimed: no DB work.
@@ -112,6 +136,9 @@ export async function authorizeImageForUser(
       body: { error: { type: 'validation_error', message: describeImageDenial(ref, 'invalid') } },
     };
   }
+
+  const refused = allowlistRefusal(ref, image);
+  if (refused) return refused;
 
   const allowedPrefixes = parseImagePrefixList(config.allowedImagePrefixes);
   if (isPublicImage(image, allowedPrefixes)) return { ok: true, reason: 'public' };
