@@ -199,6 +199,9 @@ describe('actor resolution by username~name (integration)', () => {
       payload: {},
     });
     expect(run.statusCode).toBe(201);
+    // Only a started run has a start time (#142).
+    const { pool } = await import('../../src/db/index.js');
+    await pool.query(`UPDATE runs SET started_at = NOW() WHERE id = $1`, [run.json().data.id]);
 
     const r = await app.inject({ method: 'GET', url: '/v2/acts?my=1', headers: auth(alice.token) });
     expect(r.statusCode).toBe(200);
@@ -215,6 +218,52 @@ describe('actor resolution by username~name (integration)', () => {
     // Never run: the key is left out (Apify's spec types it as a date-time
     // string, not nullable), so apify-client 3 accepts the listing.
     expect(items.find((i) => i.name === 'no-run').stats).toEqual({});
+  });
+
+  it('stats.lastRunStartedAt is the newest started_at in the list and the actor (#142)', async () => {
+    const { pool } = await import('../../src/db/index.js');
+    const started = await createActor(alice.token, 'started');
+    const neverStarted = await createActor(alice.token, 'never-started');
+    // Created order differs from start order, the newest created run never
+    // started, and the start times carry microseconds (returned in ms).
+    await pool.query(
+      `INSERT INTO runs (id, actor_id, user_id, status, created_at, started_at) VALUES
+         ('r142-a', $1, $3, 'SUCCEEDED', '2026-08-01T00:00:00Z', '2026-08-02T00:05:00.123456Z'),
+         ('r142-b', $1, $3, 'SUCCEEDED', '2026-08-02T00:00:00Z', '2026-08-02T00:01:00Z'),
+         ('r142-c', $1, $3, 'READY',     '2026-08-03T00:00:00Z', NULL),
+         ('r142-d', $2, $3, 'READY',     '2026-08-04T00:00:00Z', NULL)`,
+      [started.id, neverStarted.id, alice.userId]
+    );
+
+    const list = await app.inject({ method: 'GET', url: '/v2/acts', headers: auth(alice.token) });
+    expect(list.statusCode).toBe(200);
+    const items = list.json().data.items as Array<{
+      name: string;
+      stats: { lastRunStartedAt?: string };
+    }>;
+    expect(items.find((i) => i.name === 'started').stats).toEqual({
+      lastRunStartedAt: '2026-08-02T00:05:00.123Z',
+    });
+    // Only a run that never started: omitted, as for an actor that never ran.
+    expect(items.find((i) => i.name === 'never-started').stats).toEqual({});
+
+    const one = await app.inject({
+      method: 'GET',
+      url: `/v2/acts/${started.id}`,
+      headers: auth(alice.token),
+    });
+    expect(one.statusCode).toBe(200);
+    expect(one.json().data.stats).toEqual({
+      totalBuilds: 0,
+      totalRuns: 3,
+      lastRunStartedAt: '2026-08-02T00:05:00.123Z',
+    });
+    const none = await app.inject({
+      method: 'GET',
+      url: `/v2/acts/${neverStarted.id}`,
+      headers: auth(alice.token),
+    });
+    expect(none.json().data.stats).toEqual({ totalBuilds: 0, totalRuns: 1 });
   });
 
   it('apify-client 2.26: client.actor("alice/my-actor").get() returns the actor', async () => {

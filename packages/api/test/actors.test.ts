@@ -151,7 +151,7 @@ describe('Actor Routes', () => {
       expect(items[0]).not.toHaveProperty('last_run_started_at');
 
       // my=1 adds no filter; the latest-run lateral filters on user_id too
-      // so it can use idx_runs_user_actor_created.
+      // so it can use idx_runs_user_actor_started.
       const [countSql, countParams] = mockQuery.mock.calls[0] as [string, unknown[]];
       expect(countSql).toContain('WHERE a.user_id = $1');
       expect(countParams).toEqual(['test-user-id']);
@@ -160,6 +160,13 @@ describe('Actor Routes', () => {
       expect(pageSql).toMatch(
         /LEFT JOIN LATERAL[\s\S]*r\.user_id = a\.user_id AND r\.actor_id = a\.id/
       );
+      // The newest start, not the newest created run (#142): runs that
+      // never started are skipped.
+      expect(pageSql).toContain('lr.started_at AS last_run_started_at');
+      expect(pageSql).toMatch(
+        /AND r\.started_at IS NOT NULL\s+ORDER BY r\.started_at DESC\s+LIMIT 1/
+      );
+      expect(pageSql).not.toContain('r.created_at');
     });
 
     it('honours ?offset and ?limit query params', async () => {
