@@ -166,6 +166,44 @@ describe('Datasets (integration)', () => {
       );
     });
 
+    it('?fields=__proto__ returns a stored own __proto__ key as data (#180)', async () => {
+      const create = await app.inject({
+        method: 'POST',
+        url: '/v2/datasets',
+        headers: auth(),
+        payload: { name: 'proto-items' },
+      });
+      const id = create.json().data.id;
+      // A text/plain push is parsed with plain JSON.parse, so the stored
+      // item keeps its own `__proto__` key.
+      const raw = '[{"__proto__":{"polluted":true},"title":"t"}]';
+      const push = await app.inject({
+        method: 'POST',
+        url: `/v2/datasets/${id}/items`,
+        headers: { ...auth(), 'content-type': 'text/plain' },
+        payload: raw,
+      });
+      expect(push.statusCode).toBe(201);
+
+      const body = async (url: string) => (await get(url)).body.replace(/\s/g, '');
+      expect(await body(`/v2/datasets/${id}/items?limit=10`)).toBe(raw);
+      for (const qs of [
+        'fields=__proto__',
+        'limit=10&fields=__proto__',
+        'download=1&fields=__proto__',
+      ]) {
+        expect(await body(`/v2/datasets/${id}/items?${qs}`)).toBe(
+          '[{"__proto__":{"polluted":true}}]'
+        );
+      }
+      expect(await body(`/v2/datasets/${id}/items?limit=10&omit=title`)).toBe(
+        '[{"__proto__":{"polluted":true}}]'
+      );
+      expect(await body(`/v2/datasets/${id}/items?limit=10&omit=__proto__`)).toBe(
+        '[{"title":"t"}]'
+      );
+    });
+
     it('?desc=1&limit=2 returns the last two items newest first, across batches', async () => {
       const id = await seededDataset();
 

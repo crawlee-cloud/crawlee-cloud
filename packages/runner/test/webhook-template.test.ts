@@ -100,4 +100,12 @@ describe('applyWebhookTemplate (runner)', () => {
       logged: 'User u-123 fired ACTOR.RUN.SUCCEEDED',
     });
   });
+
+  it('keeps an own "__proto__" key in the template as a key', () => {
+    const template = '{ "__proto__": { "run": "{{resource.id}}" }, "ok": true }';
+    const out = applyWebhookTemplate(template, PAYLOAD) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect((out as { run?: unknown }).run).toBeUndefined();
+    expect(JSON.stringify(out)).toBe('{"__proto__":{"run":"run-1"},"ok":true}');
+  });
 });

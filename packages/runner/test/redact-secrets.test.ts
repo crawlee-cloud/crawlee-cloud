@@ -79,4 +79,9 @@ describe('redactSecretsForStorage', () => {
     const input = JSON.stringify({ note: 'y'.repeat(10_000) });
     expect(redactSecretsForStorage(input).length).toBeLessThanOrEqual(4096);
   });
+
+  it('keeps an own "__proto__" key, redacted, in the stored copy', () => {
+    const input = '{"__proto__":{"token":"tok-abcdefgh-9999"},"ok":1}';
+    expect(redactSecretsForStorage(input)).toBe('{"__proto__":{"token":"••• 9999"},"ok":1}');
+  });
 });

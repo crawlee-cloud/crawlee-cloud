@@ -94,7 +94,14 @@ export function applyWebhookTemplate(
     if (node !== null && typeof node === 'object') {
       const out: Record<string, unknown> = {};
       for (const k of Object.keys(node)) {
-        out[k] = walk((node as Record<string, unknown>)[k]);
+        // Define, don't assign: an own `__proto__` key from the template
+        // must stay a key, not replace `out`'s prototype.
+        Object.defineProperty(out, k, {
+          value: walk((node as Record<string, unknown>)[k]),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out;
     }
