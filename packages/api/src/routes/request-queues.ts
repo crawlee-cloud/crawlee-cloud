@@ -382,7 +382,15 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
       ]);
     }
 
-    const qId = queue.rows[0]!.id;
+    if (!queue.rows[0]) {
+      // The id exists under another user: the INSERT no-ops on conflict and
+      // the user-scoped re-SELECT comes back empty. Same 404 as the GET
+      // route (it used to be a TypeError, a 500 that told callers the id
+      // was taken).
+      reply.status(404);
+      return { error: { type: 'record-not-found', message: 'Request queue not found' } };
+    }
+    const qId = queue.rows[0].id;
 
     // Generate uniqueKey from URL if not provided
     const uniqueKey =
@@ -483,7 +491,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
     Params: { queueId: string };
     Body: unknown;
     Querystring: { forefront?: string };
-  }>('/request-queues/:queueId/requests/batch', async (request, _reply) => {
+  }>('/request-queues/:queueId/requests/batch', async (request, reply) => {
     const { queueId } = request.params;
     const forefront = zBoolQuery.parse(request.query.forefront) ?? false;
     // Same sign trick as the single-add route: forefront rows take a negated
@@ -523,7 +531,15 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
       ]);
     }
 
-    const qId = queue.rows[0]!.id;
+    if (!queue.rows[0]) {
+      // The id exists under another user: the INSERT no-ops on conflict and
+      // the user-scoped re-SELECT comes back empty. Same 404 as the GET
+      // route (it used to be a TypeError, a 500 that told callers the id
+      // was taken).
+      reply.status(404);
+      return { error: { type: 'record-not-found', message: 'Request queue not found' } };
+    }
+    const qId = queue.rows[0].id;
     const processedRequests: {
       requestId: string;
       uniqueKey: string;

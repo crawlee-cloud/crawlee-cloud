@@ -33,8 +33,8 @@ const USER_PLAN = { id: 'FREE', availableProxyGroups: {} };
 
 export const usersRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', async (request, reply) => {
-    // PUT requires auth; GET is optional.
-    if (request.method === 'GET') {
+    // PUT requires auth; GET (and its automatic HEAD twin) is optional.
+    if (request.method === 'GET' || request.method === 'HEAD') {
       await optionalAuth(request, reply);
     } else {
       await authenticate(request, reply);
