@@ -443,6 +443,93 @@ describe('Webhook Routes', () => {
     });
   });
 
+  describe('condition.actorTaskId (#148)', () => {
+    const hook = { eventTypes: ['ACTOR.RUN.SUCCEEDED'], requestUrl: 'https://example.com/hook' };
+
+    it('create resolves the task and stores actor_task_id', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ id: 'task-1', actor_id: 'actor-1' }] }) // resolveTask
+        .mockResolvedValueOnce({ rows: [createWebhookRow({ actor_task_id: 'task-1' })] });
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/webhooks',
+        payload: { ...hook, condition: { actorTaskId: 'alice~my-task' } },
+      });
+      expect(response.statusCode).toBe(201);
+      expect(response.json().data.condition).toEqual({ actorTaskId: 'task-1' });
+      const insert = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(insert[1][5]).toBeNull(); // actor_id
+      expect(insert[1][6]).toBeNull(); // run_id
+      expect(insert[1][10]).toBe('task-1');
+    });
+
+    it('404s for an unknown task', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [] });
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/webhooks',
+        payload: { ...hook, condition: { actorTaskId: 'nope' } },
+      });
+      expect(response.statusCode).toBe(404);
+      expect(response.json().error.message).toBe('Actor task not found');
+    });
+
+    it('refuses actorId together with condition.actorTaskId', async () => {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/webhooks',
+        payload: { ...hook, actorId: 'actor-1', condition: { actorTaskId: 'task-1' } },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.message).toBe(
+        'actorId and condition.actorTaskId are different scopes; send one of them'
+      );
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('update retargets to the task, clearing the actor', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ run_id: null }] })
+        .mockResolvedValueOnce({ rows: [{ id: 'task-1', actor_id: 'actor-1' }] })
+        .mockResolvedValueOnce({ rows: [createWebhookRow({ actor_task_id: 'task-1' })] });
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/webhooks/webhook-1',
+        payload: { condition: { actorTaskId: 'task-1' } },
+      });
+      expect(response.statusCode).toBe(200);
+      const [sql, values] = mockQuery.mock.calls[2] as [string, unknown[]];
+      expect(sql).toContain('actor_id = $1');
+      expect(sql).toContain('actor_task_id = $2');
+      expect(values.slice(0, 2)).toEqual([null, 'task-1']);
+    });
+
+    it('condition: null clears every scope on update', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ run_id: null }] })
+        .mockResolvedValueOnce({ rows: [createWebhookRow()] });
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/webhooks/webhook-1',
+        payload: { condition: null },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data.condition).toEqual({});
+      const [sql] = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(sql).toContain('actor_task_id = $2');
+    });
+
+    it('GET ?scope=task filters task-bound webhooks', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ total: '0' }] })
+        .mockResolvedValueOnce({ rows: [] });
+      const response = await app.inject({ method: 'GET', url: '/v2/webhooks?scope=task' });
+      expect(response.statusCode).toBe(200);
+      const sqls = mockQuery.mock.calls.map((c) => c[0] as string);
+      expect(sqls.every((q) => q.includes('actor_task_id IS NOT NULL'))).toBe(true);
+    });
+  });
+
   describe('DELETE /v2/webhooks/:webhookId', () => {
     it('should delete webhook', async () => {
       mockQuery.mockResolvedValueOnce({ rowCount: 1, rows: [{ id: 'webhook-1' }] });
