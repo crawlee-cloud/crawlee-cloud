@@ -382,17 +382,28 @@ All successful responses wrap data in a `data` field:
 
 ### Validation Errors
 
-Invalid request bodies return a 400 with Zod validation details:
+Invalid request bodies and query strings return a 400 with zod's validation issues in `details`, one per failure, each with at least `code`, `path` and `message`:
 
 ```json
 {
   "error": {
     "type": "validation_error",
     "message": "Validation failed",
-    "details": [{ "path": ["name"], "message": "String must contain at least 1 character(s)" }]
+    "details": [
+      {
+        "origin": "string",
+        "code": "too_small",
+        "minimum": 1,
+        "inclusive": true,
+        "path": ["name"],
+        "message": "Too small: expected string to have >=1 characters"
+      }
+    ]
   }
 }
 ```
+
+The codes and built-in messages are zod 4's (since 2.0; zod 3 used e.g. `invalid_enum_value` and `String must contain at least 1 character(s)`), so match on `path` rather than on the message text.
 
 ### Error Responses
 

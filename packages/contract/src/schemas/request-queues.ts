@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { zIsoDatetime } from './common.js';
 
 export const LockSecsSchema = z.coerce.number().int().positive().max(86400).default(60);
 
@@ -15,20 +16,20 @@ export const CreateQueueSchema = z.object({
 });
 
 export const AddRequestSchema = z.object({
-  url: z.string().url().max(2048),
+  url: z.url().max(2048),
   uniqueKey: z.string().max(2048).optional(),
   method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']).default('GET'),
   payload: z.string().max(1_000_000).optional(),
-  headers: z.record(z.string()).optional(),
-  userData: z.record(z.unknown()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  userData: z.record(z.string(), z.unknown()).optional(),
   noRetry: z.boolean().default(false),
 });
 
 export const BatchAddRequestSchema = z.array(AddRequestSchema).max(1000);
 
 export const UpdateRequestSchema = z.object({
-  handledAt: z.string().datetime().nullable().optional(),
+  handledAt: zIsoDatetime.nullable().optional(),
   retryCount: z.number().int().min(0).optional(),
   errorMessages: z.array(z.string()).optional(),
-  userData: z.record(z.unknown()).optional(),
+  userData: z.record(z.string(), z.unknown()).optional(),
 });

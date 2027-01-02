@@ -1,15 +1,5 @@
 import { z } from 'zod';
-
-// Webhook event types Crawlee Cloud actually fires. Apify defines two more
-// (ACTOR.RUN.CREATED, ACTOR.RUN.RESURRECTED) that we don't yet emit; rejecting
-// subscriptions to them at submit-time is louder than accepting rows that
-// silently never deliver. See docs/apify-compatibility.md for the gap row.
-export const SUPPORTED_WEBHOOK_EVENTS = [
-  'ACTOR.RUN.SUCCEEDED',
-  'ACTOR.RUN.FAILED',
-  'ACTOR.RUN.TIMED_OUT',
-  'ACTOR.RUN.ABORTED',
-] as const;
+import { SUPPORTED_WEBHOOK_EVENTS } from '../constants.js';
 
 // Apify scopes a webhook with `condition`: exactly one of an actor, a task or
 // a single run. `actorId` accepts every form the actor routes accept (id,
@@ -21,12 +11,11 @@ export const SUPPORTED_WEBHOOK_EVENTS = [
 // Unknown keys are rejected, not stripped: a misspelt key (`actorID`) would
 // otherwise leave `{}` and silently make the webhook global.
 export const WebhookConditionSchema = z
-  .object({
+  .strictObject({
     actorId: z.string().min(1).max(256).optional(),
     actorTaskId: z.string().min(1).max(256).optional(),
     actorRunId: z.string().min(1).max(256).optional(),
   })
-  .strict()
   .refine(
     (c) => [c.actorId, c.actorTaskId, c.actorRunId].filter((v) => v !== undefined).length <= 1,
     { message: 'condition must have at most one of actorId, actorTaskId, actorRunId' }
@@ -37,7 +26,7 @@ export const WebhookConditionSchema = z
 
 export const CreateWebhookSchema = z.object({
   eventTypes: z.array(z.enum(SUPPORTED_WEBHOOK_EVENTS)).min(1),
-  requestUrl: z.string().url(),
+  requestUrl: z.url(),
   payloadTemplate: z.string().max(10000).nullish(),
   // Crawlee Cloud extension, kept for the dashboard and existing callers:
   // a top-level actor (id, name or username~name). Apify clients send
@@ -46,7 +35,7 @@ export const CreateWebhookSchema = z.object({
   // `null` or `{}` = global (GET returns `{}` for a global webhook), so a
   // GET -> PUT round trip of the same object validates.
   condition: WebhookConditionSchema.nullish(),
-  headers: z.record(z.string()).nullish(),
+  headers: z.record(z.string(), z.string()).nullish(),
   // Apify shape: headers as a JSON-string object. Used when `headers` is
   // absent; delivered statically, like per-run webhooks (no {{var}} templating).
   headersTemplate: z.string().max(10_000).nullish(),

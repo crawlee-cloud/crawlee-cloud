@@ -1,32 +1,6 @@
 import { z } from 'zod';
-import { zBoolQuery } from './common.js';
-
-/**
- * Every Apify run status — the single source for both the list filter and
- * PUT /v2/actor-runs/:runId, so the read and write paths cannot drift.
- * TIMING-OUT and ABORTING are transitional; the platform does not set them
- * itself today, but they are valid Apify states a client may write or filter.
- */
-export const RUN_STATUSES = [
-  'READY',
-  'RUNNING',
-  'SUCCEEDED',
-  'FAILED',
-  'TIMING-OUT',
-  'TIMED-OUT',
-  'ABORTING',
-  'ABORTED',
-] as const;
-
-export type RunStatus = (typeof RUN_STATUSES)[number];
-
-/** Statuses that end a run; PUT stamps finished_at when moving into one. */
-export const TERMINAL_RUN_STATUSES: readonly RunStatus[] = [
-  'SUCCEEDED',
-  'FAILED',
-  'TIMED-OUT',
-  'ABORTED',
-];
+import { RUN_STATUSES } from '../constants.js';
+import { zBoolQuery, zIsoDatetime } from './common.js';
 
 export const UpdateRunSchema = z.object({
   status: z.enum(RUN_STATUSES).optional(),
@@ -61,13 +35,13 @@ export const ListRunsQuerySchema = z.object({
   actorId: z.string().min(1).max(21).optional(),
   // Crawlee Cloud extension (dashboard): creation time, since inclusive,
   // until exclusive.
-  since: z.string().datetime().optional(),
-  until: z.string().datetime().optional(),
+  since: zIsoDatetime.optional(),
+  until: zIsoDatetime.optional(),
   // Apify's filters: run START time, both bounds inclusive. READY runs have
   // no started_at yet, so the route falls back to created_at for them.
   // Independent of since/until; when both are sent, all bounds apply.
-  startedAfter: z.string().datetime().optional(),
-  startedBefore: z.string().datetime().optional(),
+  startedAfter: zIsoDatetime.optional(),
+  startedBefore: zIsoDatetime.optional(),
   limit: z.coerce.number().int().min(1).max(200).optional(),
   offset: z.coerce.number().int().min(0).max(1_000_000).optional(),
   // apify-client sends 1/0; absent defaults to newest-first.

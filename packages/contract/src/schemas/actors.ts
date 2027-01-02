@@ -1,17 +1,13 @@
 import { z } from 'zod';
 
+import {
+  MAX_ACTOR_DEFINITION_BYTES,
+  MAX_ACTOR_INPUT_SCHEMA_BYTES,
+  MAX_ACTOR_README_BYTES,
+  SUPPORTED_WEBHOOK_EVENTS,
+} from '../constants.js';
 import { decodeBase64Utf8, utf8ByteLength } from '../encoding.js';
 import { zBoolQuery } from './common.js';
-import { SUPPORTED_WEBHOOK_EVENTS } from './webhooks.js';
-
-// Size caps for the build's actorDefinition (#112). Measured in UTF-8 bytes
-// of the serialized value so a multi-byte README can't slip past a
-// character-count check. The whole definition is capped too, since unknown
-// keys pass through and would otherwise only be bounded by the server's
-// 10 MB bodyLimit.
-export const MAX_ACTOR_INPUT_SCHEMA_BYTES = 500 * 1024;
-export const MAX_ACTOR_README_BYTES = 1024 * 1024;
-export const MAX_ACTOR_DEFINITION_BYTES = 2 * 1024 * 1024;
 
 // No `u` flag: matches UTF-16 code units, so it finds a high surrogate not
 // followed by a low one, or a low one not preceded by a high one.
@@ -58,24 +54,24 @@ export const ActorDefinitionSchema = z
     actorSpecification: z.number().optional(),
     name: z.string().optional(),
     version: z.string().optional(),
-    input: z.record(z.unknown()).optional(),
+    input: z.record(z.string(), z.unknown()).optional(),
     readme: z.string().optional(),
   })
-  .passthrough()
+  .loose()
   .superRefine((def, ctx) => {
     if (
       def.input !== undefined &&
       utf8ByteLength(JSON.stringify(def.input)) > MAX_ACTOR_INPUT_SCHEMA_BYTES
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['input'],
         message: `actorDefinition.input must be at most ${MAX_ACTOR_INPUT_SCHEMA_BYTES} bytes serialized`,
       });
     }
     if (def.readme !== undefined && utf8ByteLength(def.readme) > MAX_ACTOR_README_BYTES) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['readme'],
         message: `actorDefinition.readme must be at most ${MAX_ACTOR_README_BYTES} bytes`,
       });
@@ -83,7 +79,7 @@ export const ActorDefinitionSchema = z
     const badPath = findJsonbUnsafeString(def, []);
     if (badPath) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: badPath,
         message:
           'actorDefinition must not contain NUL (\\u0000) characters or unpaired UTF-16 surrogates',
@@ -91,7 +87,7 @@ export const ActorDefinitionSchema = z
     }
     if (utf8ByteLength(JSON.stringify(def)) > MAX_ACTOR_DEFINITION_BYTES) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: [],
         message: `actorDefinition must be at most ${MAX_ACTOR_DEFINITION_BYTES} bytes serialized`,
       });
@@ -142,7 +138,7 @@ export const CreateActorSchema = z.object({
       // Per-actor env vars merged into every run's container environment.
       // Lower precedence than runtime `-e` overrides (which live in Redis
       // per-run); runtime overrides win on key conflict.
-      envVars: z.record(z.string()).optional(),
+      envVars: z.record(z.string(), z.string()).optional(),
     })
     .optional(),
   maxRetries: z.number().int().min(0).max(10).optional(),
@@ -167,7 +163,7 @@ export const UpdateActorSchema = CreateActorSchema.partial();
 
 export const RunWebhookSchema = z.object({
   eventTypes: z.array(z.enum(SUPPORTED_WEBHOOK_EVENTS)).min(1),
-  requestUrl: z.string().url(),
+  requestUrl: z.url(),
   payloadTemplate: z.string().max(10_000).optional(),
   headersTemplate: z.string().max(10_000).optional(),
 });
@@ -176,7 +172,7 @@ export const ActorRunSchema = z.object({
   input: z.unknown().optional(),
   timeout: z.number().int().positive().max(86_400).optional(), // Max 24h
   memory: z.number().int().positive().max(16_384).optional(), // Max 16GB
-  envVars: z.record(z.string()).optional(),
+  envVars: z.record(z.string(), z.string()).optional(),
   webhooks: z.array(RunWebhookSchema).max(20).optional(),
 });
 
@@ -184,14 +180,14 @@ export const ActorRunSchema = z.object({
  * Base64-encoded JSON query param (Apify's `webhooks` format), decoded and
  * then validated by `schema`. Undecodable values are a validation error.
  */
-function zBase64Json<T extends z.ZodTypeAny>(schema: T) {
+function zBase64Json<T extends z.ZodType>(schema: T) {
   return z
     .string()
     .transform((value, ctx) => {
       try {
         return JSON.parse(decodeBase64Utf8(value)) as unknown;
       } catch {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Must be base64-encoded JSON' });
+        ctx.addIssue({ code: 'custom', message: 'Must be base64-encoded JSON' });
         return z.NEVER;
       }
     })
@@ -211,7 +207,7 @@ export const ActorRunQuerySchema = z.object({
   webhooks: zBase64Json(z.array(RunWebhookSchema).max(20)).optional(),
   // Crawlee Cloud extension (Apify has no per-run env vars): base64 JSON
   // object of strings, used by the CLI's `-e`.
-  envVars: zBase64Json(z.record(z.string())).optional(),
+  envVars: zBase64Json(z.record(z.string(), z.string())).optional(),
   // Accepted for apify-client compatibility; no storage or behaviour yet.
   build: z.string().optional(),
   maxItems: z.coerce.number().nonnegative().optional(),

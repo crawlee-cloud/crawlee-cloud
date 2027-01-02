@@ -6,7 +6,7 @@ import { z } from 'zod';
 // map. Secret version env vars aren't supported (GET returns every value), so
 // `isSecret: true` is rejected rather than stored and echoed back.
 const VersionEnvVarsSchema = z.union([
-  z.record(z.string()),
+  z.record(z.string(), z.string()),
   z
     .array(
       z.object({
