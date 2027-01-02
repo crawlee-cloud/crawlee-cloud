@@ -11,15 +11,14 @@
  * stored INPUT record as-is, so the body/query parsing in lib/run-body.ts
  * has no rerun counterpart.)
  */
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { z } from 'zod';
 import { nanoid } from 'nanoid';
 import type { RunWebhookSchema } from '@crawlee-cloud/contract';
 import { query } from '../db/index.js';
 import { redis } from '../storage/redis.js';
 import { selectRunBuildStamp } from './builds.js';
-import { publicUrls, withPublicUrls } from './public-urls.js';
-import { isNonEmptyFormBody } from './run-body.js';
+import { publicUrls } from './public-urls.js';
 import {
   waitForTerminal,
   isTerminalStatus,
@@ -40,8 +39,11 @@ export interface NewRun {
   memoryMbytes: number;
   envVars?: Record<string, string>;
   webhooks?: Array<z.infer<typeof RunWebhookSchema>>;
-  /** meta.origin: ACTOR when an actor's own run token started it, API otherwise. */
-  origin: 'API' | 'ACTOR';
+  /**
+   * meta.origin: ACTOR when an actor's own run token started it, SCHEDULER
+   * for a schedule's run (scheduler.ts), API otherwise.
+   */
+  origin: 'API' | 'ACTOR' | 'SCHEDULER';
 }
 
 /**
@@ -196,63 +198,4 @@ export async function replyWithNewRun(
   }
 
   return { data: formatRun(row, publicUrls(request)) };
-}
-
-/**
- * `run-sync`: start the run by injecting the request into the run-start
- * route at `startPath` (`/v2/acts/<id>/runs` or `/v2/actor-tasks/<id>/runs`)
- * and relay its status and JSON answer: the run object, not the run's
- * OUTPUT as on Apify (docs/apify-compatibility.md).
- *
- * Forwards body, query string (run options, `?token=`), Authorization and
- * Content-Type so the start route sees the request as sent.
- */
-export async function forwardRunSync(
-  fastify: FastifyInstance,
-  request: FastifyRequest,
-  reply: FastifyReply,
-  startPath: string
-) {
-  const queryIndex = request.url.indexOf('?');
-  const search = queryIndex === -1 ? '' : request.url.slice(queryIndex);
-  const headers: Record<string, string> = {};
-  if (request.headers.authorization) headers.authorization = request.headers.authorization;
-  if (request.headers['content-type']) headers['content-type'] = request.headers['content-type'];
-
-  // Re-serialize the parsed body: injecting a parsed JSON string or number
-  // would send it raw. A re-serialized body is sent as JSON, whatever it
-  // arrived as — the form parser has already turned an empty
-  // form-urlencoded body into `{}`, and re-sending that with the form
-  // content type would store INPUT as the string "{}". Bodies the start
-  // route refuses keep their raw form and content type so it answers them
-  // with the same 415: Buffers (text/plain, octet-stream) and non-empty
-  // form-urlencoded strings.
-  let payload: string | Buffer | undefined;
-  if (
-    Buffer.isBuffer(request.body) ||
-    isNonEmptyFormBody(request.headers['content-type'], request.body)
-  ) {
-    payload = request.body as string | Buffer;
-  } else if (request.body !== undefined) {
-    payload = JSON.stringify(request.body);
-    headers['content-type'] = 'application/json';
-  }
-
-  // The injected request would otherwise build its URLs (consoleUrl)
-  // from light-my-request's localhost authority, not this request's.
-  // (Awaited inside the callback: inject dispatches lazily, on then().)
-  const res = await withPublicUrls(
-    publicUrls(request),
-    async () =>
-      await fastify.inject({
-        method: 'POST',
-        url: `${startPath}${search}`,
-        headers,
-        ...(payload !== undefined ? { payload } : {}),
-      })
-  );
-  reply.status(res.statusCode);
-  const contentType = res.headers['content-type'];
-  if (contentType) reply.header('content-type', contentType);
-  return reply.send(res.payload);
 }

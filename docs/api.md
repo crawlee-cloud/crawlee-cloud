@@ -39,16 +39,16 @@ Each Actor container receives its own token as `APIFY_TOKEN`. The runner creates
 - is accepted only while the run is `RUNNING`, and never after its hard expiry (run timeout + 1 hour). The runner deletes it as soon as the container exits; `Actor.fail()` and timeouts end it immediately. After an abort it keeps working for up to 30 seconds, while the container shuts down (SIGTERM, 10 s), so the actor can persist its state and flush its last writes. In that time it can only use storages and set its own run's status message and log: it can't change the `ABORTED` status, start or abort runs, or add webhooks;
 - is limited to the routes an Actor needs. Everything else returns `403`. The routes that only name another resource (a run's storages under `/v2/actor-runs/{id}/...`, an actor's `runs/last/...`) are checked again for the route they are served by, so `runs/last/resurrect` is refused like `resurrect`:
 
-| Allowed                                                                                                                                                                                                                                                                      | Notes                                                     |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `/v2/datasets/**`, `/v2/key-value-stores/**`, `/v2/request-queues/**`                                                                                                                                                                                                        | All storage operations, within the owner's storages       |
-| `GET /v2/actor-runs`, `GET /v2/actor-runs/{id}` (and its `log`, `logs`, `dataset/**`, `key-value-store/**`, `request-queue/**`)                                                                                                                                              | The owner's runs (for example child runs of `Actor.call`) |
-| `POST /v2/actor-runs/{id}/abort`                                                                                                                                                                                                                                             | The owner's runs                                          |
-| `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`                                                                                                                                                                                                                   | The token's own run only                                  |
-| `GET /v2/acts/{id}`, `GET`/`POST /v2/acts/{id}/runs`, `POST /v2/acts/{id}/run-sync`, `GET /v2/acts/{id}/builds/default`, `GET /v2/acts/{id}/builds/{buildId}`, `GET /v2/actor-builds/{buildId}`, `/v2/acts/{id}/runs/last/**` (same under `/v2/actors`; not the builds list) | Read and start the owner's Actors                         |
-| `GET /v2/actor-tasks`, `GET /v2/actor-tasks/{id}`, `GET /v2/actor-tasks/{id}/input`, `GET`/`POST /v2/actor-tasks/{id}/runs`, `POST /v2/actor-tasks/{id}/run-sync`, `/v2/actor-tasks/{id}/runs/last/**`                                                                       | Read and run the owner's tasks (`Actor.callTask`)         |
-| `GET /v2/users/me`, `GET /v2/users/me/limits`                                                                                                                                                                                                                                | The owner's profile without `email` (SDK proxy fallback)  |
-| `POST /v2/webhooks` with `condition.actorRunId` of the token's own run                                                                                                                                                                                                       | `Actor.addWebhook()`                                      |
+| Allowed                                                                                                                                                                                                                                                                                                                  | Notes                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| `/v2/datasets/**`, `/v2/key-value-stores/**`, `/v2/request-queues/**`                                                                                                                                                                                                                                                    | All storage operations, within the owner's storages       |
+| `GET /v2/actor-runs`, `GET /v2/actor-runs/{id}` (and its `log`, `logs`, `dataset/**`, `key-value-store/**`, `request-queue/**`)                                                                                                                                                                                          | The owner's runs (for example child runs of `Actor.call`) |
+| `POST /v2/actor-runs/{id}/abort`                                                                                                                                                                                                                                                                                         | The owner's runs                                          |
+| `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`                                                                                                                                                                                                                                                               | The token's own run only                                  |
+| `GET /v2/acts/{id}`, `GET`/`POST /v2/acts/{id}/runs`, `POST /v2/acts/{id}/run-sync`, `/v2/acts/{id}/run-sync-get-dataset-items`, `GET /v2/acts/{id}/builds/default`, `GET /v2/acts/{id}/builds/{buildId}`, `GET /v2/actor-builds/{buildId}`, `/v2/acts/{id}/runs/last/**` (same under `/v2/actors`; not the builds list) | Read and start the owner's Actors                         |
+| `GET /v2/actor-tasks`, `GET /v2/actor-tasks/{id}`, `GET /v2/actor-tasks/{id}/input`, `GET`/`POST /v2/actor-tasks/{id}/runs`, `POST /v2/actor-tasks/{id}/run-sync`, `/v2/actor-tasks/{id}/run-sync-get-dataset-items`, `/v2/actor-tasks/{id}/runs/last/**`                                                                | Read and run the owner's tasks (`Actor.callTask`)         |
+| `GET /v2/users/me`, `GET /v2/users/me/limits`                                                                                                                                                                                                                                                                            | The owner's profile without `email` (SDK proxy fallback)  |
+| `POST /v2/webhooks` with `condition.actorRunId` of the token's own run                                                                                                                                                                                                                                                   | `Actor.addWebhook()`                                      |
 
 Refused: `/v2/auth/*` (API keys), `PUT /v2/users/me`, schedules, every other webhook operation, creating/updating/deleting Actors, tasks (and task input and task webhooks), versions and builds, `resurrect`/`rerun`, cost and stats endpoints, `ingest-crawler-stats`, system, scaler and `/metrics`.
 
@@ -157,17 +157,19 @@ The lock endpoint (`POST .../head/lock`) supports distributed crawling. Paramete
 
 Manage Actor definitions.
 
-| Method   | Endpoint                 | Description                                                       |
-| -------- | ------------------------ | ----------------------------------------------------------------- |
-| `GET`    | `/v2/acts`               | List all Actors                                                   |
-| `POST`   | `/v2/acts`               | Create an Actor                                                   |
-| `GET`    | `/v2/acts/{id}`          | Get Actor details                                                 |
-| `PUT`    | `/v2/acts/{id}`          | Update an Actor                                                   |
-| `DELETE` | `/v2/acts/{id}`          | Delete an Actor                                                   |
-| `GET`    | `/v2/acts/{id}/runs`     | List the Actor's runs                                             |
-| `POST`   | `/v2/acts/{id}/runs`     | Start a new run                                                   |
-| `POST`   | `/v2/acts/{id}/run-sync` | Start a run, returns the run (waits only with `?waitForFinish=N`) |
-| `GET`    | `/v2/store`              | Search your own Actors                                            |
+| Method   | Endpoint                                   | Description                                                       |
+| -------- | ------------------------------------------ | ----------------------------------------------------------------- |
+| `GET`    | `/v2/acts`                                 | List all Actors                                                   |
+| `POST`   | `/v2/acts`                                 | Create an Actor                                                   |
+| `GET`    | `/v2/acts/{id}`                            | Get Actor details                                                 |
+| `PUT`    | `/v2/acts/{id}`                            | Update an Actor                                                   |
+| `DELETE` | `/v2/acts/{id}`                            | Delete an Actor                                                   |
+| `GET`    | `/v2/acts/{id}/runs`                       | List the Actor's runs                                             |
+| `POST`   | `/v2/acts/{id}/runs`                       | Start a new run                                                   |
+| `POST`   | `/v2/acts/{id}/run-sync`                   | Start a run, returns the run (waits only with `?waitForFinish=N`) |
+| `POST`   | `/v2/acts/{id}/run-sync-get-dataset-items` | Start a run, wait for it, return its default dataset's items      |
+| `GET`    | `/v2/acts/{id}/run-sync-get-dataset-items` | The same, with no input                                           |
+| `GET`    | `/v2/store`                                | Search your own Actors                                            |
 
 Every `/v2/acts/...` route is also served as `/v2/actors/...` (the path `apify-client` 2.23.4+ uses). `{id}` can be the Actor ID, its name, `username~name` or `username/name` (URL-encoded), with the username and name matched case-insensitively; another user's username is a `404`.
 
@@ -183,6 +185,10 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 The legacy wrapper body `{ input, timeout, memory, envVars, webhooks }` is also accepted, permanently, as a documented extension. See [Apify API compatibility](./apify-compatibility.md#run-start-contract) for the exact detection rule.
 
+### Running synchronously and getting the items
+
+`POST /v2/acts/{id}/run-sync-get-dataset-items` starts a run exactly as `POST /v2/acts/{id}/runs` does (same body and run options; the `GET` variant sends no input), waits up to 300 seconds for it to finish, and answers `201` with its default dataset's items, as `GET /v2/datasets/{id}/items` answers them for the same query parameters (`offset`, `limit`, `desc`, `fields`, `omit`, `clean`, ...; items are JSON only). A run that ends in any state but `SUCCEEDED` is `400 run-failed` (the message names the run and its status); a run still going after 300 seconds is `408 run-timeout-exceeded`, and keeps running. A refused start (missing Actor, bad input) answers as the start route does. Behind a reverse proxy, raise its idle timeout above 300 seconds, or the connection breaks first.
+
 ### Store search
 
 `GET /v2/store` is `apify-client`'s `store().list()`, scoped to **your own** Actors: every whitespace-separated keyword in `search` must match (case-insensitively) the name, title, description, username or `username/name`; `limit` (default 10, max 100, max 10 with `includeInputSchema=1`) and `offset` (clamped at 1,000,000) paginate; `username` (case-insensitive) other than yours returns an empty list. See [Apify API compatibility](./apify-compatibility.md#store-search).
@@ -195,20 +201,21 @@ The legacy wrapper body `{ input, timeout, memory, envVars, webhooks }` is also 
 
 A task is a saved input and run options for one of your Actors (`client.tasks()`, `client.task(id)`).
 
-| Method   | Endpoint                            | Description                                                                |
-| -------- | ----------------------------------- | -------------------------------------------------------------------------- |
-| `GET`    | `/v2/actor-tasks`                   | List your tasks (`offset`, `limit`, `desc`; oldest first)                  |
-| `POST`   | `/v2/actor-tasks`                   | Create a task: `actId`, `name`, `title`, `description`, `options`, `input` |
-| `GET`    | `/v2/actor-tasks/{id}`              | Get a task                                                                 |
-| `PUT`    | `/v2/actor-tasks/{id}`              | Update a task (the fields sent replace the stored ones)                    |
-| `DELETE` | `/v2/actor-tasks/{id}`              | Delete a task (its runs stay, its webhooks go)                             |
-| `GET`    | `/v2/actor-tasks/{id}/input`        | The saved input (no `data` wrapper)                                        |
-| `PUT`    | `/v2/actor-tasks/{id}/input`        | Merge the keys sent into the saved input, returns the new input            |
-| `GET`    | `/v2/actor-tasks/{id}/runs`         | The task's runs (same parameters as `/v2/acts/{id}/runs`)                  |
-| `POST`   | `/v2/actor-tasks/{id}/runs`         | Start a run of the task                                                    |
-| `POST`   | `/v2/actor-tasks/{id}/run-sync`     | Start a run, returns the run (like the Actor's `run-sync`)                 |
-| `GET`    | `/v2/actor-tasks/{id}/webhooks`     | Webhooks whose `condition.actorTaskId` is the task                         |
-| `*`      | `/v2/actor-tasks/{id}/runs/last/**` | The task's last run, as under `/v2/acts/{id}/runs/last`                    |
+| Method       | Endpoint                                          | Description                                                                |
+| ------------ | ------------------------------------------------- | -------------------------------------------------------------------------- |
+| `GET`        | `/v2/actor-tasks`                                 | List your tasks (`offset`, `limit`, `desc`; oldest first)                  |
+| `POST`       | `/v2/actor-tasks`                                 | Create a task: `actId`, `name`, `title`, `description`, `options`, `input` |
+| `GET`        | `/v2/actor-tasks/{id}`                            | Get a task                                                                 |
+| `PUT`        | `/v2/actor-tasks/{id}`                            | Update a task (the fields sent replace the stored ones)                    |
+| `DELETE`     | `/v2/actor-tasks/{id}`                            | Delete a task (its runs stay, its webhooks go)                             |
+| `GET`        | `/v2/actor-tasks/{id}/input`                      | The saved input (no `data` wrapper)                                        |
+| `PUT`        | `/v2/actor-tasks/{id}/input`                      | Merge the keys sent into the saved input, returns the new input            |
+| `GET`        | `/v2/actor-tasks/{id}/runs`                       | The task's runs (same parameters as `/v2/acts/{id}/runs`)                  |
+| `POST`       | `/v2/actor-tasks/{id}/runs`                       | Start a run of the task                                                    |
+| `POST`       | `/v2/actor-tasks/{id}/run-sync`                   | Start a run, returns the run (like the Actor's `run-sync`)                 |
+| `POST`/`GET` | `/v2/actor-tasks/{id}/run-sync-get-dataset-items` | Run the task, wait, return its items (like the Actor's)                    |
+| `GET`        | `/v2/actor-tasks/{id}/webhooks`                   | Webhooks whose `condition.actorTaskId` is the task                         |
+| `*`          | `/v2/actor-tasks/{id}/runs/last/**`               | The task's last run, as under `/v2/acts/{id}/runs/last`                    |
 
 `{id}` is the task ID, its name, `username~name` or `username/name`, like an Actor's; `actId` takes every form an Actor `{id}` does. Task names follow the Actor-name rule and are unique per user (a duplicate is `400 actor-task-name-not-unique`). `options` holds `build`, `timeoutSecs`, `memoryMbytes` and `restartOnError`; `input` is a JSON object (at most 2 MB). A run started from a task uses the task's input with the JSON body's keys on top (no body: the saved input), and `timeout`/`memory` from the query, then the task's `options`, then the Actor's `defaultRunOptions`. Its run object has `actorTaskId`. Deleting an Actor deletes its tasks. See [Apify API compatibility](./apify-compatibility.md#actor-tasks).
 
@@ -367,7 +374,7 @@ A webhook's `condition` is one of `{ actorId }`, `{ actorTaskId }` (fires only f
 
 ## Schedules
 
-Run Actors automatically on a cron schedule.
+Run Actors or tasks automatically on a cron schedule.
 
 | Method   | Endpoint                     | Description          |
 | -------- | ---------------------------- | -------------------- |
@@ -376,6 +383,8 @@ Run Actors automatically on a cron schedule.
 | `GET`    | `/v2/schedules/{scheduleId}` | Get schedule details |
 | `PUT`    | `/v2/schedules/{scheduleId}` | Update a schedule    |
 | `DELETE` | `/v2/schedules/{scheduleId}` | Delete a schedule    |
+
+A schedule runs one Actor or one task, named by `actorId` (with `input`), `actorTaskId` (`input` then overrides keys of the task's saved input), or Apify's `actions`: one `{ type: 'RUN_ACTOR', actorId, runInput: { body, contentType } }` (JSON only) or `{ type: 'RUN_ACTOR_TASK', actorTaskId, input }`. IDs, names and `username~name` are accepted. An update that names a new target replaces the old one. A task's scheduled runs use the task's options, as `POST /v2/actor-tasks/{id}/runs` does, and carry its `actorTaskId`; deleting the task deletes its schedules. Responses carry `actorId` (for a task, the task's Actor), `actorTaskId` and the one action. `runOptions` in an action is ignored (the Actor's or the task's options apply).
 
 ---
 

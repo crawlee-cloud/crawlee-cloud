@@ -34,6 +34,7 @@ const baseSchedule = {
   id: 's1',
   user_id: 'u1',
   actor_id: 'a1',
+  actor_task_id: null as string | null,
   cron_expression: '*/5 * * * *',
   timezone: 'UTC',
   input: {},
@@ -120,11 +121,74 @@ describe('runSchedulerTick', () => {
     expect(runInsertCall[1]).toContain(3600);
     expect(runInsertCall[1]).toContain(1024);
     // apify-client 3 requires `meta.origin` on runs; scheduled runs say so.
-    expect(runInsertCall[0]).toContain("'SCHEDULER'");
+    expect(runInsertCall[1]).toContain('SCHEDULER');
+    // An actor schedule's run names no task.
+    expect(runInsertCall[1].at(-1)).toBeNull();
 
     const updateCall = mockClientQuery.mock.calls[1];
     expect(updateCall[0]).toMatch(/UPDATE schedules\s+SET last_run_at = NOW\(\),\s+next_run_at/);
     expect(updateCall[1]![0]).toBeInstanceOf(Date);
     expect((updateCall[1]![0] as Date).getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('task schedule: runs the task with its input, the schedule input on top, and its options', async () => {
+    mockWithLock.mockImplementation(async (_id, work) => ({
+      acquired: true,
+      result: await work(fakeClient),
+    }));
+    mockClientQuery
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            ...baseSchedule,
+            actor_task_id: 't1',
+            input: { b: 'schedule' },
+            next_run_at: new Date(Date.now() - 1000),
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] });
+    mockQuery
+      .mockResolvedValueOnce({
+        rows: [{ input: { a: 'task', b: 'task' }, options: { timeoutSecs: 120 } }],
+      }) // SELECT task
+      .mockResolvedValueOnce({ rows: [{ default_run_options: { memoryMbytes: 2048 } }] })
+      .mockResolvedValue({ rows: [] });
+    const { putKVRecord } = await import('../src/storage/s3.js');
+
+    await runSchedulerTick();
+
+    expect(mockQuery.mock.calls[0][0]).toMatch(/FROM actor_tasks WHERE id = \$1/);
+    expect(mockQuery.mock.calls[0][1]).toEqual(['t1']);
+    expect(vi.mocked(putKVRecord)).toHaveBeenLastCalledWith(
+      expect.any(String),
+      'INPUT',
+      JSON.stringify({ a: 'task', b: 'schedule' }),
+      'application/json'
+    );
+    const runInsertCall = mockQuery.mock.calls.find((c) =>
+      /INSERT INTO runs/.test(c[0] as string)
+    ) as [string, unknown[]];
+    expect(runInsertCall[1]).toContain(120); // the task's timeout
+    expect(runInsertCall[1]).toContain(2048); // the actor's memory
+    expect(runInsertCall[1].at(-1)).toBe('t1');
+  });
+
+  it('task schedule: skips a deleted task without creating anything', async () => {
+    mockWithLock.mockImplementation(async (_id, work) => ({
+      acquired: true,
+      result: await work(fakeClient),
+    }));
+    mockClientQuery
+      .mockResolvedValueOnce({
+        rows: [
+          { ...baseSchedule, actor_task_id: 'gone', next_run_at: new Date(Date.now() - 1000) },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] });
+    mockQuery.mockResolvedValueOnce({ rows: [] }); // SELECT task: none
+
+    await runSchedulerTick();
+    expect(mockQuery).toHaveBeenCalledTimes(1);
   });
 });

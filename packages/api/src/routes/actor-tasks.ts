@@ -12,6 +12,7 @@
  *   GET    /v2/actor-tasks/:actorTaskId/runs        the task's runs
  *   POST   /v2/actor-tasks/:actorTaskId/runs        start a run
  *   POST   /v2/actor-tasks/:actorTaskId/run-sync    start a run (like the actor's run-sync)
+ *   *      /v2/actor-tasks/:actorTaskId/run-sync-get-dataset-items  run, wait, the items
  *   GET    /v2/actor-tasks/:actorTaskId/webhooks    webhooks with condition.actorTaskId
  *   *      /v2/actor-tasks/:actorTaskId/runs/last/** the last run (actorTaskLastRunRoutes)
  *
@@ -44,7 +45,8 @@ import {
 } from '../lib/resolve-task.js';
 import { unsupportedRunBodyMessage } from '../lib/run-body.js';
 import { createWaitAbortFactory, parseWaitForFinish } from '../lib/wait-for-terminal.js';
-import { createRun, replyWithNewRun, forwardRunSync } from '../lib/start-run.js';
+import { createRun, replyWithNewRun } from '../lib/start-run.js';
+import { forwardRunSync, runSyncGetDatasetItems } from '../lib/run-sync.js';
 import { publicUrls } from '../lib/public-urls.js';
 import { registerLastRunRoutes } from './last-run.js';
 import { listRuns } from './runs.js';
@@ -469,6 +471,25 @@ export const actorTasksRoutes: FastifyPluginAsync = async (fastify) => {
         `/v2/actor-tasks/${encodeURIComponent(request.params.actorTaskId)}/runs`
       )
   );
+
+  /**
+   * POST|GET /v2/actor-tasks/:actorTaskId/run-sync-get-dataset-items - start
+   * a run of the task (POST: the body's keys on top of the saved input; GET:
+   * the saved input), wait for it (at most 300 s) and answer its default
+   * dataset's items (lib/run-sync.ts).
+   */
+  fastify.route<TaskParams & { Body: unknown }>({
+    method: ['GET', 'POST'],
+    url: '/actor-tasks/:actorTaskId/run-sync-get-dataset-items',
+    handler: async (request, reply) =>
+      runSyncGetDatasetItems(
+        fastify,
+        request,
+        reply,
+        `/v2/actor-tasks/${encodeURIComponent(request.params.actorTaskId)}/runs`,
+        waitAbortSignal
+      ),
+  });
 
   /**
    * GET /v2/actor-tasks/:actorTaskId/webhooks - the webhooks whose

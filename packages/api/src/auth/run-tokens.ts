@@ -152,6 +152,9 @@ const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
     add(['GET'], `/v2/${seg}/:actorId`);
     add(['GET', 'POST'], `/v2/${seg}/:actorId/runs`);
     add(['POST'], `/v2/${seg}/:actorId/run-sync`);
+    // Starts through the run route and reads the items through the dataset
+    // route, both checked again as inner requests.
+    add(['GET', 'POST'], `/v2/${seg}/:actorId/run-sync-get-dataset-items`);
     add(['GET'], `/v2/${seg}/:actorId/builds/default`);
     add(['GET'], `/v2/${seg}/:actorId/builds/:buildId`);
     // The actor's last run (routes/last-run.ts): the run object is GET
@@ -170,6 +173,7 @@ const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
   add(['GET'], '/v2/actor-tasks/:actorTaskId/input');
   add(['GET', 'POST'], '/v2/actor-tasks/:actorTaskId/runs');
   add(['POST'], '/v2/actor-tasks/:actorTaskId/run-sync');
+  add(['GET', 'POST'], '/v2/actor-tasks/:actorTaskId/run-sync-get-dataset-items');
   add(['GET'], '/v2/actor-tasks/:actorTaskId/runs/last');
   add(forwarded, '/v2/actor-tasks/:actorTaskId/runs/last/*', 'forward');
 

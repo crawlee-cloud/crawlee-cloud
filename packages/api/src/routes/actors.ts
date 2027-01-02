@@ -15,7 +15,8 @@ import {
 import { listRuns } from './runs.js';
 import { parseRunStartRequest, unsupportedRunBodyMessage } from '../lib/run-body.js';
 import { createWaitAbortFactory } from '../lib/wait-for-terminal.js';
-import { createRun, replyWithNewRun, forwardRunSync } from '../lib/start-run.js';
+import { createRun, replyWithNewRun } from '../lib/start-run.js';
+import { forwardRunSync, runSyncGetDatasetItems } from '../lib/run-sync.js';
 import { query, getClient } from '../db/index.js';
 import { encryptProxyPassword } from '../lib/proxy-crypto.js';
 import { appendSearchCondition } from '../db/search.js';
@@ -1015,6 +1016,25 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       reply,
       `/v2/acts/${encodeURIComponent(request.params.actorId)}/runs`
     );
+  });
+
+  /**
+   * POST|GET /v2/acts/:actorId/run-sync-get-dataset-items - start a run
+   * (POST: the body is the input; GET: no input), wait for it (at most
+   * 300 s) and answer its default dataset's items for the dataset-items
+   * query parameters (lib/run-sync.ts).
+   */
+  fastify.route<{ Params: { actorId: string }; Body: unknown }>({
+    method: ['GET', 'POST'],
+    url: `/${segment}/:actorId/run-sync-get-dataset-items`,
+    handler: async (request, reply) =>
+      runSyncGetDatasetItems(
+        fastify,
+        request,
+        reply,
+        `/v2/acts/${encodeURIComponent(request.params.actorId)}/runs`,
+        waitAbortSignal
+      ),
   });
 };
 

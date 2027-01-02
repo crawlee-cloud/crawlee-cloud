@@ -553,6 +553,15 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+-- Schedules that run a task (Apify action RUN_ACTOR_TASK): actor_id is
+-- still set, to the task's actor (a task never changes actor), so every
+-- reader of actor_id keeps working; input then holds the schedule's
+-- overrides of the task's saved input. A schedule goes with its task.
+ALTER TABLE schedules ADD COLUMN IF NOT EXISTS actor_task_id VARCHAR(21)
+  REFERENCES actor_tasks(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_schedules_actor_task_id
+  ON schedules(actor_task_id) WHERE actor_task_id IS NOT NULL;
+
 -- image_repository_owners (actor image ownership) is created and backfilled
 -- by migrateImageOwnership() in src/lib/image-ownership.ts, after this
 -- schema: grandfathering needs the TypeScript image-reference parser.
