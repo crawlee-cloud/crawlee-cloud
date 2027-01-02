@@ -62,7 +62,15 @@ The API alone does not run Actors (that needs a runner and an image build path),
 
 ### In CI
 
-The `contract-suite` job in `.github/workflows/ci.yml` ("Contract suite vs API (allowed to fail)") boots the API this way and runs the suite with `continue-on-error`, so a red suite is visible on every PR without blocking it. It needs no secrets.
+The `contract-suite` job in `.github/workflows/ci.yml` ("Contract suite vs API (known failures)") boots the API this way and runs `npm run contract:ci`. It needs no secrets.
+
+`contract:ci` runs the suite and compares the scenarios that failed with [`known-failures.json`](known-failures.json), a list of `{ "id": "<resource>/<scenario id>", "reason": "..." }` entries for the scenarios the API does not pass yet (with no capabilities, as in CI). A scenario fails when any of its two tests fails. The command exits 1 when:
+
+- a scenario fails that is not listed: a regression, or a new scenario the API does not pass (fix the API, or list the scenario with a reason);
+- a listed scenario passes, is skipped or no longer exists: remove it from the list, so the list only shrinks;
+- a suite file cannot run, vitest fails without a failing test, or no scenario ran at all (no `CONTRACT_BASE_URL`).
+
+`webhooks/test-dispatch` depends on the outside receiver at `CONTRACT_WEBHOOK_URL`: its result can change with that host, not only with the API.
 
 ## Recording goldens
 

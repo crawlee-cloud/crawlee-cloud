@@ -1,0 +1,82 @@
+[
+  {
+    "id": "actors/versions-and-env-vars",
+    "reason": "A new Actor has no default version 0.0 in its version list"
+  },
+  {
+    "id": "actors/builds-list-empty",
+    "reason": "The user build list (GET /v2/actor-builds) is not implemented (404 page-not-found)"
+  },
+  {
+    "id": "datasets/crud",
+    "reason": "Renaming a dataset with PUT does not return the new name"
+  },
+  {
+    "id": "datasets/list-items-clean",
+    "reason": "skipHidden/clean do not drop fields that start with #"
+  },
+  {
+    "id": "datasets/list-items-unwind-flatten",
+    "reason": "unwind on an object field and flatten are not applied"
+  },
+  {
+    "id": "datasets/download-formats",
+    "reason": "6 of the 7 list-items formats differ in status, content type, body or apify-client downloadItems"
+  },
+  {
+    "id": "datasets/download-options",
+    "reason": "CSV options (delimiter, bom, skipHeaderRow) and XML options are not applied"
+  },
+  {
+    "id": "key-value-stores/crud",
+    "reason": "Renaming a key-value store with PUT does not return the new name"
+  },
+  {
+    "id": "key-value-stores/list-keys",
+    "reason": "listKeys ignores prefix and collection"
+  },
+  {
+    "id": "logs/missing",
+    "reason": "GET /v2/logs/:id is not implemented (route not found)"
+  },
+  {
+    "id": "errors/not-found-envelope",
+    "reason": "Missing routes (e.g. /v2/actor-tasks/:id) answer page-not-found instead of record-not-found"
+  },
+  {
+    "id": "request-queues/crud",
+    "reason": "Renaming a request queue with PUT does not return the new name"
+  },
+  {
+    "id": "request-queues/requests",
+    "reason": "DELETE /v2/request-queues/:id/requests/:requestId is not implemented"
+  },
+  {
+    "id": "request-queues/batch",
+    "reason": "Batch add drops headers and noRetry"
+  },
+  {
+    "id": "request-queues/list-requests",
+    "reason": "GET /v2/request-queues/:id/requests (list requests) is not implemented"
+  },
+  {
+    "id": "request-queues/locks",
+    "reason": "Lock operations do not check the clientKey that holds the lock"
+  },
+  {
+    "id": "schedules/crud-with-actions",
+    "reason": "Needs Actor tasks (POST /v2/actor-tasks is not implemented) for its RUN_ACTOR_TASK action"
+  },
+  {
+    "id": "tasks/crud",
+    "reason": "Actor tasks (POST /v2/actor-tasks) are not implemented"
+  },
+  {
+    "id": "webhooks/crud",
+    "reason": "Creating a webhook with the ACTOR.RUN.CREATED event or templates fails validation"
+  },
+  {
+    "id": "webhooks/test-dispatch",
+    "reason": "The test dispatch answers 502 when delivery to CONTRACT_WEBHOOK_URL (default example.com) fails; depends on that outside receiver"
+  }
+]
