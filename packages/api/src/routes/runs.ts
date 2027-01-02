@@ -10,6 +10,7 @@ import { redis } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
 import {
   UpdateRunSchema,
+  MetamorphRunQuerySchema,
   TERMINAL_RUN_STATUSES,
   ListRunsQuerySchema,
   RunsHistogramQuerySchema,
@@ -27,6 +28,9 @@ import {
 import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
 import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
+import { resolveActor } from '../lib/resolve-actor.js';
+import { isNonEmptyFormBody } from '../lib/run-body.js';
+import { originalActorId, previousActorIds, type StoredMetamorph } from '../lib/metamorphs.js';
 
 export interface RunRow {
   id: string;
@@ -68,6 +72,13 @@ export interface RunRow {
    * can render an Items column without an N+1 round-trip per row.
    */
   default_dataset_item_count: number | null;
+  /**
+   * One entry per metamorph, oldest first (migrate.ts). Optional: rows read
+   * before the column existed, and test fixtures, have none.
+   */
+  metamorphs?: StoredMetamorph[] | null;
+  /** Reboots requested (Apify's `stats.rebootCount`). */
+  reboot_count?: number | null;
 }
 
 /**
@@ -693,6 +704,197 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
   );
 
   /**
+   * POST /v2/actor-runs/:runId/metamorph?targetActorId=&build= - Turn a
+   * RUNNING run into a run of another actor (Apify's `RunClient.metamorph`,
+   * called by the SDK's `Actor.metamorph()` from inside the run, which then
+   * waits to be stopped).
+   *
+   * The run keeps its id, default storages, timeout deadline and memory.
+   * The body is the new input, stored as it was sent (JSON, text or bytes,
+   * with the request's content type) under `INPUT-METAMORPH-<n>` in the
+   * run's default key-value store; without a body nothing is stored and
+   * the next container keeps the input key the previous one had. `actId`
+   * and the build stamp become the target's, and the change is appended to
+   * `metamorphs`. Then `run:metamorph` tells the runner that owns the run to
+   * stop the current container and start the target actor's image
+   * (packages/runner/src/queue.ts). `build` is accepted and ignored, as on
+   * run start: the runner runs the target's current image.
+   *
+   * The target must be one of the run owner's actors (same lookup as
+   * /v2/acts/:actorId); the runner checks its image like any run's
+   * (image-guard.ts), and a refused image fails the run.
+   *
+   * Errors: 404 unknown run or target actor, 400 when the run is not
+   * RUNNING or targetActorId is missing, 415 for a non-empty form body.
+   */
+  fastify.post<{ Params: { runId: string }; Body: unknown }>(
+    '/actor-runs/:runId/metamorph',
+    async (request, reply) => {
+      const { runId } = request.params;
+      const userId = request.user!.id;
+      const { targetActorId } = MetamorphRunQuerySchema.parse(request.query);
+      const contentType = request.headers['content-type'];
+      if (isNonEmptyFormBody(contentType, request.body)) {
+        reply.status(415);
+        return {
+          error: {
+            type: 'unsupported-media-type',
+            message:
+              'Metamorph input must be sent with its own content type (for JSON: Content-Type: application/json); form-urlencoded bodies are not accepted',
+          },
+        };
+      }
+      const input = metamorphInputRecord(contentType, request.body);
+
+      const current = await loadRun(runId, userId);
+      if (!current) {
+        reply.status(404);
+        return { error: { type: 'record-not-found', message: 'Run not found' } };
+      }
+      if (current.status !== 'RUNNING') {
+        reply.status(400);
+        return { error: notRunningError('metamorphed', current.status) };
+      }
+      const target = await resolveActor(targetActorId, userId);
+      if (!target) {
+        reply.status(404);
+        return { error: { type: 'record-not-found', message: 'Target actor not found' } };
+      }
+      const buildStamp = await selectRunBuildStamp(target.id);
+
+      // The row lock orders concurrent metamorphs of one run, so each gets
+      // its own number and none overwrites another's input record.
+      const client = await getClient();
+      let updated: RunRow | undefined;
+      let notRunning: string | undefined;
+      try {
+        await client.query('BEGIN');
+        const locked = await client.query<Pick<RunRow, 'status' | 'actor_id' | 'metamorphs'>>(
+          `SELECT status, actor_id, metamorphs FROM runs WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+          [runId, userId]
+        );
+        const row = locked.rows[0];
+        if (!row || row.status !== 'RUNNING') {
+          notRunning = row?.status ?? 'unknown';
+          await client.query('ROLLBACK');
+        } else {
+          const n = (row.metamorphs?.length ?? 0) + 1;
+          const entry: StoredMetamorph = {
+            createdAt: new Date().toISOString(),
+            actorId: target.id,
+            buildId: buildStamp?.build_id ?? '',
+            previousActorId: row.actor_id ?? '',
+          };
+          if (input && current.default_key_value_store_id) {
+            entry.inputKey = `INPUT-METAMORPH-${String(n)}`;
+            const { putKVRecord } = await import('../storage/s3.js');
+            await putKVRecord(
+              current.default_key_value_store_id,
+              entry.inputKey,
+              input.value,
+              input.contentType
+            );
+          }
+          const result = await client.query<RunRow>(
+            `
+            WITH updated AS (
+              UPDATE runs
+              SET actor_id = $3, build_id = $4, build_number = $5,
+                  metamorphs = COALESCE(metamorphs, '[]'::jsonb) || jsonb_build_array($6::jsonb),
+                  modified_at = NOW()
+              WHERE id = $1 AND user_id = $2 AND status = 'RUNNING'
+              RETURNING *
+            )
+            SELECT r.*, d.item_count AS default_dataset_item_count
+            FROM updated r
+            LEFT JOIN datasets d ON d.id = r.default_dataset_id
+          `,
+            [
+              runId,
+              userId,
+              target.id,
+              buildStamp?.build_id ?? null,
+              buildStamp?.build_number ?? null,
+              JSON.stringify(entry),
+            ]
+          );
+          updated = result.rows[0];
+          await client.query('COMMIT');
+        }
+      } catch (err) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // Ignore rollback errors if transaction was already aborted or connection closed
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+      if (!updated) {
+        reply.status(400);
+        return { error: notRunningError('metamorphed', notRunning ?? 'unknown') };
+      }
+
+      // Best-effort, like run:abort: the runner also reads the run when its
+      // container exits, so a lost notification only delays the metamorph
+      // until the old container ends by itself.
+      try {
+        await redis.publish('run:metamorph', runId);
+      } catch (err) {
+        fastify.log.warn(`Failed to publish run:metamorph for ${runId}: ${(err as Error).message}`);
+      }
+      return { data: formatRun(updated, publicUrls(request)) };
+    }
+  );
+
+  /**
+   * POST /v2/actor-runs/:runId/reboot - Restart a RUNNING run's container
+   * (Apify's `RunClient.reboot`, called by the SDK's `Actor.reboot()`). The
+   * run keeps its id, storages, actor, input key and timeout deadline;
+   * `stats.rebootCount` goes up by one and `run:reboot` tells the owning
+   * runner to stop the container and start it again. 404 unknown run, 400
+   * when it is not RUNNING.
+   */
+  fastify.post<{ Params: { runId: string } }>(
+    '/actor-runs/:runId/reboot',
+    async (request, reply) => {
+      const { runId } = request.params;
+      const userId = request.user!.id;
+      const result = await query<RunRow>(
+        `
+        WITH updated AS (
+          UPDATE runs
+          SET reboot_count = COALESCE(reboot_count, 0) + 1, modified_at = NOW()
+          WHERE id = $1 AND user_id = $2 AND status = 'RUNNING'
+          RETURNING *
+        )
+        SELECT r.*, d.item_count AS default_dataset_item_count
+        FROM updated r
+        LEFT JOIN datasets d ON d.id = r.default_dataset_id
+      `,
+        [runId, userId]
+      );
+      const updated = result.rows[0];
+      if (!updated) {
+        const existing = await loadRun(runId, userId);
+        if (!existing) {
+          reply.status(404);
+          return { error: { type: 'record-not-found', message: 'Run not found' } };
+        }
+        reply.status(400);
+        return { error: notRunningError('rebooted', existing.status) };
+      }
+      try {
+        await redis.publish('run:reboot', runId);
+      } catch (err) {
+        fastify.log.warn(`Failed to publish run:reboot for ${runId}: ${(err as Error).message}`);
+      }
+      return { data: formatRun(updated, publicUrls(request)) };
+    }
+  );
+
+  /**
    * POST /v2/actor-runs/:runId/resurrect - Resurrect failed run (user-scoped)
    */
   fastify.post<{ Params: { runId: string } }>(
@@ -915,9 +1117,10 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         // `:latest` image anyway (it never reads build_id), so copying a
         // pre-rebuild stamp would make the run row lie about what ran.
         // Same buildNumber as the builds API reports for this build.
-        const buildStamp = originRun.actor_id
-          ? await selectRunBuildStamp(originRun.actor_id, client)
-          : null;
+        // A metamorphed run reruns as the actor it was started as: the
+        // copied INPUT is that actor's input, not a metamorph target's.
+        const rerunActorId = originalActorId(originRun);
+        const buildStamp = rerunActorId ? await selectRunBuildStamp(rerunActorId, client) : null;
         const buildId = buildStamp?.build_id ?? null;
         const buildNumber = buildStamp?.build_number ?? null;
 
@@ -934,7 +1137,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         `,
           [
             newRunId,
-            originRun.actor_id,
+            rerunActorId,
             request.user!.id,
             datasetId,
             kvStoreId,
@@ -1314,10 +1517,10 @@ async function queueAbortedWebhooks(client: pg.PoolClient, run: RunRow): Promise
   const webhooks = await client.query<{ id: string }>(
     `SELECT id FROM webhooks
      WHERE is_enabled = true AND $1 = ANY(event_types)
-       AND (actor_id IS NULL OR actor_id = $2)
+       AND (actor_id IS NULL OR actor_id = $2 OR actor_id = ANY($5::text[]))
        AND (run_id IS NULL OR run_id = $3)
        AND user_id = $4`,
-    [eventType, run.actor_id, run.id, run.user_id]
+    [eventType, run.actor_id, run.id, run.user_id, previousActorIds(run)]
   );
   for (const webhook of webhooks.rows) {
     await client.query(
@@ -1326,6 +1529,35 @@ async function queueAbortedWebhooks(client: pg.PoolClient, run: RunRow): Promise
       [nanoid(), webhook.id, run.id, eventType]
     );
   }
+}
+
+/** The 400 error for a metamorph or reboot of a run that is not RUNNING. */
+function notRunningError(verb: 'metamorphed' | 'rebooted', status: string) {
+  return {
+    type: 'invalid-request',
+    message: `Only a RUNNING run can be ${verb} (this run is ${status})`,
+  };
+}
+
+/**
+ * The metamorph body as the record to store, or null when there is none.
+ * Bytes (`text/plain`, `application/octet-stream`) are stored as sent with
+ * the request's content type; anything the JSON parser produced is stored
+ * as JSON. An empty body (or the empty form body apify-client sends when
+ * input is undefined, which the global parser turns into `{}`) is no input.
+ */
+export function metamorphInputRecord(
+  contentType: string | undefined,
+  body: unknown
+): { value: Buffer | string; contentType: string } | null {
+  if (body === undefined || body === null) return null;
+  const mediaType = contentType?.split(';')[0]!.trim().toLowerCase();
+  if (mediaType === 'application/x-www-form-urlencoded') return null;
+  if (Buffer.isBuffer(body)) {
+    if (body.length === 0) return null;
+    return { value: body, contentType: contentType ?? 'application/octet-stream' };
+  }
+  return { value: JSON.stringify(body), contentType: 'application/json' };
 }
 
 /** Apify's build number format (from its OpenAPI spec). */
@@ -1427,7 +1659,21 @@ export function formatRun(row: RunRow, urls: PublicUrls) {
         computeUnits: 0,
       }),
       datasetItemCount: row.default_dataset_item_count ?? 0,
+      // Apify's reboot counter (POST /v2/actor-runs/:runId/reboot).
+      ...(row.reboot_count != null ? { rebootCount: row.reboot_count } : {}),
     },
+    // Apify's metamorph history, oldest first. inputKey is left out for a
+    // metamorph sent without input.
+    ...(row.metamorphs != null
+      ? {
+          metamorphs: row.metamorphs.map((m) => ({
+            createdAt: m.createdAt,
+            actorId: m.actorId,
+            buildId: m.buildId,
+            ...(m.inputKey ? { inputKey: m.inputKey } : {}),
+          })),
+        }
+      : {}),
     retryCount: row.retry_count,
     originRunId: row.origin_run_id,
     createdAt: row.created_at,

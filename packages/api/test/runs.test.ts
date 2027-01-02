@@ -504,7 +504,7 @@ describe('Actor Runs Routes', () => {
       // Owner predicate: a global (actor_id NULL) webhook belongs to its
       // creator only, so another tenant's never matches this run.
       expect(matchSql).toContain('AND user_id = $4');
-      expect(matchParams).toEqual(['ACTOR.RUN.ABORTED', 'actor-1', 'run-1', 'test-user-id']);
+      expect(matchParams).toEqual(['ACTOR.RUN.ABORTED', 'actor-1', 'run-1', 'test-user-id', []]);
 
       // One PENDING row per matching webhook, due now, for the runner's
       // retry processor to send.

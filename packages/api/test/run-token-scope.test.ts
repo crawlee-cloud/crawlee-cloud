@@ -100,6 +100,14 @@ describe('isRunTokenRouteAllowed', () => {
     expect(allowed('POST', '/v2/actor-runs/:runId/logs', { runId: 'other' })).toBe(false);
   });
 
+  it('allows metamorph and reboot of its own run only, and not during the abort grace', () => {
+    for (const url of ['/v2/actor-runs/:runId/metamorph', '/v2/actor-runs/:runId/reboot']) {
+      expect(allowed('POST', url, { runId: RUN })).toBe(true);
+      expect(allowed('POST', url, { runId: 'other' })).toBe(false);
+      expect(isRunTokenRouteAllowed('POST', url, { runId: RUN }, RUN, false)).toBe(false);
+    }
+  });
+
   it('lets POST /v2/webhooks through to the handler, which checks the run', () => {
     expect(allowed('POST', '/v2/webhooks', {})).toBe(true);
   });

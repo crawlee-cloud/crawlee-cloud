@@ -86,3 +86,18 @@ export const RunsHistogramQuerySchema = z.object({
 });
 
 export type RunsHistogramQuery = z.infer<typeof RunsHistogramQuerySchema>;
+
+/**
+ * Querystring for POST /v2/actor-runs/:runId/metamorph (Apify's
+ * `RunClient.metamorph` / the SDK's `Actor.metamorph()`). `targetActorId` is
+ * an actor ID, `name` or `username~name`, as for `/v2/acts/:actorId`.
+ * `build` is accepted for apify-client compatibility, like run start's: the
+ * runner always runs the target actor's current image. Non-strict: unknown
+ * params are dropped.
+ */
+export const MetamorphRunQuerySchema = z.object({
+  targetActorId: z.string().min(1).max(256),
+  build: z.string().optional(),
+});
+
+export type MetamorphRunQuery = z.infer<typeof MetamorphRunQuerySchema>;
