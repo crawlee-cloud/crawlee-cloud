@@ -12,7 +12,7 @@ export const schema = `
 -- Datasets
 CREATE TABLE IF NOT EXISTS datasets (
   id VARCHAR(21) PRIMARY KEY,
-  name TEXT UNIQUE,
+  name TEXT,
   user_id VARCHAR(21),
   created_at TIMESTAMPTZ DEFAULT NOW(),
   modified_at TIMESTAMPTZ DEFAULT NOW(),
@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS datasets (
 -- Key-Value Stores
 CREATE TABLE IF NOT EXISTS key_value_stores (
   id VARCHAR(21) PRIMARY KEY,
-  name TEXT UNIQUE,
+  name TEXT,
   user_id VARCHAR(21),
   created_at TIMESTAMPTZ DEFAULT NOW(),
   modified_at TIMESTAMPTZ DEFAULT NOW(),
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS key_value_stores (
 -- Request Queues (metadata only, requests in separate table)
 CREATE TABLE IF NOT EXISTS request_queues (
   id VARCHAR(21) PRIMARY KEY,
-  name TEXT UNIQUE,
+  name TEXT,
   user_id VARCHAR(21),
   created_at TIMESTAMPTZ DEFAULT NOW(),
   modified_at TIMESTAMPTZ DEFAULT NOW(),
@@ -509,6 +509,47 @@ CREATE TABLE IF NOT EXISTS run_tokens (
   expires_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_run_tokens_run ON run_tokens(run_id);
+
+-- Storage names are unique per owner, as on Apify (and as actor names
+-- already are: UNIQUE(user_id, name)). Schemas before this change declared
+-- \`name TEXT UNIQUE\` on the three storage tables, a GLOBAL uniqueness: a
+-- user opening a named storage that another user already had got an HTTP
+-- 500 whose message named the constraint, which told them the name existed.
+-- Drop every single-column unique constraint on name (looked up in the
+-- catalog, not by the default <table>_name_key spelling, so a renamed one
+-- goes too), then add UNIQUE(user_id, name) if missing. Both steps are
+-- idempotent. Existing rows always satisfy the new constraint: globally
+-- unique names are unique per owner. Rows with a NULL user_id (none are
+-- written by current code; every route filters on user_id, so they are
+-- unreachable) are left as they are: NULLs are distinct in a UNIQUE
+-- constraint, so they never conflict with anything. The composite index
+-- also serves the routes' (name, user_id) lookups that the old index on
+-- name served.
+DO $$
+DECLARE
+  t TEXT;
+  c RECORD;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['datasets', 'key_value_stores', 'request_queues'] LOOP
+    FOR c IN
+      SELECT con.conname
+        FROM pg_constraint con
+        JOIN pg_attribute att
+          ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1]
+       WHERE con.conrelid = t::regclass
+         AND con.contype = 'u'
+         AND array_length(con.conkey, 1) = 1
+         AND att.attname = 'name'
+    LOOP
+      EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', t, c.conname);
+    END LOOP;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint WHERE conrelid = t::regclass AND conname = t || '_user_id_name_key'
+    ) THEN
+      EXECUTE format('ALTER TABLE %I ADD CONSTRAINT %I UNIQUE (user_id, name)', t, t || '_user_id_name_key');
+    END IF;
+  END LOOP;
+END $$;
 
 -- image_repository_owners (actor image ownership) is created and backfilled
 -- by migrateImageOwnership() in src/lib/image-ownership.ts, after this

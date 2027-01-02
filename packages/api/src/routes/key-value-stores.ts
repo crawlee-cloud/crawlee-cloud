@@ -16,6 +16,7 @@ import {
 } from '../storage/s3.js';
 import { authenticate } from '../auth/middleware.js';
 import { publicUrls, consoleUrl, recordUrl, type PublicUrls } from '../lib/public-urls.js';
+import { getOrCreateNamedStorage, findOrAutoCreateStorage } from '../lib/storage-lookup.js';
 import { CreateKeyValueStoreSchema } from '@crawlee-cloud/contract';
 
 interface KVStoreRow {
@@ -83,19 +84,30 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
       const name = request.query.name || body.name;
 
       if (name) {
-        const existing = await query<KVStoreRow>(
-          'SELECT * FROM key_value_stores WHERE name = $1 AND user_id = $2',
-          [name, request.user!.id]
+        // Names are per owner: another user's store of this name is
+        // neither returned nor an obstacle.
+        const got = await getOrCreateNamedStorage<KVStoreRow>(
+          'key_value_stores',
+          name,
+          request.user!.id
         );
-        if (existing.rows[0]) {
-          return { data: formatStore(existing.rows[0], publicUrls(request)) };
+        if (!got) {
+          reply.status(409);
+          return {
+            error: {
+              type: 'record-conflict',
+              message: 'The store was modified concurrently, retry',
+            },
+          };
         }
+        if (got.created) reply.status(201);
+        return { data: formatStore(got.row, publicUrls(request)) };
       }
 
       const id = nanoid();
       const result = await query<KVStoreRow>(
         `INSERT INTO key_value_stores (id, name, user_id) VALUES ($1, $2, $3) RETURNING *`,
-        [id, name || null, request.user!.id]
+        [id, null, request.user!.id]
       );
 
       reply.status(201);
@@ -274,27 +286,15 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
       const contentType = request.headers['content-type'] ?? 'application/json';
 
       // Get or auto-create store (user-scoped)
-      let store = await query<KVStoreRow>(
-        'SELECT * FROM key_value_stores WHERE (id = $1 OR name = $2) AND user_id = $3',
-        [storeId, storeId, request.user!.id]
+      const store = await findOrAutoCreateStorage<KVStoreRow>(
+        'key_value_stores',
+        storeId,
+        request.user!.id
       );
 
-      if (!store.rows[0]) {
-        // Auto-create with user ownership
-        const id = storeId === 'default' ? nanoid() : storeId;
-        await query(
-          `INSERT INTO key_value_stores (id, name, user_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-          [id, storeId === 'default' ? null : storeId, request.user!.id]
-        );
-        store = await query<KVStoreRow>(
-          'SELECT * FROM key_value_stores WHERE id = $1 AND user_id = $2',
-          [id, request.user!.id]
-        );
-      }
-
-      if (!store.rows[0]) {
+      if (!store) {
         // The id exists globally but under another user: the INSERT
-        // no-ops on conflict and the user-scoped re-SELECT comes back
+        // no-ops on conflict and the user-scoped re-read comes back
         // empty. Pre-fix, the non-null assertion below turned this into
         // an unhandled TypeError (HTTP 500). A clean 404 matches the GET
         // route's posture and lets callers (e.g. the runner's failed-run
@@ -317,11 +317,9 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
         data = JSON.stringify(body);
       }
 
-      await putKVRecord(store.rows[0].id, key, data, contentType);
+      await putKVRecord(store.id, key, data, contentType);
 
-      await query('UPDATE key_value_stores SET modified_at = NOW() WHERE id = $1', [
-        store.rows[0].id,
-      ]);
+      await query('UPDATE key_value_stores SET modified_at = NOW() WHERE id = $1', [store.id]);
 
       reply.status(201);
       return {};
