@@ -11,15 +11,18 @@ export default defineConfig({
     globals: true,
     include: ['test/**/*.test.ts'],
     exclude: ['test/integration/**'],
-    // The cli package has no non-integration tests yet. Without this,
-    // a workspace-level `vitest run` exits 1 here ("no test files found")
-    // and fails CI. Once a unit test lands, this can come out.
-    passWithNoTests: true,
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
-      // No thresholds yet: there are no unit tests in this package. The
-      // first unit-test PR sets the initial floor.
+      // Enforced floors, ratcheted up as coverage improves (set just below
+      // the measured 73.6% lines / 73.6% statements / 81.7% functions /
+      // 69.0% branches, once login, init, dev and run got unit tests).
+      thresholds: {
+        lines: 73,
+        statements: 73,
+        functions: 81,
+        branches: 68,
+      },
     },
   },
 });
