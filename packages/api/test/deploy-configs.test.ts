@@ -11,7 +11,7 @@
  * to keep a test green.
  */
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -349,7 +349,7 @@ describe('PaaS blueprints (Railway, Render)', () => {
 
   const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
   const randomString = (length: number, alphabet = ALNUM) =>
-    [...randomBytes(length)].map((b) => alphabet[b % alphabet.length]).join('');
+    Array.from({ length }, () => alphabet[randomInt(alphabet.length)]).join('');
   // Render documents generateValue as a base64-encoded 256-bit value. The
   // alphabet of Railway's `generator: secret` is not pinned here, so it gets
   // the same worst case (+, / and =).
