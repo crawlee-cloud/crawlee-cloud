@@ -44,7 +44,7 @@ Each Actor container receives its own token as `APIFY_TOKEN`. The runner creates
 | `/v2/datasets/**`, `/v2/key-value-stores/**`, `/v2/request-queues/**`                                                                                                                                                                          | All storage operations, within the owner's storages       |
 | `GET /v2/actor-runs`, `GET /v2/actor-runs/{id}` (and its `log`, `logs`, `dataset/items`, `key-value-store/records/{key}`)                                                                                                                      | The owner's runs (for example child runs of `Actor.call`) |
 | `POST /v2/actor-runs/{id}/abort`                                                                                                                                                                                                               | The owner's runs                                          |
-| `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`                                                                                                                                                                                     | The token's own run only                                  |
+| `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`, `POST /v2/actor-runs/{id}/metamorph`, `POST /v2/actor-runs/{id}/reboot`                                                                                                            | The token's own run only                                  |
 | `GET /v2/acts/{id}`, `GET`/`POST /v2/acts/{id}/runs`, `POST /v2/acts/{id}/run-sync`, `GET /v2/acts/{id}/builds/default`, `GET /v2/acts/{id}/builds/{buildId}`, `GET /v2/actor-builds/{buildId}` (same under `/v2/actors`; not the builds list) | Read and start the owner's Actors                         |
 | `GET /v2/users/me`, `GET /v2/users/me/limits`                                                                                                                                                                                                  | The owner's profile without `email` (SDK proxy fallback)  |
 | `POST /v2/webhooks` with `condition.actorRunId` of the token's own run                                                                                                                                                                         | `Actor.addWebhook()`                                      |
@@ -231,20 +231,35 @@ Manage source versions and Docker image builds for an Actor.
 
 Monitor Actor executions.
 
-| Method | Endpoint                                            | Description                                           |
-| ------ | --------------------------------------------------- | ----------------------------------------------------- |
-| `GET`  | `/v2/actor-runs`                                    | List all runs                                         |
-| `GET`  | `/v2/actor-runs/{id}`                               | Get run status (`?waitForFinish=N` long-polls ≤ 55 s) |
-| `PUT`  | `/v2/actor-runs/{id}`                               | Update run status                                     |
-| `POST` | `/v2/actor-runs/{id}/abort`                         | Abort a run (a finished run is returned unchanged)    |
-| `POST` | `/v2/actor-runs/{id}/resurrect`                     | Resurrect a failed run                                |
-| `GET`  | `/v2/actor-runs/{id}/logs`                          | Get run logs                                          |
-| `POST` | `/v2/actor-runs/{id}/logs`                          | Append log entry                                      |
-| `GET`  | `/v2/actor-runs/{id}/logs/raw`                      | Download raw log text                                 |
-| `GET`  | `/v2/actor-runs/{id}/log`                           | Apify-compatible alias for `/logs/raw`                |
-| `POST` | `/v2/actor-runs/{id}/ingest-crawler-stats`          | Ingest the run's Crawlee statistics blob into `stats` |
-| `GET`  | `/v2/actor-runs/{id}/dataset/items`                 | Get run's dataset items                               |
-| `GET`  | `/v2/actor-runs/{id}/key-value-store/records/{key}` | Get run's KV store record                             |
+| Method | Endpoint                                            | Description                                                  |
+| ------ | --------------------------------------------------- | ------------------------------------------------------------ |
+| `GET`  | `/v2/actor-runs`                                    | List all runs                                                |
+| `GET`  | `/v2/actor-runs/{id}`                               | Get run status (`?waitForFinish=N` long-polls ≤ 55 s)        |
+| `PUT`  | `/v2/actor-runs/{id}`                               | Update run status                                            |
+| `POST` | `/v2/actor-runs/{id}/abort`                         | Abort a run (a finished run is returned unchanged)           |
+| `POST` | `/v2/actor-runs/{id}/resurrect`                     | Resurrect a failed run                                       |
+| `POST` | `/v2/actor-runs/{id}/metamorph`                     | Turn a `RUNNING` run into a run of another Actor (see below) |
+| `POST` | `/v2/actor-runs/{id}/reboot`                        | Restart a `RUNNING` run's container (see below)              |
+| `GET`  | `/v2/actor-runs/{id}/logs`                          | Get run logs                                                 |
+| `POST` | `/v2/actor-runs/{id}/logs`                          | Append log entry                                             |
+| `GET`  | `/v2/actor-runs/{id}/logs/raw`                      | Download raw log text                                        |
+| `GET`  | `/v2/actor-runs/{id}/log`                           | Apify-compatible alias for `/logs/raw`                       |
+| `POST` | `/v2/actor-runs/{id}/ingest-crawler-stats`          | Ingest the run's Crawlee statistics blob into `stats`        |
+| `GET`  | `/v2/actor-runs/{id}/dataset/items`                 | Get run's dataset items                                      |
+| `GET`  | `/v2/actor-runs/{id}/key-value-store/records/{key}` | Get run's KV store record                                    |
+
+#### Metamorph and reboot
+
+`POST /v2/actor-runs/{id}/metamorph?targetActorId=<actor>&build=<tag>` is what `RunClient.metamorph()` and the SDK's `Actor.metamorph()` call. The body is the new input, sent with its own content type. The run must be `RUNNING` (else `400`), and `targetActorId` (an ID, `name` or `username~name`) must be one of the run owner's Actors (else `404`). `build` is accepted and ignored, as on run start: the target's current image runs.
+
+- The input is stored in the run's default key-value store as `INPUT-METAMORPH-<n>` (`n` counts the run's metamorphs), byte for byte with its content type; the original `INPUT` stays. A request without a body stores nothing, and the next container keeps the input key the previous one had. A non-empty form-urlencoded body is a `415`.
+- The run's `actId`, `buildId` and `buildNumber` become the target's, and `metamorphs` gets an entry `{ createdAt, actorId, buildId, inputKey }` (`inputKey` left out without input; `buildId` is `""` for an Actor that was never pushed).
+- The runner that holds the run stops the container (SIGTERM, 3 s) and starts the target's image in the same run: same run ID, default storages, per-run token and memory, the rest of the original timeout, `APIFY_INPUT_KEY` set to the new key, and the target Actor's environment variables under the same reserved-variable rules as any run. The target's image is checked like any run's ([image ownership](./runner.md#actor-image-ownership)); a refused or unpullable image fails the run.
+- The old container's exit does not end the run: no status, exit code or webhook is written for it. Webhooks fire once, when the last container ends, and match the current Actor's webhooks as well as those of every Actor the run was before.
+
+`POST /v2/actor-runs/{id}/reboot` (`RunClient.reboot()`, `Actor.reboot()`) restarts the container of a `RUNNING` run the same way, with the same Actor and input key; `stats.rebootCount` counts the reboots. A run that is not `RUNNING` is a `400`.
+
+A run's own token may call both for its own run only. A rerun of a metamorphed run starts the Actor the run was started as, with its original `INPUT`.
 
 ### Platform extensions (not part of the Apify v2 surface)
 
@@ -272,12 +287,12 @@ These endpoints power the dashboard and are safe to use from custom tooling, but
 
 ### Run response shape (v1.0-committed)
 
-Every endpoint that returns a run (LIST, GET-by-id, PUT, abort, resurrect, rerun) emits the same shape. Notable fields:
+Every endpoint that returns a run (LIST, GET-by-id, PUT, abort, resurrect, metamorph, reboot, rerun) emits the same shape. Notable fields:
 
 | Field                      | Type           | Notes                                                                                                                                                                                                                                                                               |
 | -------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`                       | string         | Apify-style 21-char nanoid.                                                                                                                                                                                                                                                         |
-| `actId`                    | string         | Owning actor id.                                                                                                                                                                                                                                                                    |
+| `actId`                    | string         | Owning actor id; after a metamorph, the target actor.                                                                                                                                                                                                                               |
 | `status`                   | enum           | See "Run Status Values" above.                                                                                                                                                                                                                                                      |
 | `defaultDatasetId`         | string \| null | Dataset created at run start; null if the run failed before SDK init.                                                                                                                                                                                                               |
 | `defaultDatasetItemCount`  | number \| null | **Live count** from `datasets.item_count`, joined per-request. Null when there is no default dataset. Always present on the response — sourced via the centralized `RUN_SELECT_WITH_DATASET_COUNT` join in the API. Use this when integrating from the dashboard or custom tooling. |
@@ -287,6 +302,8 @@ Every endpoint that returns a run (LIST, GET-by-id, PUT, abort, resurrect, rerun
 | `options.memoryMbytes`     | number         | Effective memory limit for this run.                                                                                                                                                                                                                                                |
 | `stats`                    | object         | Crawlee SDK statistics ingested at run completion, plus the live dataset item count below for Apify-client compatibility.                                                                                                                                                           |
 | `stats.datasetItemCount`   | number         | Same value as `defaultDatasetItemCount`, defaulted to `0` when there is no dataset. Mirrors Apify's nested location so `apify-client` consumers reading `run.stats.datasetItemCount` work unchanged.                                                                                |
+| `metamorphs`               | array          | Metamorphs of the run, oldest first: `{ createdAt, actorId, buildId, inputKey? }` (Apify's shape). Empty for a run that never metamorphed.                                                                                                                                          |
+| `stats.rebootCount`        | number         | Reboots requested for the run.                                                                                                                                                                                                                                                      |
 | `exitCode`                 | number \| null | Process exit code from the runner; null while the run is still in flight.                                                                                                                                                                                                           |
 | `startedAt` / `finishedAt` | ISO string     | Wall-clock timestamps; `finishedAt` is null until terminal.                                                                                                                                                                                                                         |
 | `createdAt` / `modifiedAt` | ISO string     | Row lifecycle timestamps.                                                                                                                                                                                                                                                           |

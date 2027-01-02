@@ -13,6 +13,7 @@ import {
   buildActorEnv,
   mergeActorEnv,
   stopRun,
+  REPLACE_STOP_GRACE_SECS,
   writeLifecycleLog,
   clampMemoryToHost,
   cleanupDocker,
@@ -125,6 +126,24 @@ export interface RunJob {
     runTimeSecs?: number;
     computeUnits?: number;
   } | null;
+  /**
+   * Metamorph history and reboot counter (the API's migrate.ts). Optional:
+   * absent while the runner is ahead of the API's migration.
+   */
+  metamorphs?: StoredMetamorph[] | null;
+  reboot_count?: number | null;
+}
+
+/**
+ * A `runs.metamorphs` entry, as the API writes it. KEEP-IN-SYNC with
+ * packages/api/src/lib/metamorphs.ts (StoredMetamorph, previousActorIds).
+ */
+export interface StoredMetamorph {
+  createdAt: string;
+  actorId: string;
+  buildId: string;
+  inputKey?: string;
+  previousActorId: string;
 }
 
 interface ActorRow {
@@ -151,6 +170,14 @@ const activeRunIds = new Set<string>();
 // pull in progress). executeRun checks this after the pull, before
 // starting the container — stopRun alone can't cover that window.
 const abortedRunIds = new Set<string>();
+// Active runs whose container a metamorph or reboot asked to replace
+// (run:metamorph / run:reboot). Set before the container is stopped, so the
+// stop is read as a replacement; cleared by superviseRunContainers once it
+// has read the run's new state.
+const replaceRequestedRunIds = new Set<string>();
+// The state each active run's current (or starting) container was started
+// with; the replace handler compares the database with it.
+const containerStateByRunId = new Map<string, RunContainerState>();
 // Effective (host-clamped) container memory limit per active run, in MB.
 // Feeds the claim gate: the sum of these plus a new run's limit must fit
 // under hostTotalMemoryMb - memoryReserveMb, or the new run isn't claimed
@@ -203,17 +230,31 @@ export async function initJobQueue(): Promise<void> {
 
   // Subscribe to run notifications
   const subscriber = logClientErrors(new Redis(config.redisUrl), 'redis-subscriber');
-  await subscriber.subscribe('run:new', 'run:abort');
+  await subscriber.subscribe('run:new', 'run:abort', 'run:metamorph', 'run:reboot');
 
   const onAbort = createAbortHandler(
     () => activeRunIds,
     (id) => stopRun(id),
     (id) => abortedRunIds.add(id)
   );
+  const onReplace = createReplaceHandler(
+    () => activeRunIds,
+    async (id) => {
+      const current = containerStateByRunId.get(id);
+      const next = await readRunContainerState(pool, id);
+      return !current || !next || !sameContainerState(current, next);
+    },
+    (id) => stopRun(id, REPLACE_STOP_GRACE_SECS),
+    (id) => replaceRequestedRunIds.add(id)
+  );
 
   subscriber.on('message', (channel, message) => {
     if (channel === 'run:abort') {
       void onAbort(message);
+      return;
+    }
+    if (channel === 'run:metamorph' || channel === 'run:reboot') {
+      void onReplace(message);
       return;
     }
     console.log(`New run notification: ${message}`);
@@ -258,6 +299,222 @@ export function createAbortHandler(
     }
   };
 }
+
+/**
+ * Build the handler for `run:metamorph` / `run:reboot` (published by the
+ * API once the request is recorded on the run row). Same shape as the abort
+ * handler: only runs this runner owns, the mark recorded before the stop
+ * (the container may not exist yet: image pull in progress), and never a
+ * throw from the pub-sub handler. The mark is what makes the stopped
+ * container's exit a replacement rather than the run's end; the run's new
+ * state itself is read from the database (superviseRunContainers).
+ */
+export function createReplaceHandler(
+  getActiveIds: () => Set<string>,
+  /**
+   * Whether the run's state differs from what its current container was
+   * started with. False when the swap already happened: a container that
+   * ended by itself just as the request landed was replaced from the
+   * database read, and this late notification must not stop its successor.
+   */
+  needsReplace: (runId: string) => Promise<boolean>,
+  stop: (runId: string) => Promise<void>,
+  markReplaceRequested: (runId: string) => void
+): (runId: string) => Promise<void> {
+  return async (runId: string) => {
+    if (!getActiveIds().has(runId)) return;
+    try {
+      if (!(await needsReplace(runId))) return;
+    } catch {
+      // Can't tell: do as asked.
+    }
+    if (!getActiveIds().has(runId)) return;
+    markReplaceRequested(runId);
+    console.log(`Metamorph or reboot requested for run ${runId} — stopping container`);
+    try {
+      await stop(runId);
+    } catch (err) {
+      console.warn(
+        `Failed to stop container for run ${runId} (metamorph/reboot): ${(err as Error).message}`
+      );
+    }
+  };
+}
+
+/**
+ * What the run's next container runs: the run's current actor, the input
+ * key it reads, and the counters it was started with (a later change means
+ * a metamorph or reboot was requested).
+ */
+export interface RunContainerState {
+  status: string;
+  actorId: string;
+  /** `INPUT`, or the key of the latest metamorph that came with input. */
+  inputKey: string;
+  metamorphCount: number;
+  rebootCount: number;
+}
+
+/**
+ * Pure: the container state from a run row. A metamorph without input
+ * keeps the input key the previous container had (the latest one with
+ * input, else INPUT).
+ */
+export function containerStateFromRow(
+  row: Pick<RunJob, 'status' | 'actor_id' | 'metamorphs' | 'reboot_count'>
+): RunContainerState {
+  const metamorphs = Array.isArray(row.metamorphs) ? row.metamorphs : [];
+  let inputKey = 'INPUT';
+  for (const m of metamorphs) if (m.inputKey) inputKey = m.inputKey;
+  return {
+    status: row.status,
+    actorId: row.actor_id,
+    inputKey,
+    metamorphCount: metamorphs.length,
+    rebootCount: row.reboot_count ?? 0,
+  };
+}
+
+/** Whether two states mean the same container (no metamorph or reboot between them). */
+export function sameContainerState(a: RunContainerState, b: RunContainerState): boolean {
+  return a.metamorphCount === b.metamorphCount && a.rebootCount === b.rebootCount;
+}
+
+/** The run's current container state, or null if it can't be read. */
+export async function readRunContainerState(
+  db: Pick<pg.Pool, 'query'>,
+  runId: string
+): Promise<RunContainerState | null> {
+  try {
+    const result = await db.query<RunJob>(
+      'SELECT status, actor_id, metamorphs, reboot_count FROM runs WHERE id = $1',
+      [runId]
+    );
+    const row = result.rows[0];
+    return row ? containerStateFromRow(row) : null;
+  } catch (err) {
+    // Deploy skew (runner ahead of the API's migration: 42703) or a pg
+    // blip. Reading nothing means "no metamorph or reboot": the run ends
+    // with its container, as before.
+    console.warn(`[${runId}] Failed to read the run's container state: ${(err as Error).message}`);
+    return null;
+  }
+}
+
+/**
+ * Run a run's containers: the first one, then — while the run stays
+ * RUNNING — the next one each time a metamorph or reboot replaced it.
+ *
+ * After each container ends (or is not started), the replace mark is
+ * cleared and the run's state is read from the database. A changed
+ * metamorph or reboot counter starts the next container with the new
+ * state (metamorph: the target actor and its input key; reboot: the same
+ * actor again). Reading the database, not only the pub-sub mark, means a
+ * lost notification only delays the swap until the old container ends by
+ * itself, and a container stopped for a request that arrived before it
+ * started is started again with the latest state. Clearing the mark before
+ * the read means a request committed after the read marks the next
+ * container, which is then stopped (or not started) in turn.
+ *
+ * The run keeps one timeout deadline: the first container's start plus
+ * `timeoutSecs`. Each later container gets what is left; none is left →
+ * the run ends TIMED-OUT (exit 143) without starting it.
+ *
+ * Returns the combined result: first startedAt, the last container's exit,
+ * OOM flag and finish time, the highest peak memory.
+ */
+export async function superviseRunContainers(params: {
+  runId: string;
+  initial: RunContainerState;
+  timeoutSecs: number;
+  start: (
+    state: RunContainerState,
+    timeoutSecs: number,
+    isBeingReplaced: () => boolean
+  ) => Promise<RunResultLike>;
+  readState: () => Promise<RunContainerState | null>;
+  isAborted: () => boolean;
+  isReplaceRequested: () => boolean;
+  clearReplaceRequested: () => void;
+  log: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => Promise<void>;
+  now?: () => number;
+}): Promise<RunResultLike> {
+  const now = params.now ?? Date.now;
+  let state = params.initial;
+  let deadlineMs: number | null = null;
+  let firstStartedAt: Date | null = null;
+  let peakMemoryMb: number | null = null;
+
+  for (;;) {
+    const remainingSecs =
+      deadlineMs === null ? params.timeoutSecs : Math.floor((deadlineMs - now()) / 1000);
+    if (remainingSecs <= 0) {
+      await params.log('WARN', 'Run timed out before its next container could start');
+      const at = new Date(now());
+      return {
+        exitCode: 143,
+        startedAt: firstStartedAt ?? at,
+        finishedAt: at,
+        oomKilled: false,
+        peakMemoryMb,
+        containerStartedAt: null,
+        timedOut: true,
+      };
+    }
+
+    let result: RunResultLike;
+    try {
+      result = await params.start(state, remainingSecs, params.isReplaceRequested);
+    } catch (err) {
+      // A request that landed between create and start can remove the
+      // container under start(); that is a replacement, not a failure.
+      if (!params.isReplaceRequested() || params.isAborted()) throw err;
+      const at = new Date(now());
+      result = {
+        exitCode: 137,
+        startedAt: at,
+        finishedAt: at,
+        oomKilled: false,
+        peakMemoryMb: null,
+        containerStartedAt: null,
+        timedOut: false,
+      };
+    }
+    firstStartedAt ??= result.startedAt;
+    if (result.containerStartedAt && deadlineMs === null) {
+      deadlineMs = result.containerStartedAt.getTime() + params.timeoutSecs * 1000;
+    }
+    if (result.peakMemoryMb !== null && result.peakMemoryMb > (peakMemoryMb ?? -1)) {
+      peakMemoryMb = result.peakMemoryMb;
+    }
+    const combined: RunResultLike = { ...result, startedAt: firstStartedAt, peakMemoryMb };
+
+    // Abort and timeout end the run; so does a container whose own exit
+    // nobody asked for, unless the database says otherwise below.
+    if (params.isAborted() || result.timedOut) return combined;
+
+    params.clearReplaceRequested();
+    const next = await params.readState();
+    if (!next || next.status !== 'RUNNING') return combined;
+    const metamorphed = next.metamorphCount !== state.metamorphCount;
+    if (sameContainerState(next, state)) {
+      // Not started (a request's mark, but its change was already read):
+      // start it again with the current state.
+      if (result.containerStartedAt === null) continue;
+      return combined;
+    }
+    await params.log(
+      'INFO',
+      metamorphed
+        ? `Metamorph: starting Actor ${next.actorId} (input key ${next.inputKey})`
+        : 'Reboot: starting the container again'
+    );
+    state = next;
+  }
+}
+
+/** The slice of executeRun's result superviseRunContainers works with. */
+export type RunResultLike = Awaited<ReturnType<typeof executeRun>>;
 
 /**
  * Main processing loop.
@@ -473,6 +730,8 @@ export async function processNextRun(
       activeRuns--;
       activeRunIds.delete(run.id);
       abortedRunIds.delete(run.id);
+      replaceRequestedRunIds.delete(run.id);
+      containerStateByRunId.delete(run.id);
       activeRunMemoryMb.delete(run.id);
     });
   } catch (err) {
@@ -506,25 +765,8 @@ async function processRun(run: RunJob): Promise<void> {
   );
 
   try {
-    // Get actor details
-    const actorResult = await pool.query<ActorRow>('SELECT * FROM actors WHERE id = $1', [
-      run.actor_id,
-    ]);
-
-    if (!actorResult.rows[0]) {
-      throw new Error(`Actor not found: ${run.actor_id}`);
-    }
-
-    const actor = actorResult.rows[0];
-    const actorEnvVars = actor.default_run_options?.envVars ?? {};
-
-    // Resolve the image (actor config → registry → local convention) and
-    // re-check ownership for the run owner before anything is pulled —
-    // including the name-based fallbacks, which never pass through the
-    // API's check (two users' actors can share a name). See image-guard.ts.
-    const { image, imageDigest, imageId } = await resolveRunImage(actor, run.user_id, pool, config);
-
-    // Fetch runtime env vars from Redis (set by CLI -e flag)
+    // Fetch runtime env vars from Redis (set by CLI -e flag). They belong
+    // to the run, so every container of it (metamorph, reboot) gets them.
     const runtimeEnvVarsJson = await redis.get(`run:${run.id}:envVars`);
     const runtimeEnvVars = runtimeEnvVarsJson
       ? (JSON.parse(runtimeEnvVarsJson) as unknown as Record<string, string>)
@@ -538,67 +780,121 @@ async function processRun(run: RunJob): Promise<void> {
       runnerApiKey = await redis.get(RUNNER_API_KEY_REDIS_KEY);
     }
 
-    // Resolve proxy password (actor → user → platform). Log the source
-    // for triage but never the value. See proxy-resolver.ts and the
-    // design doc at docs/superpowers/specs/2026-06-01-apify-proxy-design.md.
-    const proxy = await resolveProxy(pool, run.actor_id, run.user_id);
-    // writeLifecycleLog (vs raw rpush): best-effort + sets the 24h TTL.
-    // This is the FIRST write of every run's log key — a raw rpush created
-    // the key with no TTL, leaving it immortal if the runner died before
-    // executeRun's first expire-setting write.
-    await writeLifecycleLog(
-      run.id,
-      proxy.source === 'none' ? 'WARN' : 'INFO',
-      proxy.source === 'none'
-        ? 'No proxy password configured (actor/user/platform). Actor inputs using useApifyProxy=true will fail at runtime.'
-        : `Proxy credentials: ${proxy.source}`
-    );
-
     // Per-run token: acts as the run's owner, only while the run is
-    // RUNNING. Fail closed — a mint failure (no owner, run_tokens table not
+    // RUNNING. Minted once, before the first container starts (after its
+    // actor and image checks), and shared by every container of the run.
+    // Fail closed — a mint failure (no owner, run_tokens table not
     // migrated yet) fails the run; there is no fallback to a shared key.
-    const runToken = await mintRunToken(pool, run);
+    let runToken: string | null = null;
 
-    const { env, blocked } = assembleContainerEnv({
-      run,
-      runToken,
-      memoryMb: effectiveMemoryMb,
-      proxy,
-      actorEnv: actorEnvVars,
-      runtimeEnv: runtimeEnvVars,
-    });
-    if (blocked.length > 0) {
+    // One container: the state's actor, image, proxy and env. Called again
+    // for each metamorph (the target actor) and reboot (the same actor).
+    const startContainer = async (
+      state: RunContainerState,
+      timeoutSecs: number,
+      isBeingReplaced: () => boolean
+    ): Promise<RunResultLike> => {
+      const actorResult = await pool.query<ActorRow>('SELECT * FROM actors WHERE id = $1', [
+        state.actorId,
+      ]);
+      if (!actorResult.rows[0]) {
+        throw new Error(`Actor not found: ${state.actorId}`);
+      }
+      const actor = actorResult.rows[0];
+      const actorEnvVars = actor.default_run_options?.envVars ?? {};
+
+      // Resolve the image (actor config → registry → local convention) and
+      // re-check ownership for the run owner before anything is pulled —
+      // including the name-based fallbacks, which never pass through the
+      // API's check (two users' actors can share a name). See
+      // image-guard.ts. A metamorph target goes through the same check; a
+      // refused image fails the run.
+      const { image, imageDigest, imageId } = await resolveRunImage(
+        actor,
+        run.user_id,
+        pool,
+        config
+      );
+
+      // Resolve proxy password (actor → user → platform). Log the source
+      // for triage but never the value. See proxy-resolver.ts and the
+      // design doc at docs/superpowers/specs/2026-06-01-apify-proxy-design.md.
+      const proxy = await resolveProxy(pool, state.actorId, run.user_id);
+      // writeLifecycleLog (vs raw rpush): best-effort + sets the 24h TTL.
+      // This is the FIRST write of every run's log key — a raw rpush created
+      // the key with no TTL, leaving it immortal if the runner died before
+      // executeRun's first expire-setting write.
       await writeLifecycleLog(
         run.id,
-        'WARN',
-        `Ignored environment variables reserved for the platform: ${blocked.sort().join(', ')}`
+        proxy.source === 'none' ? 'WARN' : 'INFO',
+        proxy.source === 'none'
+          ? 'No proxy password configured (actor/user/platform). Actor inputs using useApifyProxy=true will fail at runtime.'
+          : `Proxy credentials: ${proxy.source}`
       );
-    }
 
-    // Execute container. The token is revoked as soon as the container is
-    // gone, whatever the outcome; the API also refuses it once the run
-    // leaves RUNNING, which covers abort and Actor.fail() mid-run.
-    let result: Awaited<ReturnType<typeof executeRun>>;
-    try {
-      result = await executeRun({
+      runToken ??= await mintRunToken(pool, run);
+
+      const { env, blocked } = assembleContainerEnv({
+        // The container's actor and what is left of the run's timeout
+        // (APIFY_TIMEOUT_AT stays the run's deadline).
+        run: { ...run, actor_id: state.actorId, timeout_secs: timeoutSecs },
+        runToken,
+        memoryMb: effectiveMemoryMb,
+        proxy,
+        actorEnv: actorEnvVars,
+        runtimeEnv: runtimeEnvVars,
+        inputKey: state.inputKey,
+      });
+      if (blocked.length > 0) {
+        await writeLifecycleLog(
+          run.id,
+          'WARN',
+          `Ignored environment variables reserved for the platform: ${blocked.sort().join(', ')}`
+        );
+      }
+
+      containerStateByRunId.set(run.id, state);
+      return executeRun({
         runId: run.id,
-        actorId: run.actor_id,
+        actorId: state.actorId,
         image,
         imageDigest,
         imageId,
         env,
         memoryMb: effectiveMemoryMb,
-        timeoutSecs: run.timeout_secs,
+        timeoutSecs,
         // Checked after the image pull, before container start — an abort
         // arriving mid-pull has no container for stopRun to stop.
         isAborted: () => abortedRunIds.has(run.id),
+        isBeingReplaced,
+      });
+    };
+
+    // Execute the run's containers. The token is revoked as soon as the
+    // last container is gone, whatever the outcome; the API also refuses it
+    // once the run leaves RUNNING, which covers abort and Actor.fail()
+    // mid-run.
+    let result: RunResultLike;
+    try {
+      result = await superviseRunContainers({
+        runId: run.id,
+        initial: containerStateFromRow(run),
+        timeoutSecs: run.timeout_secs || config.defaultTimeoutSecs,
+        start: startContainer,
+        readState: () => readRunContainerState(pool, run.id),
+        isAborted: () => abortedRunIds.has(run.id),
+        isReplaceRequested: () => replaceRequestedRunIds.has(run.id),
+        clearReplaceRequested: () => replaceRequestedRunIds.delete(run.id),
+        log: (level, message) => writeLifecycleLog(run.id, level, message),
       });
     } finally {
-      await revokeRunTokens(pool, run.id).catch((err: unknown) => {
-        // Not fatal: the token is already unusable once the run is
-        // terminal, and expires_at bounds it regardless.
-        console.warn(`[${run.id}] Failed to revoke run token: ${(err as Error).message}`);
-      });
+      if (runToken !== null) {
+        await revokeRunTokens(pool, run.id).catch((err: unknown) => {
+          // Not fatal: the token is already unusable once the run is
+          // terminal, and expires_at bounds it regardless.
+          console.warn(`[${run.id}] Failed to revoke run token: ${(err as Error).message}`);
+        });
+      }
     }
 
     // Determine final status
@@ -775,6 +1071,8 @@ export function assembleContainerEnv(params: {
   proxy: Pick<ResolvedProxy, 'password' | 'hostname' | 'port'>;
   actorEnv: Record<string, string>;
   runtimeEnv: Record<string, string>;
+  /** APIFY_INPUT_KEY: `INPUT` unless a metamorph stored its own input. */
+  inputKey?: string;
 }): { env: Record<string, string>; blocked: string[] } {
   const { run, proxy } = params;
   const platformEnv = buildActorEnv({
@@ -794,6 +1092,7 @@ export function assembleContainerEnv(params: {
     proxyPassword: proxy.password,
     proxyHostname: proxy.hostname,
     proxyPort: proxy.port,
+    inputKey: params.inputKey,
   });
   return mergeActorEnv(platformEnv, params.actorEnv, params.runtimeEnv);
 }
@@ -992,6 +1291,17 @@ async function persistFailureLog(run: RunJob, status: string): Promise<void> {
 }
 
 /**
+ * The actors a metamorphed run ran before its current one (empty for a run
+ * that never metamorphed). Their actor-scoped webhooks still fire for it:
+ * the metamorph is transparent to whoever watches the actor they started.
+ * KEEP-IN-SYNC with packages/api/src/lib/metamorphs.ts.
+ */
+export function previousActorIds(run: Pick<RunJob, 'metamorphs'>): string[] {
+  const metamorphs = Array.isArray(run.metamorphs) ? run.metamorphs : [];
+  return [...new Set(metamorphs.map((m) => m.previousActorId).filter((id): id is string => !!id))];
+}
+
+/**
  * Trigger webhooks for run events.
  * Creates delivery records and attempts immediate delivery.
  */
@@ -1021,7 +1331,9 @@ export async function triggerWebhooks(
   // ACTOR.RUN.ABORTED deliveries itself with the same matching WHERE clause,
   // event-type spelling and delivery-row columns as below (but
   // next_retry_at = NOW(), since nothing sends them inline — the retry
-  // processor delivers them).
+  // processor delivers them). A metamorphed run also matches webhooks
+  // scoped to the actors it ran before ($5); a READY run has none, so the
+  // API side needs no such clause.
   const webhooks = await db.query<{
     id: string;
     request_url: string;
@@ -1031,10 +1343,10 @@ export async function triggerWebhooks(
   }>(
     `SELECT * FROM webhooks
      WHERE is_enabled = true AND $1 = ANY(event_types)
-       AND (actor_id IS NULL OR actor_id = $2)
+       AND (actor_id IS NULL OR actor_id = $2 OR actor_id = ANY($5::text[]))
        AND (run_id IS NULL OR run_id = $3)
        AND user_id = $4`,
-    [eventType, run.actor_id, runId, run.user_id]
+    [eventType, run.actor_id, runId, run.user_id, previousActorIds(run)]
   );
 
   if (webhooks.rows.length === 0) return;

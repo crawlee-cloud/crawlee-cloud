@@ -12,6 +12,7 @@ import type pg from 'pg';
 import { query, withAdvisoryLock, LOCK_IDS } from '../db/index.js';
 import { redis } from '../storage/redis.js';
 import { putKVRecord } from '../storage/s3.js';
+import { previousActorIds, type StoredMetamorph } from '../lib/metamorphs.js';
 import type { RunnerProvider, RunnerInfo, ScalerConfig } from './types.js';
 import { NoopProvider } from './providers/noop.js';
 import { DigitalOceanProvider } from './providers/digitalocean.js';
@@ -897,6 +898,7 @@ async function reapZombieRuns(client: pg.PoolClient, zombieIds: string[]): Promi
       actor_id: string;
       user_id: string | null;
       default_key_value_store_id: string | null;
+      metamorphs: StoredMetamorph[] | null;
     }>(
       `UPDATE runs
        SET status = 'TIMED-OUT',
@@ -904,7 +906,7 @@ async function reapZombieRuns(client: pg.PoolClient, zombieIds: string[]): Promi
            modified_at = NOW(),
            status_message = 'Runner lost before completion; reaped by scaler after timeout overrun'
        WHERE id = ANY($1) AND status = 'RUNNING'
-       RETURNING id, actor_id, user_id, default_key_value_store_id`,
+       RETURNING id, actor_id, user_id, default_key_value_store_id, metamorphs`,
       [zombieIds]
     );
 
@@ -969,17 +971,22 @@ async function reapZombieRuns(client: pg.PoolClient, zombieIds: string[]): Promi
  */
 export async function enqueueRunEventWebhooks(
   client: pg.PoolClient,
-  runs: { id: string; actor_id: string; user_id: string | null }[],
+  runs: {
+    id: string;
+    actor_id: string;
+    user_id: string | null;
+    metamorphs?: StoredMetamorph[] | null;
+  }[],
   eventType: 'ACTOR.RUN.TIMED_OUT' | 'ACTOR.RUN.FAILED'
 ): Promise<void> {
   for (const run of runs) {
     const webhooks = await client.query<{ id: string }>(
       `SELECT id FROM webhooks
      WHERE is_enabled = true AND $1 = ANY(event_types)
-       AND (actor_id IS NULL OR actor_id = $2)
+       AND (actor_id IS NULL OR actor_id = $2 OR actor_id = ANY($5::text[]))
        AND (run_id IS NULL OR run_id = $3)
        AND user_id = $4`,
-      [eventType, run.actor_id, run.id, run.user_id]
+      [eventType, run.actor_id, run.id, run.user_id, previousActorIds(run)]
     );
     for (const webhook of webhooks.rows) {
       await client.query(
@@ -1060,6 +1067,7 @@ async function failRunsOfDeadRunners(client: pg.PoolClient, runnerIds: string[])
       actor_id: string;
       user_id: string | null;
       default_key_value_store_id: string | null;
+      metamorphs: StoredMetamorph[] | null;
     }>(
       `UPDATE runs
        SET status = 'FAILED',
@@ -1067,7 +1075,7 @@ async function failRunsOfDeadRunners(client: pg.PoolClient, runnerIds: string[])
            modified_at = NOW(),
            status_message = 'Runner host died (heartbeat lost); run terminated when the scaler destroyed the host'
        WHERE runner_id = ANY($1) AND status = 'RUNNING'
-       RETURNING id, actor_id, user_id, default_key_value_store_id`,
+       RETURNING id, actor_id, user_id, default_key_value_store_id, metamorphs`,
       [runnerIds]
     );
     await enqueueRunEventWebhooks(client, updated.rows, 'ACTOR.RUN.FAILED');

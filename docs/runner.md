@@ -97,6 +97,16 @@ docker run \
 | Monitor | Stream logs, wait for exit         |
 | Cleanup | Remove container                   |
 
+### Metamorph and reboot
+
+A run can have more than one container. `POST /v2/actor-runs/{id}/metamorph` and `/reboot` ([API](./api.md#metamorph-and-reboot)) record the request on the run row (`runs.metamorphs`, `runs.reboot_count`) and publish `run:metamorph` / `run:reboot`, the way abort publishes `run:abort`. The runner that holds the run:
+
+1. marks the run and stops its container (SIGTERM, 3 s grace; an abort gets 10 s). A container still pulling its image, or created but not started, is not started;
+2. when the container is gone, reads the run row. If the run is still `RUNNING` and its metamorph or reboot count changed, it starts the next container: for a metamorph the run's new Actor (image resolved and ownership-checked like any run's, that Actor's environment variables merged under the same reserved-variable rules, proxy resolved for it) with `APIFY_INPUT_KEY` / `ACTOR_INPUT_KEY` set to `INPUT-METAMORPH-<n>` (or the previous key when the metamorph had no input); for a reboot the same Actor and input key again;
+3. keeps the run ID, default storages, per-run token, memory limit and runtime `envVars`. The timeout counts from the first container's start: each later container gets what is left (and `APIFY_TIMEOUT_AT` stays the run's deadline); with nothing left the run ends `TIMED-OUT`.
+
+A replaced container's exit is logged as `Container stopped for a metamorph or reboot` and is not the run's end: the status, exit code, stats ingest, failure log and webhooks are written once, after the last container. Because the runner reads the row on every container exit, a lost notification only delays the swap until the old container exits by itself. The runner ignores a notification its current container already reflects, so a late one can't stop the next container. An automatic retry of a metamorphed run starts the Actor it was started as, with the original `INPUT`.
+
 ---
 
 ## Actor Environment Variables

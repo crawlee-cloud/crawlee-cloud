@@ -88,6 +88,13 @@ export interface RunOptions {
    * anyway and run to natural exit or timeout, pinning the runner busy.
    */
   isAborted?: () => boolean;
+
+  /**
+   * True while a metamorph or reboot has asked for this container to be
+   * replaced (queue.ts). Its stop is then logged as a replacement, not as
+   * the run's end. Also checked with isAborted before the container starts.
+   */
+  isBeingReplaced?: () => boolean;
 }
 
 export interface RunResult {
@@ -109,6 +116,14 @@ export interface RunResult {
    * right-sizing.
    */
   peakMemoryMb: number | null;
+  /**
+   * When the container was started, or null when none was (abort, or a
+   * metamorph/reboot request, before start). The run's timeout deadline
+   * counts from the first container's start.
+   */
+  containerStartedAt: Date | null;
+  /** True when the runner stopped the container at its timeout (exit 143). */
+  timedOut: boolean;
 }
 
 const docker = new Docker({
@@ -465,15 +480,26 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   // for stopRun to stop. Bail before creating one — the run's status is
   // already terminal (ABORTED) in the DB; processRun's guarded UPDATE
   // no-ops and fires the ACTOR.RUN.ABORTED webhook from the re-read.
-  if (options.isAborted?.()) {
-    console.log(`[${runId}] Run aborted during image pull — not starting container`);
-    await writeLifecycleLog(runId, 'WARN', 'Run aborted before container start');
+  if (options.isAborted?.() || options.isBeingReplaced?.()) {
+    const replaced = !options.isAborted?.();
+    console.log(
+      `[${runId}] Run ${replaced ? 'replaced' : 'aborted'} during image pull — not starting container`
+    );
+    await writeLifecycleLog(
+      runId,
+      replaced ? 'INFO' : 'WARN',
+      replaced
+        ? 'Container not started: a metamorph or reboot replaced it'
+        : 'Run aborted before container start'
+    );
     return {
       exitCode: 137,
       startedAt,
       finishedAt: new Date(),
       oomKilled: false,
       peakMemoryMb: null,
+      containerStartedAt: null,
+      timedOut: false,
     };
   }
 
@@ -501,16 +527,27 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   // container must never start. Remove the created-but-unstarted container
   // and bail. (stopRun also lists with all:true for the same reason — the
   // two sides close the window from both ends.)
-  if (options.isAborted?.()) {
-    console.log(`[${runId}] Run aborted after container create — removing without start`);
+  if (options.isAborted?.() || options.isBeingReplaced?.()) {
+    const replaced = !options.isAborted?.();
+    console.log(
+      `[${runId}] Run ${replaced ? 'replaced' : 'aborted'} after container create — removing without start`
+    );
     await container.remove({ force: true }).catch(() => {});
-    await writeLifecycleLog(runId, 'WARN', 'Run aborted before container start');
+    await writeLifecycleLog(
+      runId,
+      replaced ? 'INFO' : 'WARN',
+      replaced
+        ? 'Container not started: a metamorph or reboot replaced it'
+        : 'Run aborted before container start'
+    );
     return {
       exitCode: 137,
       startedAt,
       finishedAt: new Date(),
       oomKilled: false,
       peakMemoryMb: null,
+      containerStartedAt: null,
+      timedOut: false,
     };
   }
 
@@ -519,6 +556,7 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
 
   // Start container
   await container.start();
+  const containerStartedAt = new Date();
   console.log(`[${runId}] Container started`);
 
   // Peak working-set sampling for per-actor right-sizing: memory_mbytes
@@ -585,12 +623,22 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
   // wedged stream must not delay terminalization.
   await flushLogs(2000);
 
-  // Log finish message
-  await writeLifecycleLog(
-    runId,
-    exitCode === 0 ? 'INFO' : 'ERROR',
-    `Container finished with exit code ${String(exitCode)}${oomKilled ? ' (OOM-killed)' : ''}`
-  );
+  // Log finish message. A container stopped for a metamorph or reboot is
+  // not the run's end: INFO, and worded so getLastErrorLogLine (queue.ts)
+  // never reports it as the cause of a later failure.
+  if (options.isBeingReplaced?.() && !waited.timedOut) {
+    await writeLifecycleLog(
+      runId,
+      'INFO',
+      `Container stopped for a metamorph or reboot (exit code ${String(exitCode)})`
+    );
+  } else {
+    await writeLifecycleLog(
+      runId,
+      exitCode === 0 ? 'INFO' : 'ERROR',
+      `Container finished with exit code ${String(exitCode)}${oomKilled ? ' (OOM-killed)' : ''}`
+    );
+  }
 
   // Remove container. Best-effort: between wait() and here the container
   // sits in 'exited' state, where the 30-minute cleanup sweep can remove
@@ -614,6 +662,8 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
     peakMemoryMb,
     finishedAt,
     oomKilled,
+    containerStartedAt,
+    timedOut: waited.timedOut,
   };
 }
 
@@ -932,6 +982,11 @@ export function buildActorEnv(options: {
   proxyPassword?: string | null;
   proxyHostname?: string | null;
   proxyPort?: number | null;
+  /**
+   * The default key-value store record the actor reads as its input:
+   * `INPUT`, or `INPUT-METAMORPH-<n>` after a metamorph with input.
+   */
+  inputKey?: string;
 }): Record<string, string> {
   const {
     runId,
@@ -944,6 +999,7 @@ export function buildActorEnv(options: {
     defaultRequestQueueId,
     memoryMbytes = config.defaultMemoryMb,
     timeoutSecs = config.defaultTimeoutSecs,
+    inputKey = 'INPUT',
   } = options;
 
   const timeoutAt = new Date(Date.now() + timeoutSecs * 1000).toISOString();
@@ -973,7 +1029,7 @@ export function buildActorEnv(options: {
     APIFY_TIMEOUT_AT: timeoutAt,
 
     // Input key
-    APIFY_INPUT_KEY: 'INPUT',
+    APIFY_INPUT_KEY: inputKey,
 
     // Container info
     APIFY_CONTAINER_PORT: '4321',
@@ -991,7 +1047,7 @@ export function buildActorEnv(options: {
     ACTOR_DEFAULT_DATASET_ID: defaultDatasetId,
     ACTOR_DEFAULT_KEY_VALUE_STORE_ID: defaultKeyValueStoreId,
     ACTOR_DEFAULT_REQUEST_QUEUE_ID: defaultRequestQueueId,
-    ACTOR_INPUT_KEY: 'INPUT',
+    ACTOR_INPUT_KEY: inputKey,
     ACTOR_MEMORY_MBYTES: String(memoryMbytes),
     ACTOR_TIMEOUT_AT: timeoutAt,
     ACTOR_WEB_SERVER_PORT: '4321',
@@ -1161,16 +1217,26 @@ export async function listRunningContainers(): Promise<Docker.ContainerInfo[]> {
 }
 
 /**
+ * SIGTERM grace when a metamorph or reboot replaces a container. The SDK's
+ * Actor.metamorph() / Actor.reboot() have finished (reboot persists state
+ * first) and only sleep until they are stopped, and Node as PID 1 ignores
+ * SIGTERM: the abort grace of 10 s would only delay the next container.
+ */
+export const REPLACE_STOP_GRACE_SECS = 3;
+
+/**
  * Stop a specific run's container.
  *
  * Lists with `all: true`: without it, a container that exists but is not
  * yet running (created, start() pending — the abort-vs-start race) is
  * invisible and the abort is silently lost. Running containers get a
- * graceful stop (SIGTERM, 10s); non-running ones are force-removed —
+ * graceful stop (SIGTERM, then SIGKILL after `graceSecs`: 10 for an abort,
+ * REPLACE_STOP_GRACE_SECS for a metamorph or reboot); non-running ones are
+ * force-removed —
  * stop() on a created container errors, and there is no process to let
  * exit gracefully anyway.
  */
-export async function stopRun(runId: string): Promise<void> {
+export async function stopRun(runId: string, graceSecs = 10): Promise<void> {
   const containers = await docker.listContainers({
     all: true,
     filters: {
@@ -1181,7 +1247,7 @@ export async function stopRun(runId: string): Promise<void> {
   for (const containerInfo of containers) {
     const container = docker.getContainer(containerInfo.Id);
     if (containerInfo.State === 'running') {
-      await container.stop({ t: 10 });
+      await container.stop({ t: graceSecs });
       console.log(`Stopped container ${containerInfo.Id} for run ${runId}`);
     } else {
       await container.remove({ force: true });

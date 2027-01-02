@@ -354,6 +354,20 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS runner_provider TEXT;
 -- reservation/overcommit packing policy starts from these actuals.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS peak_memory_mb INTEGER;
 
+-- Metamorph and reboot (POST /v2/actor-runs/:runId/metamorph | reboot).
+--   metamorphs   — one entry per metamorph, oldest first:
+--                  {createdAt, actorId, buildId, inputKey?, previousActorId}.
+--                  The API reports the first four as Apify's run.metamorphs;
+--                  previousActorId is the actor the run ran before (rerun
+--                  starts the first one, the runner matches actor-scoped
+--                  webhooks of every one).
+--   reboot_count — reboots requested (Apify's stats.rebootCount).
+-- The runner compares both with what the run's current container was
+-- started with when the container exits: a change means "start the next
+-- container" (packages/runner/src/queue.ts superviseRunContainers).
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS metamorphs JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS reboot_count INTEGER NOT NULL DEFAULT 0;
+
 -- Sibling-overlap lookup for GET /v2/actor-runs/:runId/cost:
 -- WHERE runner_id = $1 AND started_at < $end AND COALESCE(finished_at, NOW()) > $start
 CREATE INDEX IF NOT EXISTS idx_runs_runner_window

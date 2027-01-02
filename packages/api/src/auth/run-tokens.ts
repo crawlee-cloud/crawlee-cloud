@@ -121,12 +121,16 @@ const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
   add(['PUT', 'DELETE'], '/v2/request-queues/:queueId/requests/:requestId/lock');
 
   // Runs: read the owner's runs (Actor.call / waitForFinish on child
-  // runs), abort them, read their logs and outputs. Status updates and
-  // log writes only for the token's own run.
+  // runs), abort them, read their logs and outputs. Status updates, log
+  // writes, metamorph and reboot only for the token's own run.
   add(['GET'], '/v2/actor-runs');
   add(['GET'], '/v2/actor-runs/:runId');
   add(['PUT'], '/v2/actor-runs/:runId', 'own-run');
   add(['POST'], '/v2/actor-runs/:runId/abort');
+  // Actor.metamorph() / Actor.reboot(): the token's own run only. The
+  // token stays valid across the container swap (the run stays RUNNING).
+  add(['POST'], '/v2/actor-runs/:runId/metamorph', 'own-run');
+  add(['POST'], '/v2/actor-runs/:runId/reboot', 'own-run');
   add(['GET'], '/v2/actor-runs/:runId/log');
   add(['GET'], '/v2/actor-runs/:runId/logs');
   add(['GET'], '/v2/actor-runs/:runId/logs/raw');
