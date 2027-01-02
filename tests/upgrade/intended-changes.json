@@ -1,0 +1,28 @@
+{
+  "$comment": "Data changes the migration from the last release is meant to make. run.mjs fails on any other change, on any lost table, column or row, and on any entry that matches nothing. kind: table-added | column-added (existingRows: the value every pre-existing row must hold) | values-changed | rows-added | sequence-changed.",
+  "changes": [
+    {
+      "table": "runs",
+      "column": "origin",
+      "kind": "column-added",
+      "existingRows": null,
+      "reason": "Apify meta.origin; NULL for rows from before the migration, read as API",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "table": "run_tokens",
+      "kind": "table-added",
+      "reason": "per-run API tokens, minted by the runner when a run starts",
+      "changelog": "Security: Per-run tokens for Actor containers (behaviour change)",
+      "pr": "#157"
+    },
+    {
+      "table": "image_repository_owners",
+      "kind": "table-added",
+      "reason": "actor image ownership, backfilled from existing actors and successful builds",
+      "changelog": "Security: Actor image ownership (for non-admin users; no change for single-admin installs)",
+      "pr": "#157"
+    }
+  ]
+}

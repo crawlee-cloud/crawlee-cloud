@@ -24,6 +24,12 @@ npm run lint
 npm run build
 ```
 
+A change to the database migration or to an API response is checked against
+the last release by `npm run test:upgrade` (after `npm run build`; needs the
+services of `npm run docker:dev`). A meant difference goes in
+`tests/upgrade/intended-differences.json` or `intended-changes.json` with its
+reason; see [tests/upgrade/README.md](tests/upgrade/README.md).
+
 ## Project Structure
 
 ```

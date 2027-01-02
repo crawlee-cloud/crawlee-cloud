@@ -179,3 +179,77 @@ jobs:
       - name: API log
         if: always()
         run: tail -n 200 packages/contract-suite/.core-api.log || true
+
+  # Upgrade and compatibility check (tests/upgrade, #217): seeds a database
+  # with the last release's API, migrates it with this checkout (nothing may
+  # be lost, a second migration must change nothing), then serves both and
+  # fails on any response difference tests/upgrade/intended-differences.json
+  # does not list. Required: it is deterministic (both sides read clones of
+  # one database), and a failure is lost data or an undocumented API change,
+  # which must not reach a release. Needs the full history for the tags.
+  upgrade-compat:
+    name: Upgrade and compatibility
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: crawlee_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      minio:
+        image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+        ports:
+          - 9000:9000
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # `test` is the service's superuser: the check creates and clones databases.
+      UPGRADE_PG_URL: postgresql://test:test@localhost:5432/postgres
+      REDIS_URL: redis://localhost:6379
+      S3_ENDPOINT: http://localhost:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      # The runner image's client must not be older than the postgres:16 service.
+      - run: pg_dump --version
+      - run: npm run test:upgrade
+      - name: Upload the upgrade check's output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-compat
+          path: tests/upgrade/.out
+          retention-days: 14

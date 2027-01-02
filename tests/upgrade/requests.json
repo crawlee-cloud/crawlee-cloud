@@ -1,0 +1,397 @@
+{
+  "$comment": "Requests sent to both versions by run.mjs. {{name}} is replaced by the id seeded under that name (lib/seed.mjs). \"as\": admin (default, the admin's API key; API keys always act as role user), adminJwt (a login token, for admin-only routes), user2, none (no token) or invalid (a made-up key). Only requests that change nothing on success or fail validation: the two databases must stay comparable.",
+  "requests": [
+    {
+      "id": "users-me",
+      "path": "/v2/users/me"
+    },
+    {
+      "id": "users-me-jwt",
+      "path": "/v2/users/me",
+      "as": "adminJwt"
+    },
+    {
+      "id": "users-me-user2",
+      "path": "/v2/users/me",
+      "as": "user2"
+    },
+    {
+      "id": "users-me-limits",
+      "path": "/v2/users/me/limits"
+    },
+    {
+      "id": "auth-me",
+      "path": "/v2/auth/me"
+    },
+    {
+      "id": "auth-api-keys",
+      "path": "/v2/auth/api-keys"
+    },
+    {
+      "id": "acts-list",
+      "path": "/v2/acts"
+    },
+    {
+      "id": "acts-list-desc-limit",
+      "path": "/v2/acts?desc=1&limit=1&offset=1"
+    },
+    {
+      "id": "acts-list-user2",
+      "path": "/v2/acts",
+      "as": "user2"
+    },
+    {
+      "id": "acts-get",
+      "path": "/v2/acts/{{actorId}}"
+    },
+    {
+      "id": "acts-get-by-name",
+      "path": "/v2/acts/upgrade-admin~upg-scraper"
+    },
+    {
+      "id": "acts-get-bare",
+      "path": "/v2/acts/{{bareActorId}}"
+    },
+    {
+      "id": "acts-versions",
+      "path": "/v2/acts/{{actorId}}/versions"
+    },
+    {
+      "id": "acts-versions-bare",
+      "path": "/v2/acts/{{bareActorId}}/versions"
+    },
+    {
+      "id": "acts-version-get",
+      "path": "/v2/acts/{{bareActorId}}/versions/{{versionId}}"
+    },
+    {
+      "id": "acts-builds",
+      "path": "/v2/acts/{{actorId}}/builds"
+    },
+    {
+      "id": "acts-builds-bare",
+      "path": "/v2/acts/{{bareActorId}}/builds"
+    },
+    {
+      "id": "acts-build-get",
+      "path": "/v2/acts/{{actorId}}/builds/{{buildId}}"
+    },
+    {
+      "id": "acts-build-default",
+      "path": "/v2/acts/{{actorId}}/builds/default"
+    },
+    {
+      "id": "actor-builds-get",
+      "path": "/v2/actor-builds/{{buildId}}"
+    },
+    {
+      "id": "actor-builds-running",
+      "path": "/v2/actor-builds/{{runningBuildId}}"
+    },
+    {
+      "id": "acts-runs",
+      "path": "/v2/acts/{{actorId}}/runs"
+    },
+    {
+      "id": "acts-runs-status",
+      "path": "/v2/acts/{{actorId}}/runs?status=FAILED"
+    },
+    {
+      "id": "runs-list",
+      "path": "/v2/actor-runs"
+    },
+    {
+      "id": "runs-list-desc-page",
+      "path": "/v2/actor-runs?desc=1&limit=2&offset=1"
+    },
+    {
+      "id": "runs-list-status",
+      "path": "/v2/actor-runs?status=SUCCEEDED"
+    },
+    {
+      "id": "runs-list-user2",
+      "path": "/v2/actor-runs",
+      "as": "user2"
+    },
+    {
+      "id": "run-get-succeeded",
+      "path": "/v2/actor-runs/{{runs.SUCCEEDED}}"
+    },
+    {
+      "id": "run-get-failed",
+      "path": "/v2/actor-runs/{{runs.FAILED}}"
+    },
+    {
+      "id": "run-get-aborted",
+      "path": "/v2/actor-runs/{{runs.ABORTED}}"
+    },
+    {
+      "id": "run-get-timed-out",
+      "path": "/v2/actor-runs/{{runs.TIMED-OUT}}"
+    },
+    {
+      "id": "run-get-running",
+      "path": "/v2/actor-runs/{{runs.RUNNING}}"
+    },
+    {
+      "id": "run-get-ready",
+      "path": "/v2/actor-runs/{{runs.READY}}"
+    },
+    {
+      "id": "run-cost",
+      "path": "/v2/actor-runs/{{runId}}/cost"
+    },
+    {
+      "id": "runs-costs",
+      "path": "/v2/actor-runs/costs"
+    },
+    {
+      "id": "runs-stats",
+      "path": "/v2/actor-runs/stats"
+    },
+    {
+      "id": "run-dataset-items",
+      "path": "/v2/actor-runs/{{runId}}/dataset/items"
+    },
+    {
+      "id": "run-kv-output",
+      "path": "/v2/actor-runs/{{runId}}/key-value-store/records/OUTPUT"
+    },
+    {
+      "id": "run-log",
+      "path": "/v2/actor-runs/{{runId}}/log"
+    },
+    {
+      "id": "run-logs",
+      "path": "/v2/actor-runs/{{runId}}/logs"
+    },
+    {
+      "id": "run-logs-raw",
+      "path": "/v2/actor-runs/{{runId}}/logs/raw"
+    },
+    {
+      "id": "datasets-list",
+      "path": "/v2/datasets"
+    },
+    {
+      "id": "datasets-list-unnamed",
+      "path": "/v2/datasets?unnamed=1"
+    },
+    {
+      "id": "dataset-get",
+      "path": "/v2/datasets/{{datasetId}}"
+    },
+    {
+      "id": "dataset-get-by-name",
+      "path": "/v2/datasets/upg-products"
+    },
+    {
+      "id": "dataset-items",
+      "path": "/v2/datasets/{{datasetId}}/items"
+    },
+    {
+      "id": "dataset-items-page",
+      "path": "/v2/datasets/{{datasetId}}/items?offset=3&limit=5&fields=sku,nested&desc=1"
+    },
+    {
+      "id": "dataset-items-omit",
+      "path": "/v2/datasets/{{datasetId}}/items?omit=unicode,tags&limit=3"
+    },
+    {
+      "id": "dataset-items-csv",
+      "path": "/v2/datasets/{{datasetId}}/items?format=csv&fields=sku,name&limit=4"
+    },
+    {
+      "id": "dataset-items-clean",
+      "path": "/v2/datasets/{{runDatasetId}}/items?clean=1"
+    },
+    {
+      "id": "kvs-list",
+      "path": "/v2/key-value-stores"
+    },
+    {
+      "id": "kvs-get",
+      "path": "/v2/key-value-stores/{{storeId}}"
+    },
+    {
+      "id": "kvs-get-by-name",
+      "path": "/v2/key-value-stores/upg-store"
+    },
+    {
+      "id": "kvs-keys",
+      "path": "/v2/key-value-stores/{{storeId}}/keys"
+    },
+    {
+      "id": "kvs-keys-page",
+      "path": "/v2/key-value-stores/{{storeId}}/keys?limit=1&exclusiveStartKey=config"
+    },
+    {
+      "id": "kvs-record-json",
+      "path": "/v2/key-value-stores/{{storeId}}/records/config"
+    },
+    {
+      "id": "kvs-record-text",
+      "path": "/v2/key-value-stores/{{storeId}}/records/notes.txt"
+    },
+    {
+      "id": "kvs-record-binary",
+      "path": "/v2/key-value-stores/{{storeId}}/records/image.bin"
+    },
+    {
+      "id": "kvs-record-missing",
+      "path": "/v2/key-value-stores/{{storeId}}/records/nope"
+    },
+    {
+      "id": "rqs-list",
+      "path": "/v2/request-queues"
+    },
+    {
+      "id": "rq-get",
+      "path": "/v2/request-queues/{{queueId}}"
+    },
+    {
+      "id": "rq-get-by-name",
+      "path": "/v2/request-queues/upg-queue"
+    },
+    {
+      "id": "rq-head",
+      "path": "/v2/request-queues/{{queueId}}/head?limit=10"
+    },
+    {
+      "id": "rq-request-locked",
+      "path": "/v2/request-queues/{{queueId}}/requests/{{lockedRequestId}}"
+    },
+    {
+      "id": "rq-request-handled",
+      "path": "/v2/request-queues/{{queueId}}/requests/{{handledRequestId}}"
+    },
+    {
+      "id": "rq-request-pending",
+      "path": "/v2/request-queues/{{queueId}}/requests/{{requestId}}"
+    },
+    {
+      "id": "webhooks-list",
+      "path": "/v2/webhooks"
+    },
+    {
+      "id": "webhook-get",
+      "path": "/v2/webhooks/{{webhookId}}"
+    },
+    {
+      "id": "webhook-get-global",
+      "path": "/v2/webhooks/{{globalWebhookId}}"
+    },
+    {
+      "id": "webhook-deliveries",
+      "path": "/v2/webhooks/{{webhookId}}/deliveries"
+    },
+    {
+      "id": "schedules-list",
+      "path": "/v2/schedules"
+    },
+    {
+      "id": "schedule-get",
+      "path": "/v2/schedules/{{scheduleId}}"
+    },
+    {
+      "id": "store",
+      "path": "/v2/store"
+    },
+    {
+      "id": "system-info",
+      "path": "/v2/system/info"
+    },
+    {
+      "id": "system-info-jwt",
+      "path": "/v2/system/info",
+      "as": "adminJwt"
+    },
+    {
+      "id": "system-retention",
+      "path": "/v2/system/retention/status",
+      "as": "adminJwt"
+    },
+    {
+      "id": "scaler-status",
+      "path": "/v2/scaler/status",
+      "as": "adminJwt"
+    },
+    {
+      "id": "health-live",
+      "path": "/health/live"
+    },
+    {
+      "id": "err-actor-missing",
+      "path": "/v2/acts/doesNotExist12345678"
+    },
+    {
+      "id": "err-run-missing",
+      "path": "/v2/actor-runs/doesNotExist12345678"
+    },
+    {
+      "id": "err-dataset-missing",
+      "path": "/v2/datasets/doesNotExist12345678"
+    },
+    {
+      "id": "err-kvs-missing",
+      "path": "/v2/key-value-stores/doesNotExist12345678"
+    },
+    {
+      "id": "err-rq-missing",
+      "path": "/v2/request-queues/doesNotExist12345678"
+    },
+    {
+      "id": "err-user2-actor",
+      "path": "/v2/acts/{{actorId}}",
+      "as": "user2"
+    },
+    {
+      "id": "err-user2-run",
+      "path": "/v2/actor-runs/{{runId}}",
+      "as": "user2"
+    },
+    {
+      "id": "err-user2-webhook",
+      "path": "/v2/webhooks/{{webhookId}}",
+      "as": "user2"
+    },
+    {
+      "id": "err-admin-reads-user2-actor",
+      "path": "/v2/acts/{{user2ActorId}}"
+    },
+    {
+      "id": "err-user2-system-info",
+      "path": "/v2/system/info",
+      "as": "user2"
+    },
+    {
+      "id": "err-no-token",
+      "path": "/v2/acts",
+      "as": "none"
+    },
+    {
+      "id": "err-invalid-token",
+      "path": "/v2/acts",
+      "as": "invalid"
+    },
+    {
+      "id": "err-create-actor-invalid",
+      "path": "/v2/acts",
+      "method": "POST",
+      "body": {}
+    },
+    {
+      "id": "err-bad-limit",
+      "path": "/v2/actor-runs?limit=abc"
+    },
+    {
+      "id": "err-unknown-route",
+      "path": "/v2/no-such-route"
+    },
+    {
+      "id": "err-user2-scaler-status",
+      "path": "/v2/scaler/status",
+      "as": "user2"
+    }
+  ]
+}
