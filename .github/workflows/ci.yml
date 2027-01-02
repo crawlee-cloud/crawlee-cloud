@@ -179,3 +179,87 @@ jobs:
       - name: API log
         if: always()
         run: tail -n 200 packages/contract-suite/.core-api.log || true
+
+  # Browser test of the dashboard (tests/dashboard-e2e): the built API plus two
+  # production dashboard builds, one at / and one under /dashboard behind a
+  # path-stripping proxy (as DigitalOcean serves it). Logs in, opens every
+  # page, starts a run, and fails on console errors, page errors and failed or
+  # 4xx/5xx requests. Allowed to fail while it is new: it is the first job that
+  # downloads a browser and waits on network idle, so give it a few weeks of
+  # green runs on main before making it required. No runner: the run it starts
+  # stays READY.
+  dashboard-e2e:
+    name: Dashboard browser test (allowed to fail)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: crawlee_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      minio:
+        image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+        ports:
+          - 9000:9000
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+          MINIO_DEFAULT_BUCKETS: crawlee-test
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://test:test@localhost:5432/crawlee_test
+      REDIS_URL: redis://localhost:6379
+      S3_ENDPOINT: http://localhost:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_BUCKET: crawlee-test
+      S3_REGION: us-east-1
+      S3_FORCE_PATH_STYLE: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/dashboard-e2e/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm --prefix tests/dashboard-e2e ci
+      - name: Install Chromium
+        run: npx --prefix tests/dashboard-e2e playwright install --with-deps chromium
+      - name: Run the dashboard browser test
+        run: npm --prefix tests/dashboard-e2e test
+      - name: Upload logs and screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-e2e
+          path: |
+            tests/dashboard-e2e/.out/*.log
+            tests/dashboard-e2e/.out/*.png
+          if-no-files-found: ignore
