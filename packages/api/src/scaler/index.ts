@@ -896,6 +896,7 @@ async function reapZombieRuns(client: pg.PoolClient, zombieIds: string[]): Promi
       id: string;
       actor_id: string;
       user_id: string | null;
+      actor_task_id: string | null;
       default_key_value_store_id: string | null;
     }>(
       `UPDATE runs
@@ -904,7 +905,7 @@ async function reapZombieRuns(client: pg.PoolClient, zombieIds: string[]): Promi
            modified_at = NOW(),
            status_message = 'Runner lost before completion; reaped by scaler after timeout overrun'
        WHERE id = ANY($1) AND status = 'RUNNING'
-       RETURNING id, actor_id, user_id, default_key_value_store_id`,
+       RETURNING id, actor_id, user_id, actor_task_id, default_key_value_store_id`,
       [zombieIds]
     );
 
@@ -969,7 +970,7 @@ async function reapZombieRuns(client: pg.PoolClient, zombieIds: string[]): Promi
  */
 export async function enqueueRunEventWebhooks(
   client: pg.PoolClient,
-  runs: { id: string; actor_id: string; user_id: string | null }[],
+  runs: { id: string; actor_id: string; user_id: string | null; actor_task_id: string | null }[],
   eventType: 'ACTOR.RUN.TIMED_OUT' | 'ACTOR.RUN.FAILED'
 ): Promise<void> {
   for (const run of runs) {
@@ -978,8 +979,9 @@ export async function enqueueRunEventWebhooks(
      WHERE is_enabled = true AND $1 = ANY(event_types)
        AND (actor_id IS NULL OR actor_id = $2)
        AND (run_id IS NULL OR run_id = $3)
-       AND user_id = $4`,
-      [eventType, run.actor_id, run.id, run.user_id]
+       AND user_id = $4
+       AND (actor_task_id IS NULL OR actor_task_id = $5)`,
+      [eventType, run.actor_id, run.id, run.user_id, run.actor_task_id]
     );
     for (const webhook of webhooks.rows) {
       await client.query(
@@ -1059,6 +1061,7 @@ async function failRunsOfDeadRunners(client: pg.PoolClient, runnerIds: string[])
       id: string;
       actor_id: string;
       user_id: string | null;
+      actor_task_id: string | null;
       default_key_value_store_id: string | null;
     }>(
       `UPDATE runs
@@ -1067,7 +1070,7 @@ async function failRunsOfDeadRunners(client: pg.PoolClient, runnerIds: string[])
            modified_at = NOW(),
            status_message = 'Runner host died (heartbeat lost); run terminated when the scaler destroyed the host'
        WHERE runner_id = ANY($1) AND status = 'RUNNING'
-       RETURNING id, actor_id, user_id, default_key_value_store_id`,
+       RETURNING id, actor_id, user_id, actor_task_id, default_key_value_store_id`,
       [runnerIds]
     );
     await enqueueRunEventWebhooks(client, updated.rows, 'ACTOR.RUN.FAILED');

@@ -110,6 +110,8 @@ export interface RunJob {
   retry_count: number;
   origin_run_id: string | null;
   run_after: Date | null;
+  /** The actor task the run was started from (#148); NULL for a direct run. */
+  actor_task_id?: string | null;
   // Optional: present on rows fetched after a run has progressed.
   // attemptWebhookDelivery uses these to build the Apify-compatible
   // resource block — null means "not yet" (e.g. run still RUNNING).
@@ -1013,8 +1015,11 @@ export async function triggerWebhooks(
   if (!run) return;
 
   // Get applicable webhooks: the run owner's own, global OR scoped to this
-  // actor. The owner predicate matters: a webhook with actor_id NULL is
-  // global only for the user who created it, never for every tenant.
+  // actor, and — for a run started from an actor task (#148) — the ones
+  // scoped to that task. A task-scoped webhook never matches a run started
+  // from the actor directly (actor_task_id = NULL is never true). The owner
+  // predicate matters: a webhook with actor_id NULL is global only for the
+  // user who created it, never for every tenant.
   //
   // KEEP IN SYNC with packages/api/src/routes/runs.ts → queueAbortedWebhooks:
   // aborting a READY run never reaches a runner, so the API queues those
@@ -1033,8 +1038,9 @@ export async function triggerWebhooks(
      WHERE is_enabled = true AND $1 = ANY(event_types)
        AND (actor_id IS NULL OR actor_id = $2)
        AND (run_id IS NULL OR run_id = $3)
-       AND user_id = $4`,
-    [eventType, run.actor_id, runId, run.user_id]
+       AND user_id = $4
+       AND (actor_task_id IS NULL OR actor_task_id = $5)`,
+    [eventType, run.actor_id, runId, run.user_id, run.actor_task_id ?? null]
   );
 
   if (webhooks.rows.length === 0) return;
@@ -1138,10 +1144,12 @@ export async function maybeRetryRun(
         );
         await client.query(
           `INSERT INTO runs (id, actor_id, user_id, status, default_dataset_id, default_key_value_store_id,
-            default_request_queue_id, timeout_secs, memory_mbytes, retry_count, origin_run_id, run_after)
+            default_request_queue_id, timeout_secs, memory_mbytes, retry_count, origin_run_id, run_after,
+            actor_task_id)
            VALUES ($1, $2, (SELECT user_id FROM runs WHERE id = $3), 'READY',
             $4, $5, $6, $7, $8, $9, $10,
-            NOW() + INTERVAL '1 second' * $11)`,
+            NOW() + INTERVAL '1 second' * $11,
+            (SELECT actor_task_id FROM runs WHERE id = $3))`,
           [
             newRunId,
             run.actor_id,
@@ -1219,10 +1227,16 @@ export async function attemptWebhookDelivery(
       userId: run.user_id,
       createdAt: new Date().toISOString(),
       eventType,
-      eventData: { actorId: run.actor_id, actorRunId: run.id },
+      // actorTaskId only for a run started from a task, as on Apify.
+      eventData: {
+        actorId: run.actor_id,
+        actorRunId: run.id,
+        ...(run.actor_task_id ? { actorTaskId: run.actor_task_id } : {}),
+      },
       resource: {
         id: run.id,
         actId: run.actor_id,
+        ...(run.actor_task_id ? { actorTaskId: run.actor_task_id } : {}),
         userId: run.user_id,
         usageTotalUsd: 0, // Apify-shape parity; Crawlee Cloud has no usage tracking yet
         status: run.status,

@@ -11,16 +11,16 @@
  */
 
 import { CronExpressionParser } from 'cron-parser';
-import { nanoid } from 'nanoid';
 import { query, withAdvisoryLock, LOCK_IDS } from './db/index.js';
-import { redis } from './storage/redis.js';
 import { config } from './config.js';
-import { selectRunBuildStamp } from './lib/builds.js';
+import { createRun } from './lib/start-run.js';
 
 interface ScheduleRow {
   id: string;
   user_id: string;
   actor_id: string;
+  /** A RUN_ACTOR_TASK schedule's task (actor_id is then its actor). */
+  actor_task_id: string | null;
   cron_expression: string;
   timezone: string;
   input: unknown;
@@ -62,7 +62,7 @@ export function stopScheduler(): void {
 export async function runSchedulerTick(): Promise<void> {
   const r = await withAdvisoryLock(LOCK_IDS.scheduler, async (client) => {
     const due = await client.query<ScheduleRow>(
-      `SELECT id, user_id, actor_id, cron_expression, timezone, input,
+      `SELECT id, user_id, actor_id, actor_task_id, cron_expression, timezone, input,
               last_run_at, next_run_at
          FROM schedules
         WHERE is_enabled = true
@@ -105,22 +105,34 @@ export async function runSchedulerTick(): Promise<void> {
 
 async function triggerScheduledRun(schedule: ScheduleRow): Promise<void> {
   try {
-    const runId = nanoid();
-    const datasetId = nanoid();
-    const kvStoreId = nanoid();
-    const requestQueueId = nanoid();
+    // A task schedule runs with the task's saved input (the schedule's own
+    // input keys on top) and the task's options, as POST
+    // /actor-tasks/:id/runs does. If the task was deleted between the
+    // schedule firing and this read (its schedules go with it), skip.
+    let task: { input: unknown; options: TaskRunOptions | null } | null = null;
+    if (schedule.actor_task_id) {
+      const taskRow = await query<{ input: unknown; options: TaskRunOptions | null }>(
+        'SELECT input, options FROM actor_tasks WHERE id = $1',
+        [schedule.actor_task_id]
+      );
+      task = taskRow.rows[0] ?? null;
+      if (!task) {
+        console.error(
+          `Schedule ${schedule.id} references missing task ${schedule.actor_task_id}; skipping`
+        );
+        return;
+      }
+    }
 
     // Look up the actor's default_run_options so scheduled runs honor the
     // operator-configured timeout/memory instead of falling back to the
-    // DB's column defaults (3600 / 1024). Previously the INSERT omitted
-    // these columns entirely, so scheduled runs were always killed at
-    // 3600s regardless of the actor's configured timeoutSecs.
+    // DB's column defaults (3600 / 1024).
     //
     // If the actor was deleted between the schedule firing and this read,
     // bail before creating storage rows + an S3 write that would orphan
     // when the downstream `runs` INSERT fails its actor_id FK check.
     const actorRow = await query<{
-      default_run_options: { timeoutSecs?: number; memoryMbytes?: number } | null;
+      default_run_options: TaskRunOptions | null;
     }>('SELECT default_run_options FROM actors WHERE id = $1', [schedule.actor_id]);
     if (!actorRow.rows[0]) {
       console.error(
@@ -129,51 +141,42 @@ async function triggerScheduledRun(schedule: ScheduleRow): Promise<void> {
       return;
     }
     const actorDefaults = actorRow.rows[0].default_run_options ?? null;
-    const timeoutSecs = actorDefaults?.timeoutSecs ?? 3600;
-    const memoryMbytes = actorDefaults?.memoryMbytes ?? 1024;
+    const timeoutSecs = task?.options?.timeoutSecs ?? actorDefaults?.timeoutSecs ?? 3600;
+    const memoryMbytes = task?.options?.memoryMbytes ?? actorDefaults?.memoryMbytes ?? 1024;
 
-    // Create default storages
-    await query('INSERT INTO datasets (id, user_id) VALUES ($1, $2)', [
-      datasetId,
-      schedule.user_id,
-    ]);
-    await query('INSERT INTO key_value_stores (id, user_id) VALUES ($1, $2)', [
-      kvStoreId,
-      schedule.user_id,
-    ]);
-    await query('INSERT INTO request_queues (id, user_id) VALUES ($1, $2)', [
-      requestQueueId,
-      schedule.user_id,
-    ]);
+    const input = task
+      ? { ...asObject(task.input), ...asObject(schedule.input) }
+      : (schedule.input ?? {});
 
-    const { putKVRecord } = await import('./storage/s3.js');
-    await putKVRecord(kvStoreId, 'INPUT', JSON.stringify(schedule.input ?? {}), 'application/json');
+    // The same creation as a run started through the API (storages, INPUT,
+    // build stamp, run row, runner wake-up).
+    const run = await createRun({
+      userId: schedule.user_id,
+      actorId: schedule.actor_id,
+      actorTaskId: schedule.actor_task_id ?? null,
+      input,
+      timeoutSecs,
+      memoryMbytes,
+      origin: 'SCHEDULER',
+    });
 
-    // Stamped with the actor's current build, as a run started through the
-    // API is (routes/actors.ts), so the run reports a real buildId.
-    const buildStamp = await selectRunBuildStamp(schedule.actor_id);
-
-    await query(
-      `INSERT INTO runs (id, actor_id, user_id, status, default_dataset_id, default_key_value_store_id, default_request_queue_id, timeout_secs, memory_mbytes, build_id, build_number, origin)
-       VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8, $9, $10, 'SCHEDULER')`,
-      [
-        runId,
-        schedule.actor_id,
-        schedule.user_id,
-        datasetId,
-        kvStoreId,
-        requestQueueId,
-        timeoutSecs,
-        memoryMbytes,
-        buildStamp?.build_id ?? null,
-        buildStamp?.build_number ?? null,
-      ]
+    console.log(
+      `Schedule ${schedule.id} triggered run ${run.id} for ${
+        schedule.actor_task_id ? `task ${schedule.actor_task_id}` : `actor ${schedule.actor_id}`
+      }`
     );
-
-    await redis.publish('run:new', runId);
-
-    console.log(`Schedule ${schedule.id} triggered run ${runId} for actor ${schedule.actor_id}`);
   } catch (err) {
     console.error(`Schedule ${schedule.id} failed to trigger run:`, err);
   }
+}
+
+interface TaskRunOptions {
+  timeoutSecs?: number | null;
+  memoryMbytes?: number | null;
+}
+
+function asObject(v: unknown): Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : {};
 }

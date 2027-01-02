@@ -78,6 +78,17 @@ export function splitRawUrl(url: string): { segments: string[]; search: string }
   return { segments: path.split('/'), search: q === -1 ? '' : url.slice(q + 1) };
 }
 
+export interface ForwardOptions {
+  /**
+   * Send the inner request with this method, without the outer body and
+   * Content-Type (run-sync-get-dataset-items reads the run's items with a
+   * GET whatever it was called with).
+   */
+  method?: 'GET';
+  /** Map the inner status to the outer one (e.g. Apify's 201 for sync results). */
+  status?: (innerStatus: number) => number;
+}
+
 /**
  * Inject `request` as `method path?query` and send the inner answer
  * (status, headers, raw body) as this request's reply.
@@ -87,30 +98,32 @@ export async function forwardRequest(
   request: FastifyRequest,
   reply: FastifyReply,
   path: string,
-  query: string
+  query: string,
+  options: ForwardOptions = {}
 ): Promise<FastifyReply> {
   const headers: Record<string, string> = {};
   for (const name of FORWARDED_REQUEST_HEADERS) {
+    if (options.method && name === 'content-type') continue;
     const value = request.headers[name];
     if (typeof value === 'string') headers[name] = value;
   }
 
   const body = request.body;
-  const payload = Buffer.isBuffer(body) ? body : undefined;
+  const payload = !options.method && Buffer.isBuffer(body) ? body : undefined;
 
   // Awaited inside the callback: inject dispatches lazily, on then().
   const res = await withPublicUrls(
     publicUrls(request),
     async () =>
       await fastify.inject({
-        method: request.method as 'GET' | 'POST' | 'PUT' | 'DELETE',
+        method: options.method ?? (request.method as 'GET' | 'POST' | 'PUT' | 'DELETE'),
         url: query ? `${path}?${query}` : path,
         headers,
         ...(payload !== undefined ? { payload } : {}),
       })
   );
 
-  reply.status(res.statusCode);
+  reply.status(options.status ? options.status(res.statusCode) : res.statusCode);
   for (const [name, value] of Object.entries(res.headers)) {
     if (value !== undefined && isRelayedResponseHeader(name)) {
       reply.header(name, value);

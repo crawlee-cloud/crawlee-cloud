@@ -2,6 +2,7 @@ export * from './limits.js';
 export * from './dataset-items.js';
 export * from './schemas/common.js';
 export * from './schemas/actors.js';
+export * from './schemas/actor-tasks.js';
 export * from './schemas/datasets.js';
 export * from './schemas/key-value-stores.js';
 export * from './schemas/registry.js';

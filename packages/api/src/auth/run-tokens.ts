@@ -11,8 +11,8 @@
  * storages it creates belong to the owner. On top of that it is limited
  * to RUN_TOKEN_SCOPE below (default deny), which leaves out user and
  * API-key management, admin/system endpoints, schedules, webhooks (except
- * an ad-hoc webhook for its own run), actor and build management, and the
- * runner-only stats ingest.
+ * an ad-hoc webhook for its own run), actor, task and build management, and
+ * the runner-only stats ingest.
  *
  * A token is accepted only while all of these hold:
  *   - its row exists (the runner deletes it when the container is gone;
@@ -152,6 +152,9 @@ const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
     add(['GET'], `/v2/${seg}/:actorId`);
     add(['GET', 'POST'], `/v2/${seg}/:actorId/runs`);
     add(['POST'], `/v2/${seg}/:actorId/run-sync`);
+    // Starts through the run route and reads the items through the dataset
+    // route, both checked again as inner requests.
+    add(['GET', 'POST'], `/v2/${seg}/:actorId/run-sync-get-dataset-items`);
     add(['GET'], `/v2/${seg}/:actorId/builds/default`);
     add(['GET'], `/v2/${seg}/:actorId/builds/:buildId`);
     // The actor's last run (routes/last-run.ts): the run object is GET
@@ -161,6 +164,18 @@ const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
     add(forwarded, `/v2/${seg}/:actorId/runs/last/*`, 'forward');
   }
   add(['GET'], '/v2/actor-builds/:buildId');
+
+  // Actor tasks (#148): read and run the owner's tasks (Actor.callTask /
+  // client.task(id).start/call), the same reach as the actors above; no
+  // create/update/delete, input updates or task webhooks.
+  add(['GET'], '/v2/actor-tasks');
+  add(['GET'], '/v2/actor-tasks/:actorTaskId');
+  add(['GET'], '/v2/actor-tasks/:actorTaskId/input');
+  add(['GET', 'POST'], '/v2/actor-tasks/:actorTaskId/runs');
+  add(['POST'], '/v2/actor-tasks/:actorTaskId/run-sync');
+  add(['GET', 'POST'], '/v2/actor-tasks/:actorTaskId/run-sync-get-dataset-items');
+  add(['GET'], '/v2/actor-tasks/:actorTaskId/runs/last');
+  add(forwarded, '/v2/actor-tasks/:actorTaskId/runs/last/*', 'forward');
 
   // Actor.addWebhook(): an ad-hoc webhook for the token's own run only
   // (condition.actorRunId). The handler enforces that after resolving the

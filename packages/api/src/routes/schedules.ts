@@ -4,17 +4,25 @@
 
 import type { FastifyPluginAsync } from 'fastify';
 import { nanoid } from 'nanoid';
-import { CreateScheduleSchema, UpdateScheduleSchema } from '@crawlee-cloud/contract';
+import {
+  CreateScheduleSchema,
+  UpdateScheduleSchema,
+  scheduleTarget,
+  type ScheduleTarget,
+} from '@crawlee-cloud/contract';
 import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
 import { authenticate } from '../auth/middleware.js';
 import { computeNextRun } from '../scheduler.js';
 import { resolveActor, ACTOR_NOT_FOUND } from '../lib/resolve-actor.js';
+import { resolveTask, TASK_NOT_FOUND } from '../lib/resolve-task.js';
 
 interface ScheduleRow {
   id: string;
   user_id: string | null;
   actor_id: string;
+  /** Set for a RUN_ACTOR_TASK schedule; actor_id is then the task's actor. */
+  actor_task_id: string | null;
   name: string;
   cron_expression: string;
   timezone: string;
@@ -26,6 +34,34 @@ interface ScheduleRow {
   modified_at: Date;
 }
 
+/**
+ * Resolve what a create or update body targets, for this user: the
+ * schedule's actor_id and actor_task_id, or the error answer.
+ */
+async function resolveScheduleTarget(
+  target: Exclude<ScheduleTarget, { kind: 'none' }>,
+  userId: string
+): Promise<
+  | { ok: true; actorId: string; actorTaskId: string | null }
+  | { ok: false; status: number; body: unknown }
+> {
+  if (target.kind === 'invalid') {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: { type: 'invalid-input', message: target.message } },
+    };
+  }
+  if (target.kind === 'task') {
+    const task = await resolveTask(target.ref, userId);
+    if (!task) return { ok: false, status: 404, body: TASK_NOT_FOUND };
+    return { ok: true, actorId: task.actor_id, actorTaskId: task.id };
+  }
+  const actor = await resolveActor(target.ref, userId);
+  if (!actor) return { ok: false, status: 404, body: ACTOR_NOT_FOUND };
+  return { ok: true, actorId: actor.id, actorTaskId: null };
+}
+
 export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);
 
@@ -33,26 +69,28 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
    * POST /v2/schedules - Create schedule
    */
   fastify.post<{
-    Body: {
-      actorId: string;
-      name: string;
-      cronExpression: string;
-      timezone?: string;
-      isEnabled?: boolean;
-      input?: unknown;
-    };
+    Body: unknown;
   }>('/schedules', async (request, reply) => {
     const data = CreateScheduleSchema.parse(request.body);
 
-    // Verify actor exists and belongs to user (ID, name or username~name)
-    const actor = await resolveActor(data.actorId, request.user!.id);
-
-    if (!actor) {
-      reply.status(404);
-      return ACTOR_NOT_FOUND;
+    // What it runs: an actor or a task of this user (ID, name or
+    // username~name), named by actorId, actorTaskId or Apify's actions.
+    const target = scheduleTarget(data);
+    if (target.kind === 'none') {
+      reply.status(400);
+      return {
+        error: {
+          type: 'invalid-input',
+          message: 'A schedule needs actorId, actorTaskId or one action',
+        },
+      };
     }
-
-    const actorId = actor.id;
+    const resolved = await resolveScheduleTarget(target, request.user!.id);
+    if (!resolved.ok) {
+      reply.status(resolved.status);
+      return resolved.body;
+    }
+    const input = target.kind === 'invalid' ? undefined : target.input;
 
     // Compute next_run_at so the next scheduler tick can pick it up without
     // a warm-up cycle. Invalid cron expressions are rejected at the route
@@ -67,18 +105,19 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
 
     const id = nanoid();
     const result = await query<ScheduleRow>(
-      `INSERT INTO schedules (id, user_id, actor_id, name, cron_expression, timezone, is_enabled, input, next_run_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      `INSERT INTO schedules (id, user_id, actor_id, actor_task_id, name, cron_expression, timezone, is_enabled, input, next_run_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        RETURNING *`,
       [
         id,
         request.user!.id,
-        actorId,
+        resolved.actorId,
+        resolved.actorTaskId,
         data.name,
         data.cronExpression,
         data.timezone ?? 'UTC',
         data.isEnabled ?? true,
-        data.input ? JSON.stringify(data.input) : null,
+        input ? JSON.stringify(input) : null,
         nextRunAt,
       ]
     );
@@ -157,29 +196,25 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.put<{
     Params: { scheduleId: string };
-    Body: {
-      actorId?: string;
-      name?: string;
-      cronExpression?: string;
-      timezone?: string;
-      isEnabled?: boolean;
-      input?: unknown;
-    };
+    Body: unknown;
   }>('/schedules/:scheduleId', async (request, reply) => {
     const { scheduleId } = request.params;
     const updates = UpdateScheduleSchema.parse(request.body);
 
-    // If actorId is being changed, verify new actor belongs to user
-    if (updates.actorId !== undefined) {
-      const actor = await resolveActor(updates.actorId, request.user!.id);
-
-      if (!actor) {
-        reply.status(404);
-        return ACTOR_NOT_FOUND;
+    // A new target (actorId, actorTaskId or actions) replaces the old one
+    // whole: retargeting to an actor clears the task, and the other way
+    // round. It must belong to the user.
+    const target = scheduleTarget(updates);
+    let retarget: { actorId: string; actorTaskId: string | null } | null = null;
+    if (target.kind !== 'none') {
+      const resolved = await resolveScheduleTarget(target, request.user!.id);
+      if (!resolved.ok) {
+        reply.status(resolved.status);
+        return resolved.body;
       }
-
-      updates.actorId = actor.id;
+      retarget = resolved;
     }
+    const newInput = target.kind === 'invalid' ? undefined : target.input;
 
     // Pre-validation: when cron_expression or timezone is changing, OR
     // when isEnabled is being flipped to true, we need a freshly-computed
@@ -219,9 +254,11 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
     const values: unknown[] = [];
     let paramIndex = 1;
 
-    if (updates.actorId !== undefined) {
+    if (retarget !== null) {
       setClauses.push(`actor_id = $${paramIndex++}`);
-      values.push(updates.actorId);
+      values.push(retarget.actorId);
+      setClauses.push(`actor_task_id = $${paramIndex++}`);
+      values.push(retarget.actorTaskId);
     }
     if (updates.name !== undefined) {
       setClauses.push(`name = $${paramIndex++}`);
@@ -239,9 +276,9 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
       setClauses.push(`is_enabled = $${paramIndex++}`);
       values.push(updates.isEnabled);
     }
-    if (updates.input !== undefined) {
+    if (newInput !== undefined) {
       setClauses.push(`input = $${paramIndex++}`);
-      values.push(JSON.stringify(updates.input));
+      values.push(JSON.stringify(newInput));
     }
     if (recomputedNextRunAt !== null) {
       setClauses.push(`next_run_at = $${paramIndex++}`);
@@ -295,14 +332,16 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
 
 /**
  * The schedule object: the dashboard's fields (one actor and its input per
- * schedule) plus Apify's, which apify-client 3 requires: `isExclusive` and
- * `actions`.
+ * schedule; `actorTaskId` when it runs a task, `actorId` then being the
+ * task's actor) plus Apify's, which apify-client 3 requires: `isExclusive`
+ * and `actions`.
  */
 function formatSchedule(row: ScheduleRow) {
   return {
     id: row.id,
     userId: row.user_id,
     actorId: row.actor_id,
+    actorTaskId: row.actor_task_id ?? null,
     name: row.name,
     cronExpression: row.cron_expression,
     timezone: row.timezone,
@@ -310,18 +349,28 @@ function formatSchedule(row: ScheduleRow) {
     // The scheduler starts a run on every tick, whether or not the previous
     // one is still running.
     isExclusive: false,
-    // A schedule here is exactly one RUN_ACTOR action. It has no ID of its
-    // own, so it carries the schedule's.
+    // A schedule here is exactly one action, RUN_ACTOR or RUN_ACTOR_TASK.
+    // It has no ID of its own, so it carries the schedule's.
     actions: [
-      {
-        id: row.id,
-        type: 'RUN_ACTOR',
-        actorId: row.actor_id,
-        runInput:
-          row.input == null
-            ? null
-            : { body: JSON.stringify(row.input), contentType: 'application/json; charset=utf-8' },
-      },
+      row.actor_task_id
+        ? {
+            id: row.id,
+            type: 'RUN_ACTOR_TASK',
+            actorTaskId: row.actor_task_id,
+            input: isPlainObject(row.input) ? row.input : null,
+          }
+        : {
+            id: row.id,
+            type: 'RUN_ACTOR',
+            actorId: row.actor_id,
+            runInput:
+              row.input == null
+                ? null
+                : {
+                    body: JSON.stringify(row.input),
+                    contentType: 'application/json; charset=utf-8',
+                  },
+          },
     ],
     input: row.input,
     lastRunAt: row.last_run_at,
@@ -329,4 +378,8 @@ function formatSchedule(row: ScheduleRow) {
     createdAt: row.created_at,
     modifiedAt: row.modified_at,
   };
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }

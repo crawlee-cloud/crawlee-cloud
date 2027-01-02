@@ -47,6 +47,15 @@ describe('isRunTokenRouteAllowed', () => {
     ['GET', '/v2/actor-runs/:runId/dataset'],
     ['DELETE', '/v2/actor-runs/:runId/request-queue/*'],
     ['PUT', '/v2/actor-runs/:runId/key-value-store/*'],
+    // Actor tasks (#148): Actor.callTask / startTask.
+    ['GET', '/v2/actor-tasks'],
+    ['GET', '/v2/actor-tasks/:actorTaskId'],
+    ['GET', '/v2/actor-tasks/:actorTaskId/input'],
+    ['GET', '/v2/actor-tasks/:actorTaskId/runs'],
+    ['POST', '/v2/actor-tasks/:actorTaskId/runs'],
+    ['POST', '/v2/actor-tasks/:actorTaskId/run-sync'],
+    ['GET', '/v2/actor-tasks/:actorTaskId/runs/last'],
+    ['POST', '/v2/actor-tasks/:actorTaskId/runs/last/*'],
   ])('allows %s %s', (method, url) => {
     expect(allowed(method, url, { runId: 'some-child-run' })).toBe(true);
   });
@@ -77,6 +86,11 @@ describe('isRunTokenRouteAllowed', () => {
     ['GET', '/v2/actor-runs/costs'],
     ['GET', '/v2/some-future-route'],
     ['PUT', '/v2/acts/:actorId/runs/last'],
+    ['POST', '/v2/actor-tasks'],
+    ['PUT', '/v2/actor-tasks/:actorTaskId'],
+    ['DELETE', '/v2/actor-tasks/:actorTaskId'],
+    ['PUT', '/v2/actor-tasks/:actorTaskId/input'],
+    ['GET', '/v2/actor-tasks/:actorTaskId/webhooks'],
     ['PATCH', '/v2/acts/:actorId/runs/last/*'],
   ])('denies %s %s', (method, url) => {
     expect(allowed(method, url, { runId: RUN })).toBe(false);

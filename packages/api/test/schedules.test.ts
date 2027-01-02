@@ -249,6 +249,117 @@ describe('Schedule Routes', () => {
     });
   });
 
+  describe('task targets (#148)', () => {
+    const taskRow = { id: 'task-1', actor_id: 'actor-1', name: 'my-task', input: {} };
+    const create = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: '/v2/schedules',
+        payload: { name: 'S', cronExpression: '0 * * * *', ...payload },
+      });
+
+    it('creates a RUN_ACTOR_TASK schedule from actorTaskId', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [taskRow] });
+      mockQuery.mockResolvedValueOnce({
+        rows: [createScheduleRow({ actor_task_id: 'task-1', input: { a: 1 } })],
+      });
+      const response = await create({ actorTaskId: 'my-task', input: { a: 1 } });
+      expect(response.statusCode).toBe(201);
+      const data = response.json().data;
+      expect(data.actorTaskId).toBe('task-1');
+      expect(data.actions).toEqual([
+        { id: 'schedule-1', type: 'RUN_ACTOR_TASK', actorTaskId: 'task-1', input: { a: 1 } },
+      ]);
+      const insert = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(insert[1].slice(2, 4)).toEqual(['actor-1', 'task-1']);
+      expect(insert[1][8]).toBe(JSON.stringify({ a: 1 }));
+    });
+
+    it("creates one from a RUN_ACTOR_TASK action with the action's input", async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [taskRow] });
+      mockQuery.mockResolvedValueOnce({
+        rows: [createScheduleRow({ actor_task_id: 'task-1', input: ['not', 'an', 'object'] })],
+      });
+      const response = await create({
+        actions: [{ type: 'RUN_ACTOR_TASK', actorTaskId: 'task-1', input: { b: 2 } }],
+      });
+      expect(response.statusCode).toBe(201);
+      // A stored input that is not an object is reported as null on the action.
+      expect(response.json().data.actions[0].input).toBeNull();
+      const insert = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(insert[1][8]).toBe(JSON.stringify({ b: 2 }));
+    });
+
+    it('404s for an unknown task', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [] });
+      const response = await create({ actorTaskId: 'nope' });
+      expect(response.statusCode).toBe(404);
+      expect(response.json().error.message).toBe('Actor task not found');
+    });
+
+    it('400s with no target, and with two targets', async () => {
+      const none = await create({});
+      expect(none.statusCode).toBe(400);
+      expect(none.json().error.message).toBe('A schedule needs actorId, actorTaskId or one action');
+
+      const two = await create({ actorId: 'a', actorTaskId: 't' });
+      expect(two.statusCode).toBe(400);
+      expect(two.json().error.type).toBe('invalid-input');
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('retargets to a task on update, setting actor_id and actor_task_id', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [taskRow] });
+      mockQuery.mockResolvedValueOnce({ rows: [createScheduleRow({ actor_task_id: 'task-1' })] });
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/schedules/schedule-1',
+        payload: { actorTaskId: 'my-task', input: { c: 3 } },
+      });
+      expect(response.statusCode).toBe(200);
+      const update = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(update[0]).toContain('actor_task_id = $2');
+      expect(update[1].slice(0, 3)).toEqual(['actor-1', 'task-1', JSON.stringify({ c: 3 })]);
+    });
+
+    it('retargeting to an actor clears the task', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ id: 'actor-2' }] });
+      mockQuery.mockResolvedValueOnce({ rows: [createScheduleRow({ actor_id: 'actor-2' })] });
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/schedules/schedule-1',
+        payload: { actorId: 'other' },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data.actions[0].type).toBe('RUN_ACTOR');
+      const update = mockQuery.mock.calls[1] as [string, unknown[]];
+      expect(update[1].slice(0, 2)).toEqual(['actor-2', null]);
+    });
+
+    it('update refuses an invalid or unknown target', async () => {
+      const invalid = await app.inject({
+        method: 'PUT',
+        url: '/v2/schedules/schedule-1',
+        payload: {
+          actions: [{ type: 'RUN_ACTOR_TASK', actorTaskId: 't' }],
+          input: { a: 1 },
+        },
+      });
+      expect(invalid.statusCode).toBe(400);
+      expect(invalid.json().error.message).toBe(
+        'Set the input inside the action, not next to actions'
+      );
+
+      mockQuery.mockResolvedValueOnce({ rows: [] });
+      const unknown = await app.inject({
+        method: 'PUT',
+        url: '/v2/schedules/schedule-1',
+        payload: { actorTaskId: 'nope' },
+      });
+      expect(unknown.statusCode).toBe(404);
+    });
+  });
+
   describe('DELETE /v2/schedules/:scheduleId', () => {
     it('should delete schedule', async () => {
       mockQuery.mockResolvedValueOnce({ rowCount: 1, rows: [{ id: 'schedule-1' }] });

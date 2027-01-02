@@ -107,14 +107,15 @@ describe('webhook condition (integration, #149)', () => {
     }
   });
 
-  it('rejects condition.actorTaskId with 400 (no actor tasks)', async () => {
+  // Task-scoped webhooks themselves are covered in actor-tasks.int.test.ts (#148).
+  it('answers 404 for condition.actorTaskId naming no task of the caller', async () => {
     await expect(
       client.webhooks().create({
         eventTypes: ['ACTOR.RUN.SUCCEEDED'],
         requestUrl: 'https://consumer.example.com/hook',
         condition: { actorTaskId: 'some-task' },
       })
-    ).rejects.toMatchObject({ statusCode: 400, type: 'invalid-request' });
+    ).rejects.toMatchObject({ statusCode: 404, type: 'record-not-found' });
   });
 
   it('rejects a condition with more than one target', async () => {

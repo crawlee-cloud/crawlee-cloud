@@ -167,6 +167,8 @@ describe('maybeRetryRun', () => {
 
     const [sql, params] = mustFindCall(db, 'INSERT INTO runs');
     expect(sql).toContain("INTERVAL '1 second'");
+    // A retry of a task's run stays a run of that task (#148).
+    expect(sql).toContain('(SELECT actor_task_id FROM runs WHERE id = $3)');
     const newRunId = params[0] as string;
     expect(params[8]).toBe(1); // retry_count bumped
     expect(params[9]).toBe('run-1'); // origin_run_id defaults to the failed run

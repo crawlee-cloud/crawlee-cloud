@@ -510,6 +510,58 @@ CREATE TABLE IF NOT EXISTS run_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_run_tokens_run ON run_tokens(run_id);
 
+-- Actor tasks (#148): a saved input and run options for one of the owner's
+-- actors, served under /v2/actor-tasks (routes/actor-tasks.ts). Names are
+-- unique per user, like actor names, because a task is addressed as
+-- username~name. A task goes with its actor (CASCADE); its runs stay.
+-- options and input are never NULL: {} when none is set.
+CREATE TABLE IF NOT EXISTS actor_tasks (
+  id VARCHAR(21) PRIMARY KEY,
+  user_id VARCHAR(21) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  actor_id VARCHAR(21) NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  title TEXT,
+  description TEXT,
+  options JSONB NOT NULL DEFAULT '{}'::jsonb,
+  input JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  modified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(user_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_actor_tasks_actor ON actor_tasks(actor_id);
+
+-- The task a run was started from (Apify's run.actorTaskId); NULL for a run
+-- started from the actor directly. No FK on purpose: a run keeps naming
+-- its task after the task is deleted, as on Apify, and deleting a task
+-- then needs no UPDATE over its whole run history. The partial index
+-- serves a task's run list and its runs/last, like
+-- idx_runs_user_actor_created does for actors.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS actor_task_id VARCHAR(21);
+CREATE INDEX IF NOT EXISTS idx_runs_user_task_created
+  ON runs(user_id, actor_task_id, created_at DESC) WHERE actor_task_id IS NOT NULL;
+
+-- Task-scoped webhooks (Apify condition.actorTaskId): fire only for runs
+-- started from that task, and go with it. At most one scope per webhook.
+ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS actor_task_id VARCHAR(21)
+  REFERENCES actor_tasks(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_webhooks_actor_task_id
+  ON webhooks(actor_task_id) WHERE actor_task_id IS NOT NULL;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_webhooks_task_scope') THEN
+    ALTER TABLE webhooks ADD CONSTRAINT chk_webhooks_task_scope
+      CHECK (actor_task_id IS NULL OR (actor_id IS NULL AND run_id IS NULL));
+  END IF;
+END $$;
+
+-- Schedules that run a task (Apify action RUN_ACTOR_TASK): actor_id is
+-- still set, to the task's actor (a task never changes actor), so every
+-- reader of actor_id keeps working; input then holds the schedule's
+-- overrides of the task's saved input. A schedule goes with its task.
+ALTER TABLE schedules ADD COLUMN IF NOT EXISTS actor_task_id VARCHAR(21)
+  REFERENCES actor_tasks(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_schedules_actor_task_id
+  ON schedules(actor_task_id) WHERE actor_task_id IS NOT NULL;
+
 -- image_repository_owners (actor image ownership) is created and backfilled
 -- by migrateImageOwnership() in src/lib/image-ownership.ts, after this
 -- schema: grandfathering needs the TypeScript image-reference parser.
