@@ -124,7 +124,10 @@ export const CreateActorSchema = z.object({
       // Full image reference written by `crc push` (e.g.
       // `ghcr.io/org/repo/actor-foo:latest`). When set, the runner uses
       // this exact value and skips registry-based path construction.
-      image: z.string().min(1).optional(),
+      // Omitted on a write that sends defaultRunOptions → the stored image
+      // and its imageDigest / imageId are kept (a dashboard settings save,
+      // an Apify client setting timeout/memory); null → cleared, pin too.
+      image: z.string().min(1).nullable().optional(),
       // Immutable identity of `image`, reported by `crc push`:
       //   imageDigest — registry manifest digest (RepoDigest) after a push;
       //                 the runner then runs `repository@imageDigest`.

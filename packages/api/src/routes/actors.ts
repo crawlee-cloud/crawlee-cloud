@@ -143,8 +143,9 @@ async function findOrCreateActorVersion(
  * row lock and hang.
  *
  * The image is decided under the same lock: a request that sent
- * `defaultRunOptions` re-writes them on the locked actor row, one that
- * didn't uses the row's current image. The route's own actor UPDATE runs
+ * `defaultRunOptions` re-writes them on the locked actor row (through
+ * runOptionsWriteSql, so one without `image` keeps the row's image and
+ * pin), one that didn't uses the row's current image. The route's own actor UPDATE runs
  * before (outside) the lock, so without this two concurrent pushes could
  * leave the actor on one push's image and the newest build on the other's.
  *
@@ -181,7 +182,7 @@ async function recordBuildIfNew(
     // concurrent recordBuildIfNew calls for this actor (see above), and
     // re-writes the requested defaultRunOptions under that lock.
     const locked = await client.query<{ default_run_options: unknown }>(
-      `UPDATE actors SET default_run_options = COALESCE($2::jsonb, default_run_options)
+      `UPDATE actors SET default_run_options = ${runOptionsWriteSql('$2', 'default_run_options')}
        WHERE id = $1 RETURNING default_run_options`,
       [actorId, requestedRunOptions === undefined ? null : JSON.stringify(requestedRunOptions)]
     );
@@ -222,10 +223,12 @@ async function recordBuildIfNew(
         ? true
         : (last?.version_id ?? null) === versionId;
     // A re-push of the same tag with different content (new digest) is a
-    // new build. A write that reports no digest (older CLI, dashboard save
-    // of the same image) can't tell, so it keeps the name-only dedup —
-    // otherwise every dashboard save after a pinned push recorded a
-    // phantom build. (Only the dedup: the pin itself is not carried over.)
+    // new build. A write that sends the image with no digest (older CLI,
+    // or an older dashboard that sends the unchanged image back) can't tell,
+    // so it keeps the name-only dedup — otherwise every such save after a
+    // pinned push recorded a phantom build. (Only the dedup: that write's
+    // pin is still dropped. A write that omits `image` keeps the pin, see
+    // runOptionsWriteSql.)
     const digestMatches = imageDigest === null || (last?.image_digest ?? null) === imageDigest;
     if (last && last.image_name === imageName && digestMatches && versionMatches) {
       if (definitionJson !== null) {
@@ -321,6 +324,49 @@ function definitionWithInheritedKeysSql(baseExpr: string, definitionParam: strin
   return `((SELECT COALESCE(jsonb_object_agg(e.key, e.value), '{}'::jsonb)
               FROM jsonb_each(${baseExpr}) AS e(key, value)
              WHERE e.key IN ('input', 'readme')) || ${definitionParam}::jsonb)`;
+}
+
+/**
+ * SQL for the default_run_options a write stores, from the request's options
+ * (`param`, a jsonb parameter; SQL NULL when none were sent) and the stored
+ * value (`stored`: the column, or NULL::jsonb for a new actor):
+ *   - none sent → the stored value;
+ *   - sent with an `image` key → the request as is (a deploy or an image
+ *     change: its imageDigest / imageId, or their absence, is the new pin);
+ *     `image: null` clears the image and its pin;
+ *   - sent without `image` (a dashboard settings save, or an Apify client
+ *     setting timeout/memory — Apify has no image option) → the request with
+ *     the stored image, imageDigest and imageId, so the pin `crc push`
+ *     recorded survives (#170). A pin never travels without its image, so
+ *     the request's own imageDigest / imageId are dropped.
+ * Evaluated by the UPDATE on the locked row, so what is carried over is the
+ * committed image, not a value read before the lock.
+ */
+function runOptionsWriteSql(param: string, stored: string): string {
+  return `CASE
+    WHEN ${param}::jsonb IS NULL THEN ${stored}
+    WHEN ${param}::jsonb ? 'image' THEN
+      CASE WHEN ${param}::jsonb -> 'image' = 'null'::jsonb
+           THEN ${param}::jsonb - 'image' - 'imageDigest' - 'imageId'
+           ELSE ${param}::jsonb END
+    ELSE (${param}::jsonb - 'imageDigest' - 'imageId') || COALESCE(
+      (SELECT jsonb_object_agg(e.key, e.value)
+         FROM jsonb_each(CASE WHEN jsonb_typeof(${stored}) = 'object' THEN ${stored} END)
+              AS e(key, value)
+        WHERE e.key IN ('image', 'imageDigest', 'imageId')),
+      '{}'::jsonb)
+  END`;
+}
+
+/**
+ * The image an actor has after a write of `requested` defaultRunOptions
+ * (undefined: none sent) over `stored` — see runOptionsWriteSql.
+ */
+function imageAfterWrite(
+  requested: Record<string, unknown> | undefined,
+  stored: unknown
+): string | undefined {
+  return requested !== undefined && 'image' in requested ? imageOf(requested) : imageOf(stored);
 }
 
 /** The image reference from a default_run_options value, if it has one. */
@@ -537,7 +583,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
 
       if (
         actorDefinition !== undefined &&
-        !imageOf(defaultRunOptions ?? existing.rows[0]?.default_run_options)
+        !imageAfterWrite(defaultRunOptions, existing.rows[0]?.default_run_options)
       ) {
         await client.query('ROLLBACK');
         reply.status(400);
@@ -550,7 +596,8 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         const result = await client.query<ActorRowWithUsername>(
           `
         UPDATE actors
-        SET title = $1, description = $2, default_run_options = $3,
+        SET title = $1, description = $2,
+            default_run_options = ${runOptionsWriteSql('$3', 'default_run_options')},
             max_retries = $4, retry_delay_secs = $5,
             proxy_password_encrypted = $6, modified_at = NOW()
         WHERE name = $7 AND user_id = $8
@@ -559,9 +606,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
           [
             title ?? existing.rows[0].title,
             description ?? existing.rows[0].description,
-            defaultRunOptions
-              ? JSON.stringify(defaultRunOptions)
-              : existing.rows[0].default_run_options,
+            defaultRunOptions ? JSON.stringify(defaultRunOptions) : null,
             maxRetries ?? existing.rows[0].max_retries,
             retryDelaySecs ?? existing.rows[0].retry_delay_secs,
             proxyParam === undefined ? existing.rows[0].proxy_password_encrypted : proxyParam,
@@ -586,7 +631,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         const result = await client.query<ActorRowWithUsername>(
           `
       INSERT INTO actors (id, name, user_id, title, description, default_run_options, max_retries, retry_delay_secs, proxy_password_encrypted)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      VALUES ($1, $2, $3, $4, $5, ${runOptionsWriteSql('$6', 'NULL::jsonb')}, $7, $8, $9)
       ${RETURNING_WITH_USERNAME}
     `,
           [
@@ -689,9 +734,9 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
       }
 
       if (updates.actorDefinition !== undefined) {
-        // A defaultRunOptions in the body replaces the stored one wholesale,
-        // so its image (or lack of one) is what counts.
-        const image = imageOf(updates.defaultRunOptions ?? current.default_run_options);
+        // A defaultRunOptions with an `image` key replaces the stored image
+        // (null clears it); one without keeps it (runOptionsWriteSql).
+        const image = imageAfterWrite(updates.defaultRunOptions, current.default_run_options);
         if (!image) {
           await client.query('ROLLBACK');
           reply.status(400);
@@ -716,7 +761,9 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
         values.push(updates.description);
       }
       if (updates.defaultRunOptions !== undefined) {
-        setClauses.push(`default_run_options = $${paramIndex++}`);
+        setClauses.push(
+          `default_run_options = ${runOptionsWriteSql(`$${paramIndex++}`, 'default_run_options')}`
+        );
         values.push(JSON.stringify(updates.defaultRunOptions));
       }
       if (updates.maxRetries !== undefined) {
