@@ -43,6 +43,18 @@ services:
       # Private ranges webhooks may reach, e.g. this network's subnet for a
       # receiver such as http://n8n:5678 in the same Compose project.
       - WEBHOOK_ALLOW_PRIVATE_CIDRS=${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
+      # OIDC single sign-on (docs/auth.md); off while OIDC_ISSUER_URL is empty.
+      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - OIDC_REDIRECT_URL=${OIDC_REDIRECT_URL:-}
+      - OIDC_SCOPES=${OIDC_SCOPES:-}
+      - OIDC_GROUPS_CLAIM=${OIDC_GROUPS_CLAIM:-}
+      - OIDC_ADMIN_GROUP=${OIDC_ADMIN_GROUP:-}
+      - OIDC_USER_GROUP=${OIDC_USER_GROUP:-}
+      - OIDC_ID_TOKEN_ALGS=${OIDC_ID_TOKEN_ALGS:-}
+      - OIDC_DISPLAY_NAME=${OIDC_DISPLAY_NAME:-}
+      - AUTH_PASSWORD_LOGIN=${AUTH_PASSWORD_LOGIN:-true}
     depends_on:
       postgres:
         condition: service_healthy

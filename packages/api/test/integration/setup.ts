@@ -97,14 +97,18 @@ export async function createTestUser(
   const { pool } = await import('../../src/db/index.js');
   const { nanoid } = await import('nanoid');
 
-  const userId = nanoid();
+  const newId = nanoid();
   const passwordHash = await hashPassword(password);
 
-  await pool.query(
+  // On an email conflict the existing row keeps its id: mint the token for
+  // the id the row really has (the auth middleware reads the user's row, so
+  // a token for an id with no row is refused).
+  const result = await pool.query<{ id: string }>(
     `INSERT INTO users (id, email, username, password_hash, role) VALUES ($1, $2, $3, $4, 'user')
      ON CONFLICT (email) DO UPDATE SET password_hash = $4 RETURNING id`,
-    [userId, email, username ?? testUsername(userId), passwordHash]
+    [newId, email, username ?? testUsername(newId), passwordHash]
   );
+  const userId = result.rows[0].id;
 
   const token = createToken({ userId, email, role: 'user' });
   return { userId, token };

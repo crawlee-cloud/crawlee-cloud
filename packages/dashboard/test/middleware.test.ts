@@ -14,4 +14,9 @@ describe('middleware public routes', () => {
     expect(res.status).toBe(307);
     expect(res.headers.get('location')).toContain('/login');
   });
+
+  it('lets the SSO callback page through without a token', () => {
+    const res = middleware(new NextRequest('http://localhost:3001/login/sso'));
+    expect(res.headers.get('location')).toBeNull();
+  });
 });

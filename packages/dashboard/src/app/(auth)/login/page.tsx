@@ -1,16 +1,27 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Image from 'next/image';
-import { Loader2, LogIn, ShieldAlert } from 'lucide-react';
+import { KeyRound, Loader2, LogIn, ShieldAlert } from 'lucide-react';
 import { APP_VERSION } from '@/lib/constants';
 import { prefixPath } from '@/lib/path-prefix';
+import type { AuthConfig } from '@/lib/sign-in';
+import { fetchAuthConfig, storeSession } from '@/lib/sign-in';
 
 export default function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  // null while loading: the form shows (as before) until the API says otherwise.
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+
+  useEffect(() => {
+    void fetchAuthConfig().then(setAuthConfig);
+  }, []);
+
+  const sso = authConfig?.oidc.enabled ? authConfig.oidc : null;
+  const showPasswordForm = authConfig?.passwordLogin ?? true;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -26,13 +37,9 @@ export default function LoginPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message || 'Login failed');
 
-      localStorage.setItem('token', data.data.token);
-      localStorage.setItem('user', JSON.stringify(data.data.user));
-      // SameSite=Lax blocks cross-site sends; Secure on https. HttpOnly is
-      // not settable from JS — moving the cookie server-side is the real
-      // fix if XSS exposure becomes a concern.
-      const secure = window.location.protocol === 'https:' ? '; Secure' : '';
-      document.cookie = `token=${data.data.token}; path=/; max-age=${7 * 24 * 60 * 60}; SameSite=Lax${secure}`;
+      // HttpOnly is not settable from JS — moving the cookie server-side is
+      // the real fix if XSS exposure becomes a concern.
+      storeSession(data.data.token, data.data.user);
 
       window.location.href = prefixPath('/');
     } catch (err) {
@@ -128,80 +135,103 @@ export default function LoginPage() {
               Sign in to your console
             </h1>
             <p className="text-[13px] text-muted-foreground mt-1.5">
-              Use your operator credentials.
+              {showPasswordForm
+                ? 'Use your operator credentials.'
+                : 'Sign in with your organization account.'}
             </p>
           </header>
 
-          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-            {error && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 p-3 border border-fail/40 bg-fail/5 rounded-sm"
-              >
-                <ShieldAlert className="h-3.5 w-3.5 text-fail mt-0.5 shrink-0" />
-                <div className="min-w-0">
-                  <p className="font-mono text-[10px] tracking-widest text-fail uppercase">
-                    AUTH · FAILED
-                  </p>
-                  <p className="text-[12px] text-foreground mt-0.5 break-words">{error}</p>
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="email"
-                className="block font-mono text-[10px] tracking-widest text-muted-foreground uppercase"
-              >
-                Email
-              </label>
-              <input
-                id="email"
-                type="email"
-                autoComplete="email"
-                placeholder="you@example.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-                className="w-full h-9 px-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="password"
-                className="block font-mono text-[10px] tracking-widest text-muted-foreground uppercase"
-              >
-                Password
-              </label>
-              <input
-                id="password"
-                type="password"
-                autoComplete="current-password"
-                placeholder="••••••••"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                className="w-full h-9 px-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full h-10 inline-flex items-center justify-center gap-2 text-[12px] font-mono uppercase tracking-wider bg-signal text-background hover:brightness-110 rounded-sm disabled:opacity-50 transition-colors"
+          {sso && (
+            <a
+              href={sso.loginUrl}
+              className="w-full h-10 inline-flex items-center justify-center gap-2 text-[12px] font-mono uppercase tracking-wider border border-signal/50 text-foreground hover:bg-signal/10 rounded-sm transition-colors"
             >
-              {loading ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> authenticating
-                </>
-              ) : (
-                <>
-                  <LogIn className="h-3.5 w-3.5" /> sign in
-                </>
+              <KeyRound className="h-3.5 w-3.5" /> sign in with {sso.displayName}
+            </a>
+          )}
+
+          {sso && showPasswordForm && (
+            <div className="flex items-center gap-3" aria-hidden>
+              <span className="h-px flex-1 bg-border" />
+              <span className="font-mono text-[10px] tracking-widest text-muted-foreground">
+                OR
+              </span>
+              <span className="h-px flex-1 bg-border" />
+            </div>
+          )}
+
+          {showPasswordForm && (
+            <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+              {error && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 p-3 border border-fail/40 bg-fail/5 rounded-sm"
+                >
+                  <ShieldAlert className="h-3.5 w-3.5 text-fail mt-0.5 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="font-mono text-[10px] tracking-widest text-fail uppercase">
+                      AUTH · FAILED
+                    </p>
+                    <p className="text-[12px] text-foreground mt-0.5 break-words">{error}</p>
+                  </div>
+                </div>
               )}
-            </button>
-          </form>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="email"
+                  className="block font-mono text-[10px] tracking-widest text-muted-foreground uppercase"
+                >
+                  Email
+                </label>
+                <input
+                  id="email"
+                  type="email"
+                  autoComplete="email"
+                  placeholder="you@example.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                  className="w-full h-9 px-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="password"
+                  className="block font-mono text-[10px] tracking-widest text-muted-foreground uppercase"
+                >
+                  Password
+                </label>
+                <input
+                  id="password"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  className="w-full h-9 px-3 rounded-sm border border-border bg-input text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-signal/50"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full h-10 inline-flex items-center justify-center gap-2 text-[12px] font-mono uppercase tracking-wider bg-signal text-background hover:brightness-110 rounded-sm disabled:opacity-50 transition-colors"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> authenticating
+                  </>
+                ) : (
+                  <>
+                    <LogIn className="h-3.5 w-3.5" /> sign in
+                  </>
+                )}
+              </button>
+            </form>
+          )}
 
           <p className="font-mono text-[10px] tracking-widest text-muted-foreground text-center pt-4 border-t border-border">
             self-hosted · no account creation here

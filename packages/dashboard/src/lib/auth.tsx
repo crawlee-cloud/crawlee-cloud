@@ -21,7 +21,8 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-const PUBLIC_PATHS = ['/login'];
+// /login/sso is where the API's SSO callback lands, before there is a token.
+const PUBLIC_PATHS = ['/login', '/login/sso'];
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const router = useRouter();

@@ -18,6 +18,9 @@ const mockConfig = vi.hoisted(() => ({
   corsOrigins: 'https://app.example.com',
   webhookAllowPrivateCidrs: '',
   imageOwnerPrefix: '',
+  passwordLogin: true,
+  oidc: undefined,
+  dashboardUrl: undefined,
 }));
 vi.mock('../src/config.js', () => ({ config: mockConfig }));
 
@@ -184,5 +187,57 @@ describe('assertPlatformConfig', () => {
     mockConfig.webhookAllowPrivateCidrs = '';
     mockConfig.imageOwnerPrefix = 'ghcr.io/org/{userId}';
     expect(() => assertPlatformConfig()).toThrow(/\{userId\}/);
+  });
+});
+
+describe('OIDC settings', () => {
+  const oidc = {
+    issuerUrl: 'https://idm.example.com/oauth2/openid/crawlee',
+    redirectUrl: 'https://api.example.com/v2/auth/oidc/callback',
+  };
+
+  afterEach(() => {
+    mockConfig.passwordLogin = true;
+    mockConfig.oidc = undefined;
+    mockConfig.dashboardUrl = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it('needs https for the issuer, the redirect URL and the dashboard in production', () => {
+    mockConfig.oidc = {
+      issuerUrl: 'http://idm.example.com',
+      redirectUrl: 'http://api.example.com/v2/auth/oidc/callback',
+    };
+    mockConfig.dashboardUrl = 'http://dash.example.com';
+    const dev = validateSecurityConfig();
+    expect(dev.valid).toBe(true);
+    expect(dev.warnings).toEqual(
+      expect.arrayContaining([
+        'OIDC_ISSUER_URL must be an https URL',
+        'OIDC_REDIRECT_URL must be an https URL',
+        'DASHBOARD_URL must be an https URL when OIDC is enabled',
+      ])
+    );
+    mockConfig.nodeEnv = 'production';
+    expect(validateSecurityConfig().errors).toEqual(
+      expect.arrayContaining(['OIDC_ISSUER_URL must be an https URL'])
+    );
+
+    mockConfig.oidc = oidc;
+    mockConfig.dashboardUrl = 'https://dash.example.com';
+    const secure = validateSecurityConfig();
+    expect([...secure.errors, ...secure.warnings].filter((m) => /OIDC|DASHBOARD/.test(m))).toEqual(
+      []
+    );
+  });
+
+  it('refuses to start without a way to sign in, or OIDC without DASHBOARD_URL', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockConfig.passwordLogin = false;
+    expect(() => assertPlatformConfig()).toThrow(/AUTH_PASSWORD_LOGIN=false needs OIDC/);
+    mockConfig.oidc = oidc;
+    expect(() => assertPlatformConfig()).toThrow(/DASHBOARD_URL is required/);
+    mockConfig.dashboardUrl = 'https://dash.example.com';
+    expect(() => assertPlatformConfig()).not.toThrow();
   });
 });

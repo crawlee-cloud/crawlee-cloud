@@ -1,18 +1,24 @@
 /**
  * Authentication routes.
  *
- * POST /v2/auth/register - Create new user
- * POST /v2/auth/login - Login and get token
+ * GET /v2/auth/config - Which sign-in methods the dashboard should offer (public)
+ * POST /v2/auth/login - Login and get token (403 when AUTH_PASSWORD_LOGIN=false)
+ * GET /v2/auth/oidc/login - Start an SSO sign-in (redirects to the provider)
+ * GET /v2/auth/oidc/callback - Finish it (redirects to the dashboard with a one-time code)
+ * POST /v2/auth/oidc/exchange - Exchange the one-time code for a token
  * POST /v2/auth/api-keys - Create API key
  * GET /v2/auth/api-keys - List API keys
  * DELETE /v2/auth/api-keys/:id - Revoke API key
  * GET /v2/auth/me - Get current user info
  */
 
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { nanoid } from 'nanoid';
 import { pool } from '../db/index.js';
+import { config } from '../config.js';
+import type { OidcConfig } from '../config.js';
 import {
   verifyPassword,
   createToken,
@@ -22,6 +28,15 @@ import {
 } from '../auth/index.js';
 import { authenticate } from '../auth/middleware.js';
 import { invalidateApiKey } from '../auth/api-key-cache.js';
+import {
+  FLOW_TTL_SECS,
+  createHandoffCode,
+  finishOidcLogin,
+  redeemHandoffCode,
+  startOidcLogin,
+} from '../auth/oidc.js';
+import { OidcLoginError, identityFromClaims, isSignInAllowed } from '../auth/oidc-claims.js';
+import { findOrCreateSsoUser } from '../auth/oidc-users.js';
 
 const loginSchema = z.object({
   email: z.string().email(),
@@ -32,6 +47,59 @@ const apiKeySchema = z.object({
   name: z.string(),
 });
 
+const exchangeSchema = z.object({
+  code: z.string().min(1).max(128),
+});
+
+/**
+ * Binds a started SSO sign-in to the browser that started it: the callback
+ * must carry the same state in its query and in this cookie. HttpOnly;
+ * SameSite=Lax is sent on the provider's top-level redirect back.
+ */
+export const OIDC_STATE_COOKIE = 'crawlee_oidc_state';
+
+/** The browser-facing login URL: OIDC_REDIRECT_URL with `/callback` replaced by `/login`. */
+export function oidcLoginUrl(cfg: OidcConfig): string {
+  return cfg.redirectUrl.replace(/\/callback$/, '/login');
+}
+
+function stateCookie(cfg: OidcConfig, value: string, maxAge: number): string {
+  const url = new URL(cfg.redirectUrl);
+  // Scoped to the OIDC routes as the browser sees them (a proxy may add a
+  // path prefix in front of /v2).
+  const path = url.pathname.slice(0, -'/callback'.length);
+  const secure = url.protocol === 'https:' ? '; Secure' : '';
+  return `${OIDC_STATE_COOKIE}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`;
+}
+
+function readCookie(request: FastifyRequest, name: string): string | undefined {
+  const header = request.headers.cookie;
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return undefined;
+}
+
+function sameString(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+/**
+ * Back to the dashboard's SSO page. The result goes in the fragment, which
+ * the browser never sends to a server or in a Referer.
+ */
+function redirectToDashboard(reply: FastifyReply, fragment: string) {
+  return reply
+    .header('Cache-Control', 'no-store')
+    .header('Referrer-Policy', 'no-referrer')
+    .redirect(`${config.dashboardUrl ?? ''}/login/sso#${fragment}`, 302);
+}
+
 export async function authRoutes(app: FastifyInstance) {
   // Registration is disabled - admin user is created from env vars on startup
   // Users can be invited by admin (future feature)
@@ -40,13 +108,18 @@ export async function authRoutes(app: FastifyInstance) {
    * Login and get JWT token.
    */
   app.post('/v2/auth/login', async (request, reply) => {
+    if (!config.passwordLogin) {
+      return reply.status(403).send({
+        error: { message: 'Password login is disabled; sign in with SSO' },
+      });
+    }
     const body = loginSchema.parse(request.body);
 
     const result = await pool.query<{
       id: string;
       email: string;
       username: string;
-      password_hash: string;
+      password_hash: string | null;
       name: string | null;
       role: string;
     }>('SELECT id, email, username, password_hash, name, role FROM users WHERE email = $1', [
@@ -54,7 +127,8 @@ export async function authRoutes(app: FastifyInstance) {
     ]);
 
     const user = result.rows[0];
-    if (!user) {
+    // A user created by SSO has no password.
+    if (!user || user.password_hash === null) {
       return reply.status(401).send({ error: { message: 'Invalid credentials' } });
     }
 
@@ -70,6 +144,112 @@ export async function authRoutes(app: FastifyInstance) {
       role: user.role as 'admin' | 'user',
     });
 
+    return reply.send({
+      data: {
+        user: { id: user.id, email: user.email, username: user.username, name: user.name },
+        token,
+      },
+    });
+  });
+
+  /**
+   * Public: which sign-in methods the dashboard should show.
+   */
+  app.get('/v2/auth/config', async (_request, reply) => {
+    const oidc = config.oidc;
+    return reply.send({
+      data: {
+        passwordLogin: config.passwordLogin,
+        oidc: oidc
+          ? { enabled: true, displayName: oidc.displayName, loginUrl: oidcLoginUrl(oidc) }
+          : { enabled: false },
+      },
+    });
+  });
+
+  /**
+   * Start an SSO sign-in: remember state, nonce and PKCE verifier, bind the
+   * state to this browser, and send it to the provider.
+   */
+  app.get('/v2/auth/oidc/login', async (request, reply) => {
+    const oidc = config.oidc;
+    if (!oidc) return reply.status(404).send({ error: { message: 'SSO is not configured' } });
+    try {
+      const { url, state } = await startOidcLogin(oidc);
+      return reply
+        .header('Set-Cookie', stateCookie(oidc, state, FLOW_TTL_SECS))
+        .header('Cache-Control', 'no-store')
+        .redirect(url, 302);
+    } catch (err) {
+      const code = err instanceof OidcLoginError ? err.code : 'server_error';
+      request.log.warn({ err, code }, 'OIDC sign-in could not start');
+      return redirectToDashboard(reply, `error=${code}`);
+    }
+  });
+
+  /**
+   * The provider's redirect back. Always answers with a redirect to the
+   * dashboard: a one-time code on success, a fixed error code otherwise.
+   */
+  app.get('/v2/auth/oidc/callback', async (request, reply) => {
+    const oidc = config.oidc;
+    if (!oidc) return reply.status(404).send({ error: { message: 'SSO is not configured' } });
+    reply.header('Set-Cookie', stateCookie(oidc, '', 0));
+    try {
+      const query = request.query as Record<string, unknown>;
+      const state = typeof query.state === 'string' ? query.state : '';
+      const bound = readCookie(request, OIDC_STATE_COOKIE);
+      if (!state || !bound || !sameString(state, bound)) {
+        throw new OidcLoginError('invalid_state', 'State missing or not bound to this browser');
+      }
+      const rawUrl = request.raw.url ?? '';
+      const search = rawUrl.includes('?') ? rawUrl.slice(rawUrl.indexOf('?')) : '';
+      const claims = await finishOidcLogin(oidc, search, state);
+      const identity = identityFromClaims(claims, oidc.groupsClaim);
+      if (!isSignInAllowed(identity.groups, oidc.userGroup, oidc.adminGroup)) {
+        throw new OidcLoginError('not_allowed', 'Not a member of OIDC_USER_GROUP');
+      }
+      const user = await findOrCreateSsoUser(identity, {
+        adminGroup: oidc.adminGroup,
+        adminEmail: config.adminEmail,
+      });
+      request.log.info({ userId: user.id, role: user.role }, 'OIDC sign-in');
+      return redirectToDashboard(reply, `code=${await createHandoffCode(user.id)}`);
+    } catch (err) {
+      const code = err instanceof OidcLoginError ? err.code : 'server_error';
+      request.log.warn({ err, code }, 'OIDC sign-in failed');
+      return redirectToDashboard(reply, `error=${code}`);
+    }
+  });
+
+  /**
+   * Exchange the callback's one-time code for the same token and user the
+   * password login returns.
+   */
+  app.post('/v2/auth/oidc/exchange', async (request, reply) => {
+    if (!config.oidc) {
+      return reply.status(404).send({ error: { message: 'SSO is not configured' } });
+    }
+    const body = exchangeSchema.parse(request.body);
+    const userId = await redeemHandoffCode(body.code);
+    const result = userId
+      ? await pool.query<{
+          id: string;
+          email: string;
+          username: string;
+          name: string | null;
+          role: string;
+        }>('SELECT id, email, username, name, role FROM users WHERE id = $1', [userId])
+      : { rows: [] };
+    const user = result.rows[0];
+    if (!user) {
+      return reply.status(401).send({ error: { message: 'Invalid or expired sign-in code' } });
+    }
+    const token = createToken({
+      userId: user.id,
+      email: user.email,
+      role: user.role as 'admin' | 'user',
+    });
     return reply.send({
       data: {
         user: { id: user.id, email: user.email, username: user.username, name: user.name },

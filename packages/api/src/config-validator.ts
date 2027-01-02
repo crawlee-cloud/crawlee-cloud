@@ -87,6 +87,22 @@ export function validateSecurityConfig(): SecurityValidationResult {
     report('CORS_ORIGINS is not configured');
   }
 
+  // OIDC: discovery, JWKS, the token request (client secret, authorization
+  // code) and the callback (code, state) must not travel in clear text.
+  // Development allows http for a local provider.
+  const oidc = config.oidc;
+  if (oidc) {
+    if (new URL(oidc.issuerUrl).protocol !== 'https:') {
+      report('OIDC_ISSUER_URL must be an https URL');
+    }
+    if (new URL(oidc.redirectUrl).protocol !== 'https:') {
+      report('OIDC_REDIRECT_URL must be an https URL');
+    }
+    if (config.dashboardUrl && new URL(config.dashboardUrl).protocol !== 'https:') {
+      report('DASHBOARD_URL must be an https URL when OIDC is enabled');
+    }
+  }
+
   return {
     valid: errors.length === 0,
     errors,
@@ -130,8 +146,10 @@ export function enforceSecurityConfig(): void {
 /**
  * Settings that are wrong rather than insecure: refuse to start in every
  * environment, since the API would otherwise run and fail later on each
- * webhook delivery or image check. KEEP-IN-SYNC with the runner's
- * assertPlatformConfig() (packages/runner/src/startup-checks.ts).
+ * webhook delivery or image check. The webhook and image checks are
+ * KEEP-IN-SYNC with the runner's assertPlatformConfig()
+ * (packages/runner/src/startup-checks.ts); the sign-in checks
+ * (authConfigProblems) are API-only.
  */
 export function assertPlatformConfig(): void {
   const problems: string[] = [];
@@ -142,8 +160,28 @@ export function assertPlatformConfig(): void {
   }
   const prefixProblem = imageOwnerPrefixProblem(config.imageOwnerPrefix);
   if (prefixProblem) problems.push(prefixProblem);
+  problems.push(...authConfigProblems());
   if (problems.length > 0) {
     for (const problem of problems) console.error(`[CONFIG ERROR] ${problem}`);
     throw new Error(`Invalid configuration: ${problems.join('; ')}`);
   }
+}
+
+/**
+ * Sign-in settings that leave nobody able to sign in to the dashboard, or
+ * SSO unable to finish. API-only (not mirrored in the runner).
+ */
+export function authConfigProblems(): string[] {
+  const problems: string[] = [];
+  if (!config.passwordLogin && !config.oidc) {
+    problems.push(
+      'AUTH_PASSWORD_LOGIN=false needs OIDC (OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_REDIRECT_URL): nobody could sign in'
+    );
+  }
+  if (config.oidc && !config.dashboardUrl) {
+    problems.push(
+      'DASHBOARD_URL is required when OIDC is enabled: the SSO callback returns the browser there'
+    );
+  }
+  return problems;
 }

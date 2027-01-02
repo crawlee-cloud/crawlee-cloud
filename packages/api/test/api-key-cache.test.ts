@@ -222,12 +222,19 @@ describe('api-key auth cache', () => {
   it('JWT authentication path is unaffected by the cache', async () => {
     const { createToken } = await vi.importActual<typeof AuthModule>('../src/auth/index.js');
     const jwt = createToken({ userId: 'admin-1', role: 'admin' });
+    mockPoolQuery.mockImplementation(async (sql: string) =>
+      sql.startsWith('SELECT email, role FROM users')
+        ? { rows: [{ email: 'admin@test.local', role: 'admin' }] }
+        : { rows: [] }
+    );
 
     const request = makeRequest(jwt);
     await authenticate(request, makeReply());
 
     expect(request.user?.id).toBe('admin-1');
     expect(vi.mocked(verifyApiKey)).not.toHaveBeenCalled();
-    expect(mockPoolQuery).not.toHaveBeenCalled();
+    // Only the user's row (for the current role), never the key table.
+    expect(mockPoolQuery).toHaveBeenCalledTimes(1);
+    expect(selectCalls()).toHaveLength(0);
   });
 });

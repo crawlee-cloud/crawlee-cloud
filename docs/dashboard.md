@@ -97,3 +97,5 @@ Supports light and dark modes via the header toggle.
 ## Authentication
 
 Login with your API token. The token is stored as a cookie, and unauthenticated requests are redirected to the login page.
+
+When the API has single sign-on configured, the login page shows a **Sign in with SSO** button (labelled with `OIDC_DISPLAY_NAME`), and hides the email/password form when `AUTH_PASSWORD_LOGIN=false`. After the provider, the browser lands on `/login/sso`, which finishes the sign-in. See [Authentication and single sign-on](./auth.md).

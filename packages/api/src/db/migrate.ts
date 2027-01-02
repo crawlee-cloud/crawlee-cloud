@@ -510,6 +510,18 @@ CREATE TABLE IF NOT EXISTS run_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_run_tokens_run ON run_tokens(run_id);
 
+-- OIDC single sign-on (#161, src/auth/oidc-users.ts). An SSO user is
+-- identified by the provider's issuer and its stable subject (\`sub\`), not
+-- by email, which the provider may let users change. A user created by SSO
+-- has no password (password_hash NULL), so password login always refuses
+-- it. The unique index is partial so password-only users (both NULL) are
+-- not constrained.
+ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS oidc_issuer TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS oidc_subject TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS users_oidc_identity_key
+  ON users(oidc_issuer, oidc_subject) WHERE oidc_subject IS NOT NULL;
+
 -- image_repository_owners (actor image ownership) is created and backfilled
 -- by migrateImageOwnership() in src/lib/image-ownership.ts, after this
 -- schema: grandfathering needs the TypeScript image-reference parser.

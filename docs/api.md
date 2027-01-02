@@ -21,15 +21,19 @@ All resource endpoints are user-scoped — authenticated users can only access t
 
 Three token kinds are accepted: `cp_`-prefixed API keys (created via the endpoints below, shown in full only once at creation), JWTs returned by `/v2/auth/login`, and `cpr_`-prefixed run tokens (see [Run tokens](#run-tokens)). As an alternative to the Bearer header, a `?token=` query parameter is accepted on any authenticated route — useful for browser download links that can't set custom headers.
 
-| Method   | Endpoint                    | Description                               |
-| -------- | --------------------------- | ----------------------------------------- |
-| `POST`   | `/v2/auth/login`            | Log in with email/password, returns a JWT |
-| `GET`    | `/v2/auth/me`               | Get the authenticated user                |
-| `POST`   | `/v2/auth/api-keys`         | Create an API key (raw key returned once) |
-| `GET`    | `/v2/auth/api-keys`         | List API keys                             |
-| `DELETE` | `/v2/auth/api-keys/{keyId}` | Revoke an API key                         |
+| Method   | Endpoint                    | Description                                                                              |
+| -------- | --------------------------- | ---------------------------------------------------------------------------------------- |
+| `GET`    | `/v2/auth/config`           | Public: whether password login and SSO are enabled, and the SSO login URL                |
+| `POST`   | `/v2/auth/login`            | Log in with email/password, returns a JWT (`403` when `AUTH_PASSWORD_LOGIN=false`)       |
+| `GET`    | `/v2/auth/oidc/login`       | Start an SSO sign-in (browser redirect to the provider)                                  |
+| `GET`    | `/v2/auth/oidc/callback`    | The provider's redirect back; redirects to the dashboard with a one-time code            |
+| `POST`   | `/v2/auth/oidc/exchange`    | Exchange the one-time code (`{ "code": "…" }`) for the same response as `/v2/auth/login` |
+| `GET`    | `/v2/auth/me`               | Get the authenticated user                                                               |
+| `POST`   | `/v2/auth/api-keys`         | Create an API key (raw key returned once)                                                |
+| `GET`    | `/v2/auth/api-keys`         | List API keys                                                                            |
+| `DELETE` | `/v2/auth/api-keys/{keyId}` | Revoke an API key                                                                        |
 
-Registration is disabled — the admin user is created on startup from the `ADMIN_EMAIL` / `ADMIN_PASSWORD` environment variables.
+Registration is disabled — the admin user is created on startup from the `ADMIN_EMAIL` / `ADMIN_PASSWORD` environment variables, and users of an OIDC provider are created on their first SSO sign-in ([Authentication and single sign-on](./auth.md)).
 
 ### Run tokens
 
