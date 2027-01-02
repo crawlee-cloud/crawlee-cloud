@@ -179,3 +179,58 @@ jobs:
       - name: API log
         if: always()
         run: tail -n 200 packages/contract-suite/.core-api.log || true
+
+  # The whole stack from docker-compose.yml, as a user runs it: build the API,
+  # dashboard and runner images, start them, then push and run a real Actor
+  # (tests/mcp-e2e/fixture-actor) through the CLI and check its run, dataset
+  # and OUTPUT record. Then the suites that need a live stack or a Docker
+  # daemon: tests/mcp-e2e (the stock Apify MCP server, expected-failures.json
+  # is empty), the CLI's integration tests and runner-v2's real-daemon tests.
+  # All of it is scripts/e2e.sh, which runs the same phases locally. Each suite
+  # runs once the stack is up, even if an earlier suite failed; the Compose
+  # logs and the MCP harness output are uploaded when anything fails.
+  e2e:
+    name: End-to-end (Compose stack)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # tests/mcp-e2e needs Node 22 (the MCP server exits on older Node).
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - id: build
+        run: npm run build
+      - name: Build the images
+        run: scripts/e2e.sh build
+      - name: Start the stack
+        id: up
+        run: scripts/e2e.sh up
+      - name: Push and run an Actor with the CLI
+        id: smoke
+        run: scripts/e2e.sh smoke
+      - name: MCP e2e (tests/mcp-e2e)
+        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
+        run: scripts/e2e.sh mcp
+      - name: CLI integration tests
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
+        run: scripts/e2e.sh cli
+      - name: runner-v2 Docker tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: scripts/e2e.sh runner-v2
+      - name: Collect logs
+        if: ${{ failure() }}
+        run: scripts/e2e.sh logs
+      - name: Upload logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: .e2e-out/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Tear down
+        if: ${{ always() }}
+        run: scripts/e2e.sh down

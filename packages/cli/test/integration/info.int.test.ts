@@ -42,7 +42,8 @@ describe.skipIf(!API_REACHABLE)('crc info (e2e)', () => {
     // High-signal markers — we don't pin exact formatting (it'll evolve)
     // but each of these is something an operator scans for.
     expect(res.stdout).toMatch(/Profile:.*default/);
-    expect(res.stdout).toMatch(/API:.*localhost:3000/);
+    expect(res.stdout).toMatch(/API:/);
+    expect(res.stdout).toContain(new URL(TEST_API_URL).host);
     expect(res.stdout).toMatch(/Server:.*reachable/);
     expect(res.stdout).toMatch(/Auth:.*valid/);
     expect(res.stdout).toContain(TEST_ADMIN_EMAIL);

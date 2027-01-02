@@ -7,7 +7,10 @@ parity epic (#106) relies on.
 
 It is a standalone package, not an npm workspace: its dependencies stay out of
 the root install, `npm test` and Turborepo. It needs Docker, a runner and
-network access, so it does not run in default CI.
+network access, so it is not part of `npm test`. CI runs it in the `e2e` job
+against the Compose stack, through `scripts/e2e.sh mcp` (after
+`scripts/e2e.sh build up smoke`, which push the fixture; see the script's
+header). To run it the same way locally: `scripts/e2e.sh all`.
 
 ```bash
 E2E_API_URL=http://localhost:3000 E2E_TOKEN=cp_xxx npm run test:mcp-e2e

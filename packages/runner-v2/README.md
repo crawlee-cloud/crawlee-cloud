@@ -139,7 +139,7 @@ If Docker cannot be reached at start with `RUNNER_SLOTS` above 0, the runner exi
 
 ### Tests
 
-`npm test` runs against an in-memory Docker. `RUNNER_DOCKER_IT=1 npm test` also runs `test/docker.integration.test.ts` against a real daemon and `test/proxy.integration.test.ts` (needs a local `node:22-alpine`; everything they create is named `rv2it-...` and removed). The proxy test runs the gateway in a helper container with the Docker socket mounted, once with `--network host` (host mode) and once as an ordinary container (container mode); an Actor container then uses only its `APIFY_PROXY_*` env to reach the status host (plain and CONNECT) and a target, and is refused the metadata address and a wrong password. A second container on the run network and one off it are not served.
+`npm test` runs against an in-memory Docker. `RUNNER_DOCKER_IT=1 npm test` also runs `test/docker.integration.test.ts` against a real daemon and `test/proxy.integration.test.ts` (needs a local `node:22-alpine`; everything they create is named `rv2it-...` and removed). The proxy test runs the gateway in a helper container with the Docker socket mounted, once with `--network host` (host mode) and once as an ordinary container (container mode); an Actor container then uses only its `APIFY_PROXY_*` env to reach the status host (plain and CONNECT) and a target, and is refused the metadata address and a wrong password. A second container on the run network and one off it are not served. CI runs these real-daemon tests in the `e2e` job (`scripts/e2e.sh runner-v2`).
 
 ## Metamorph and reboot
 

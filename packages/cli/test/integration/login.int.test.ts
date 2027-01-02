@@ -12,6 +12,7 @@
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   API_REACHABLE,
+  TEST_ADMIN_EMAIL,
   TEST_API_URL,
   adminToken,
   makeIsolatedHome,
@@ -40,7 +41,7 @@ describe.skipIf(!API_REACHABLE)('crc login (e2e)', () => {
 
     expect(res.code).toBe(0);
     expect(res.stdout).toMatch(/Login successful/);
-    expect(res.stdout).toMatch(/admin@local\.dev/);
+    expect(res.stdout).toContain(TEST_ADMIN_EMAIL);
 
     const active = await readActiveProfile(home);
     expect(active).not.toBeNull();

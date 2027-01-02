@@ -40,3 +40,6 @@ docker-compose.override.yml
 .claude/
 .playwright-mcp/
 docs/superpowers
+
+# scripts/e2e.sh output (logs, generated Compose override)
+.e2e-out/
