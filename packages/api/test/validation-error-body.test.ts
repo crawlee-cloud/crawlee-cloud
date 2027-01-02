@@ -20,9 +20,18 @@ describe('validation error body', () => {
   beforeAll(async () => {
     app = Fastify();
     await configureHttp(app);
-    app.post('/acts', async (request) => CreateActorSchema.parse(request.body));
-    app.post('/webhooks', async (request) => CreateWebhookSchema.parse(request.body));
-    app.get('/actor-runs', async (request) => ListRunsQuerySchema.parse(request.query));
+    app.post('/acts', async (request) => {
+      CreateActorSchema.parse(request.body);
+      return { ok: true };
+    });
+    app.post('/webhooks', async (request) => {
+      CreateWebhookSchema.parse(request.body);
+      return { ok: true };
+    });
+    app.get('/actor-runs', async (request) => {
+      ListRunsQuerySchema.parse(request.query);
+      return { ok: true };
+    });
     await app.ready();
   });
   afterAll(async () => {
