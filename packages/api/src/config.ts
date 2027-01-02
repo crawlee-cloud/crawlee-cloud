@@ -103,6 +103,23 @@ export interface Config {
   runnerV2ActorApiUrl: string | undefined;
   /** RUNNER_V2_WORKSPACE_ID: the workspace id runners enroll into (default `default`). */
   runnerV2WorkspaceId: string;
+  /**
+   * Registry hosts the API may reach over plain http when it resolves an
+   * actor's image tag to a digest for a v2 runner (RUNNER_V2_INSECURE_REGISTRIES,
+   * comma-separated `host[:port]`). Also the only hosts besides the one of
+   * IMAGE_REGISTRY that may be on a private network.
+   */
+  runnerV2InsecureRegistries: string[];
+  /** IMAGE_REGISTRY_USER / IMAGE_REGISTRY_TOKEN: sent only to the registry of IMAGE_REGISTRY. */
+  imageRegistryUser: string;
+  imageRegistryToken: string;
+  /**
+   * The platform tier of proxy resolution for v2 runs (APIFY_PROXY_PASSWORD,
+   * APIFY_PROXY_HOSTNAME, APIFY_PROXY_PORT: the names the v1 runner reads).
+   */
+  apifyProxyPassword: string;
+  apifyProxyHostname: string;
+  apifyProxyPort: number;
 }
 
 const isDevelopment = process.env.NODE_ENV !== 'production';
@@ -262,4 +279,13 @@ export const config: Config = {
     envBaseUrl('RUNNER_V2_ACTOR_API_URL', { stripV2: true }) ??
     envBaseUrl('PUBLIC_API_URL', { stripV2: true }),
   runnerV2WorkspaceId: envOptional('RUNNER_V2_WORKSPACE_ID') || 'default',
+  runnerV2InsecureRegistries: (envOptional('RUNNER_V2_INSECURE_REGISTRIES') ?? '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean),
+  apifyProxyPassword: envOptional('APIFY_PROXY_PASSWORD') ?? '',
+  apifyProxyHostname: envOptional('APIFY_PROXY_HOSTNAME') ?? '',
+  apifyProxyPort: Number(envOptional('APIFY_PROXY_PORT') ?? 0) || 0,
+  imageRegistryUser: envOptional('IMAGE_REGISTRY_USER') ?? '',
+  imageRegistryToken: envOptional('IMAGE_REGISTRY_TOKEN') ?? '',
 };

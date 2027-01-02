@@ -478,6 +478,46 @@ describe('RunnerV2Host', () => {
     });
   });
 
+  it('reports a FAILED run for retry, and kicks webhook delivery when deliveries were queued', async () => {
+    db.webhooks = [{ id: 'wh1' }];
+    const onRunFailed = vi.fn(async () => {});
+    const onWebhooksQueued = vi.fn();
+    await makeHost({ onRunFailed, onWebhooksQueued });
+    const ws = await connect(newRunner('r1'));
+    db.run('run1');
+    await host.feed();
+    await settle(host);
+    const epoch = ws.of('offer')[0].epoch as number;
+    ws.frame({ type: 'accept', runId: 'run1', epoch });
+    ws.frame({ type: 'run_status', runId: 'run1', epoch, seq: 1, status: 'RUNNING' });
+    ws.frame({ type: 'run_status', runId: 'run1', epoch, seq: 2, status: 'FAILED' });
+    await settle(host);
+    expect(onRunFailed).toHaveBeenCalledWith('run1', { infraFailure: false });
+    expect(onWebhooksQueued).toHaveBeenCalled();
+  });
+
+  it('retries a lost run as an infrastructure failure once its grace runs out', async () => {
+    let t = Date.now();
+    const onRunFailed = vi.fn(async () => {});
+    await makeHost({ onRunFailed, now: () => t });
+    const ws = await connect(newRunner('r1'));
+    db.run('run1', { timeout_secs: 0 });
+    await host.feed();
+    await settle(host);
+    const epoch = ws.of('offer')[0].epoch as number;
+    ws.frame({ type: 'accept', runId: 'run1', epoch });
+    ws.frame({ type: 'run_status', runId: 'run1', epoch, seq: 1, status: 'RUNNING' });
+    await settle(host);
+    ws.close(1006, 'gone');
+    await settle(host);
+    t += 24 * 60 * 60_000; // far past the lease and the LOST grace
+    await host.wake();
+    await host.wake();
+    await settle(host);
+    expect(db.runs.get('run1').status).toBe('FAILED');
+    expect(onRunFailed).toHaveBeenCalledWith('run1', { infraFailure: true });
+  });
+
   it('re-applies a terminal status the table missed', async () => {
     await makeHost();
     const ws = await connect(newRunner('r1'));

@@ -16,6 +16,7 @@
  * it when the run was created), so `input` is null.
  */
 import { buildPlatformEnv, mergeActorEnv } from '../lib/actor-env.js';
+import type { JobSpecProxy } from '@crawlee-cloud/runner-protocol';
 import { parseImageRef } from '../lib/image-policy.js';
 
 /** Mirrors packages/runner-v2/src/jobSpec.ts `JobSpec` (the fields this host sets). */
@@ -34,6 +35,8 @@ export interface JobSpec {
   env: Record<string, string>;
   input: null;
   storageMode: 'host';
+  /** Set when the run has proxy credentials (proxy.ts): the runner's per-run gateway. */
+  proxy?: JobSpecProxy;
 }
 
 /** How long an issued spec stays valid: well past the 10 s offer timeout, short enough to be useless later. */
@@ -65,27 +68,30 @@ function stripTagAndDigest(ref: string): string {
  * image under the same repository).
  */
 export function pinActorImage(
-  dro: { image?: string; imageDigest?: string; imageId?: string } | null | undefined
-): PinnedImage | { error: string } {
-  const image = dro?.image;
+  dro: { image?: string; imageDigest?: string; imageId?: string } | null | undefined,
+  fallbackImage?: string
+): PinnedImage | { error: string; unpinned?: { image: string; ref: string } } {
+  // an image-less actor runs its default image, as on v1 runners (image-guard.ts)
+  const image = dro?.image ?? fallbackImage;
   if (!image) {
     return {
       error:
-        'runner protocol v2 runs only actors with an explicit image (push the actor with crc push, or set its image)',
+        'runner protocol v2 runs only actors with an image (push the actor with crc push, or set IMAGE_REGISTRY)',
     };
   }
   const parsed = parseImageRef(image);
   if (!parsed) return { error: `the actor's image ${image} is not a valid image reference` };
   const ref = stripTagAndDigest(image);
-  const digest = parsed.digest ?? dro.imageDigest;
+  const digest = parsed.digest ?? (dro?.image ? dro.imageDigest : undefined);
   if (digest && DIGEST_RE.test(digest)) {
     return { ref, digest, source: 'registry', policyRef: image };
   }
-  if (dro.imageId && DIGEST_RE.test(dro.imageId)) {
+  if (dro?.image && dro.imageId && DIGEST_RE.test(dro.imageId)) {
     return { ref, digest: dro.imageId, source: 'local', policyRef: image };
   }
   return {
     error: `the actor's image ${image} is not pinned: runner protocol v2 needs its registry digest or local image ID (push the actor with crc push)`,
+    unpinned: { image, ref },
   };
 }
 
@@ -113,6 +119,7 @@ export function buildJobSpec(input: {
   runtimeEnv: Record<string, string>;
   defaultMemoryMb: number;
   now: number;
+  proxy?: JobSpecProxy | null;
 }): { spec: JobSpec; blocked: string[] } {
   const { run, image } = input;
   const memoryMb = run.memory_mbytes ?? input.defaultMemoryMb;
@@ -157,6 +164,8 @@ export function buildJobSpec(input: {
       env,
       input: null,
       storageMode: 'host',
+      // the runner sets APIFY_PROXY_* to its gateway; the account's password never enters the env
+      ...(input.proxy ? { proxy: input.proxy } : {}),
     },
     blocked,
   };

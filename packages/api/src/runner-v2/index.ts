@@ -39,9 +39,23 @@ import {
   signingKeyFromSeed,
   x25519PublicKey,
 } from './crypto.js';
-import { buildJobSpec, pinActorImage, type JobSpec, type RunForSpec } from './job-spec.js';
+import {
+  buildJobSpec,
+  pinActorImage,
+  type JobSpec,
+  type PinnedImage,
+  type RunForSpec,
+} from './job-spec.js';
+import { ImageResolveError, resolveImageDigest } from './image-resolve.js';
 import { RunnerV2Host, SpecError } from './host.js';
 import { serveRunnerSocket } from './socket.js';
+import { maybeRetryRun } from './retry.js';
+import { resolveSpecProxy } from './proxy.js';
+import {
+  kickWebhookDelivery,
+  startWebhookDelivery,
+  stopWebhookDelivery,
+} from '../webhooks/delivery.js';
 
 let activeHost: RunnerV2Host | null = null;
 let signingKey: KeyObject | null = null;
@@ -101,6 +115,7 @@ export async function buildSpecFromDb(
   const r = await pool.query<
     RunForSpec & {
       status: string;
+      actor_name: string;
       default_run_options: {
         image?: string;
         imageDigest?: string;
@@ -111,7 +126,7 @@ export async function buildSpecFromDb(
   >(
     `SELECT r.id, r.actor_id, r.user_id, r.status, r.default_dataset_id,
             r.default_key_value_store_id, r.default_request_queue_id,
-            r.timeout_secs, r.memory_mbytes, a.default_run_options
+            r.timeout_secs, r.memory_mbytes, a.default_run_options, a.name AS actor_name
        FROM runs r JOIN actors a ON a.id = r.actor_id
       WHERE r.id = $1`,
     [runId]
@@ -120,13 +135,38 @@ export async function buildSpecFromDb(
   if (!row) throw new SpecError('the run or its actor no longer exists', true);
   if (row.status !== 'READY') throw new SpecError(`the run is ${row.status}`, true);
   if (!row.user_id) throw new SpecError('the run has no owner; cannot issue a run token', true);
-  const image = pinActorImage(row.default_run_options);
-  if ('error' in image) throw new SpecError(image.error, true);
+  const pin = pinActorImage(
+    row.default_run_options,
+    config.imageRegistry
+      ? `${config.imageRegistry.replace(/\/+$/, '')}/actor-${row.actor_name}:latest`
+      : undefined
+  );
+  let image: PinnedImage;
+  if (!('error' in pin)) {
+    image = pin;
+  } else if (pin.unpinned) {
+    // a tag: resolve it to the digest it names now, and sign that (image-resolve.ts)
+    try {
+      const digest = await resolveImageDigest(pin.unpinned.image);
+      image = { ref: pin.unpinned.ref, digest, source: 'registry', policyRef: pin.unpinned.image };
+    } catch (err) {
+      if (err instanceof ImageResolveError) {
+        throw new SpecError(
+          `the actor's image is not pinned and its digest could not be resolved (${err.message}); push the actor with crc push`,
+          true
+        );
+      }
+      throw err;
+    }
+  } else {
+    throw new SpecError(pin.error, true);
+  }
   // the same ownership rule as the v1 runner's claim-time check (image-guard.ts)
   const auth = await authorizeImageForUser(row.user_id, image.policyRef);
   if (!auth.ok) throw new SpecError(`Image not allowed: ${auth.body.error.message}`, true);
   const runtimeJson = await redis.get(`run:${runId}:envVars`);
   const runtimeEnv = runtimeJson ? (JSON.parse(runtimeJson) as Record<string, string>) : {};
+  const proxy = await resolveSpecProxy(pool, row.actor_id, row.user_id);
   const token = await mintRunToken(row);
   const { spec, blocked } = buildJobSpec({
     run: row,
@@ -140,16 +180,33 @@ export async function buildSpecFromDb(
     runtimeEnv,
     defaultMemoryMb: 1024,
     now: Date.now(),
+    proxy: proxy.proxy,
   });
+  // the source, never the value, as the v1 runner logs it
+  await lifecycle(
+    runId,
+    proxy.proxy ? 'INFO' : 'WARN',
+    proxy.proxy
+      ? `Proxy credentials: ${proxy.source} (through the runner's proxy gateway)`
+      : proxy.unusable
+        ? `The ${proxy.unusable} proxy password has characters Apify Proxy credentials cannot carry (":", "@", spaces or non-ASCII); the run has no proxy.`
+        : 'No proxy password configured (actor/user/platform). Actor inputs using useApifyProxy=true will fail at runtime.'
+  );
   if (blocked.length > 0) {
-    const entry = JSON.stringify({
-      timestamp: new Date().toISOString(),
-      level: 'WARN',
-      message: `Ignored environment variables reserved for the platform or not valid names: ${blocked.sort().join(', ')}`,
-    });
-    await redis.rpush(`logs:${runId}`, entry).catch(() => 0);
+    await lifecycle(
+      runId,
+      'WARN',
+      `Ignored environment variables reserved for the platform or not valid names: ${blocked.sort().join(', ')}`
+    );
   }
   return spec;
+}
+
+/** One line in the run's log (same shape as the v1 runner's lifecycle lines); best effort. */
+async function lifecycle(runId: string, level: string, message: string): Promise<void> {
+  const entry = JSON.stringify({ timestamp: new Date().toISOString(), level, message });
+  await redis.rpush(`logs:${runId}`, entry).catch(() => 0);
+  await redis.expire(`logs:${runId}`, 86400).catch(() => 0);
 }
 
 // ── hosting ──────────────────────────────────────────────────────────────
@@ -163,6 +220,9 @@ export async function startRunnerV2Host(
 ): Promise<void> {
   if (!config.runnerProtocolV2) return;
   stopping = false;
+  // every instance sends due webhook deliveries (the claim is race-free, v1
+  // runners' processors included), so a v2-only install delivers them too
+  startWebhookDelivery();
   const key = await loadSigningKey();
   const tryLead = async (): Promise<void> => {
     retryTimer = null;
@@ -187,6 +247,14 @@ export async function startRunnerV2Host(
           signingKey: key,
           buildSpec: buildSpecFromDb,
           defaultMemoryMb: 1024,
+          onWebhooksQueued: () => void kickWebhookDelivery(),
+          onRunFailed: async (runId, opts) => {
+            const retryId = await maybeRetryRun(pool, runId, opts);
+            if (retryId) {
+              console.log(`[runner-v2] run ${runId} failed; retry scheduled as ${retryId}`);
+              await redis.publish('run:new', retryId).catch(() => 0);
+            }
+          },
           ...(overrides.loopMs ? { loopMs: overrides.loopMs } : {}),
           ...(overrides.wakeMs ? { wakeMs: overrides.wakeMs } : {}),
         });
@@ -251,6 +319,7 @@ export async function stopRunnerV2Host(): Promise<void> {
   if (retryTimer) clearTimeout(retryTimer);
   retryTimer = null;
   await demote();
+  await stopWebhookDelivery();
 }
 
 // ── routes ───────────────────────────────────────────────────────────────

@@ -85,6 +85,14 @@ export interface HostDeps {
   /** Dispatch / reconcile loop interval. */
   loopMs?: number;
   defaultMemoryMb?: number;
+  /** Called after webhook deliveries were queued (index.ts sends them at once). */
+  onWebhooksQueued?: () => void;
+  /**
+   * Called when a run ends FAILED in the machine (index.ts applies the
+   * actor's retry policy, retry.ts). `infraFailure`: the machine ended it
+   * without the runner's word (the LOST grace ran out).
+   */
+  onRunFailed?: (runId: string, opts: { infraFailure: boolean }) => Promise<void>;
 }
 
 const STATE_KEY = 'state';
@@ -352,6 +360,9 @@ export class RunnerV2Host {
     await this.deps.db.query('DELETE FROM run_tokens WHERE run_id = $1', [e.runId]);
     this.flushLogTail(e.runId);
     await this.lifecycleLog(e.runId, `Run finished on runner protocol v2: ${e.apifyStatus}`);
+    if (e.apifyStatus === 'FAILED' && this.deps.onRunFailed) {
+      await this.deps.onRunFailed(e.runId, { infraFailure: run?.unconfirmedUntil != null });
+    }
   }
 
   /**
@@ -389,6 +400,7 @@ export class RunnerV2Host {
         [nanoid(), h.id, e.runId, eventType]
       );
     }
+    if (hooks.rows.length > 0) this.deps.onWebhooksQueued?.();
   }
 
   /** Fails a run the host cannot give a spec (image not pinned or not allowed, no owner). */

@@ -144,26 +144,65 @@ A run on a v2 runner follows the usual lifecycle in `runs`: `RUNNING` when
 the container starts, then `SUCCEEDED` (exit code 0), `FAILED`, `TIMED-OUT`
 or `ABORTED`; its container gets the same environment as on a v1 runner
 (per-run token, `mergeActorEnv` rules), its output goes to the run log, and
-an abort reaches the runner at once. Terminal webhooks are queued as
-`webhook_deliveries` like the API's own; they are sent by a v1 runner's
-retry processor.
+an abort reaches the runner at once.
+
+- **Webhooks.** With v2 on, the API sends due `webhook_deliveries` itself
+  (same payload, retries and SSRF guard as the v1 runner, every 10 s and at
+  once when a v2 run ends), so a v2-only install needs no v1 runner. v1
+  runners may keep their own processor: a delivery is claimed by one process
+  at a time (`FOR UPDATE SKIP LOCKED`). `WEBHOOK_ALLOW_PRIVATE_CIDRS` on the
+  API applies.
+- **Retries.** A v2 run that ends `FAILED` is retried under the Actor's
+  `maxRetries` / `retryDelaySecs`, like on v1 (one active retry per chain).
+  A run whose runner vanished for longer than the grace period (15 minutes)
+  ends `FAILED` and counts as an infrastructure failure: it gets at least 2
+  retries after at least 60 s, as a v1 run whose image pull failed. A retry
+  is an ordinary `READY` run, for whichever runner takes it.
+- **Images.** A v2 runner runs exactly the image its signed job spec names,
+  so the spec names a digest, never a tag that could move after signing
+  (the protocol's shared check refuses an unpinned image). `crc push` records
+  the digest (or the local image ID of a build that was never pushed), and
+  such runs go as they are. For any other image (set by hand, or the default
+  `<IMAGE_REGISTRY>/actor-<name>:latest` of an image-less Actor) the API asks
+  the registry for the tag's digest when it offers the run, and signs that.
+  Registries named by an Actor are reached over https, public addresses
+  only; the host of `IMAGE_REGISTRY` and the hosts in
+  `RUNNER_V2_INSECURE_REGISTRIES` are the operator's own and may be private
+  (the latter over plain http). `IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`
+  are sent to the host of `IMAGE_REGISTRY` only. A tag that can't be resolved
+  (unknown, a private registry without credentials, a local-only build) fails
+  the run with the reason. The image must also match the runner's
+  `RUNNER_ALLOWED_IMAGES`, and the runner needs its own pull access.
+- **Proxy.** The v1 resolution (Actor, then user, then the API's
+  `APIFY_PROXY_PASSWORD`) goes into the job spec as `proxy: { mode: "apify" }`.
+  The runner starts a per-run gateway, so the container gets the gateway's
+  address and a random password, never the account's. `APIFY_PROXY_HOSTNAME`
+  / `APIFY_PROXY_PORT` on the API are passed on; a runner accepts a host
+  other than `proxy.apify.com:8000` only when started with
+  `RUNNER_APIFY_PROXY_HOST` naming it. A password with `:`, `@`, spaces or
+  non-ASCII characters can't be used and the run goes without a proxy (the
+  run log says so).
+
+| Variable (API)                                                     | Description                                                                                                      | Default   |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- | --------- |
+| `RUNNER_V2_INSECURE_REGISTRIES`                                    | Comma-separated `host[:port]` registries the API may reach over http (and on a private network) to resolve tags. | _(empty)_ |
+| `APIFY_PROXY_PASSWORD`, `APIFY_PROXY_HOSTNAME`, `APIFY_PROXY_PORT` | The platform proxy tier for v2 runs (the v1 runner reads the same names).                                        | _(empty)_ |
 
 ### Limits of the preview
 
-- **Pinned images only.** A v2 runner runs exactly the image a job spec
-  names: the Actor's `image` with its registry digest or local image ID
-  (`crc push` records both). Other runs fail with a message saying so. The
-  image must also match the runner's `RUNNER_ALLOWED_IMAGES`.
 - **One hosting API instance.** The API instance that holds an advisory
   lock hosts the protocol; other instances answer a runner's connection with
   `503` and it retries until it reaches the host. Spreading the hosting over
   several instances is future work.
-- **Not yet:** retries of lost runs, proxy resolution (no `APIFY_PROXY_PASSWORD`
-  for v2 runs), crawler statistics, webhook delivery without a v1 runner,
-  the dashboard page for runners, and the runner-side storage features
-  (`linked` / `private` buckets). The host state is saved after each step;
-  an API crash can lose the last few steps, which the runner's reconnect and
-  the host's reconcile loop repair.
+- **Not yet:** crawler statistics and failure-log archiving for v2 runs, the
+  dashboard page for runners, and the runner-side storage features (`linked`
+  / `private` buckets). The host state is saved after each step; an API crash
+  can lose the last few steps, which the runner's reconnect and the host's
+  reconcile loop repair.
+- **Rate limits.** `/runners/enroll` and `/runners/connect` are outside
+  `/v2`. Enrollment takes a 256-bit one-time token and a runner's connection
+  is signed, and each socket has its own frame budget (200, then 50 per
+  second).
 
 ---
 

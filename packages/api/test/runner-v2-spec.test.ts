@@ -145,7 +145,10 @@ describe('pinActorImage', () => {
   });
 
   it('refuses an actor with no image, a bad reference, or no pin', () => {
-    expect(pinActorImage(null)).toHaveProperty('error', expect.stringMatching(/explicit image/));
+    expect(pinActorImage(null)).toHaveProperty(
+      'error',
+      expect.stringMatching(/only actors with an image/)
+    );
     expect(pinActorImage({ image: 'UPPER CASE' })).toHaveProperty(
       'error',
       expect.stringMatching(/not a valid/)
@@ -155,6 +158,20 @@ describe('pinActorImage', () => {
       expect.stringMatching(/not pinned/)
     );
     expect(pinActorImage({ image: 'a:1', imageDigest: 'sha256:short' })).toHaveProperty('error');
+    // a tag is reported for resolution (image-resolve.ts)
+    expect(pinActorImage({ image: 'ghcr.io/acme/a:1' })).toMatchObject({
+      unpinned: { image: 'ghcr.io/acme/a:1', ref: 'ghcr.io/acme/a' },
+    });
+  });
+
+  it('uses the default image of an image-less actor, never its stale pins', () => {
+    expect(pinActorImage({ imageDigest: D }, 'reg.example.com/actor-x:latest')).toMatchObject({
+      unpinned: { image: 'reg.example.com/actor-x:latest', ref: 'reg.example.com/actor-x' },
+    });
+    expect(pinActorImage(null, `reg.example.com/actor-x@${D}`)).toMatchObject({
+      digest: D,
+      source: 'registry',
+    });
   });
 });
 
@@ -198,6 +215,14 @@ describe('buildJobSpec', () => {
       issuedAt: new Date(1_000_000).toISOString(),
       expiresAt: new Date(1_000_000 + SPEC_VALIDITY_MS).toISOString(),
     });
+  });
+
+  it('carries the proxy, and keeps the account password out of the env', () => {
+    const proxy = { mode: 'apify' as const, apifyPassword: 'pw-123456' };
+    const { spec } = buildJobSpec({ ...base, run, proxy });
+    expect(spec.proxy).toEqual(proxy);
+    expect(JSON.stringify(spec.env)).not.toContain('pw-123456');
+    expect(buildJobSpec({ ...base, run }).spec).not.toHaveProperty('proxy');
   });
 
   it('uses the default memory and no deadline when the run sets none', () => {

@@ -6,9 +6,10 @@
  * fake. So what is tested is what a deployed v2 runner does.
  */
 import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import WebSocket from 'ws';
@@ -33,12 +34,36 @@ import * as v2 from '../../src/runner-v2/index.js';
 import { rawPublicKey as hostRawKey } from '../../src/runner-v2/crypto.js';
 
 const DIGEST = `sha256:${'b'.repeat(64)}`;
+const TAG_DIGEST = `sha256:${'d'.repeat(64)}`;
+/** A fake OCI registry (bearer-token auth) the API resolves tags against. */
+const REGISTRY = '127.0.0.1:3172';
 
 // before any import reads the config (imports are hoisted above plain statements)
 vi.hoisted(() => {
   process.env.RUNNER_PROTOCOL_V2 = 'true';
   process.env.RUNNER_V2_ACTOR_API_URL = 'http://actor-api.test:3000';
+  process.env.RUNNER_V2_INSECURE_REGISTRIES = '127.0.0.1:3172';
+  // the webhook receiver below listens on this machine's private address
+  // (loopback is never allowed for webhooks)
+  process.env.WEBHOOK_ALLOW_PRIVATE_CIDRS = '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16';
 });
+
+function listen(server: Server, port = 0, host = '127.0.0.1'): Promise<number> {
+  return new Promise((resolve) =>
+    server.listen(port, host, () => resolve((server.address() as AddressInfo).port))
+  );
+}
+
+/** A private (RFC 1918) IPv4 address of this machine, for the webhook receiver. */
+const PRIVATE_IP = Object.values(networkInterfaces())
+  .flat()
+  .find(
+    (a) =>
+      a &&
+      a.family === 'IPv4' &&
+      !a.internal &&
+      /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a.address)
+  )?.address;
 
 const until = async (f: () => boolean | Promise<boolean>, ms = 10_000): Promise<void> => {
   const end = Date.now() + ms;
@@ -54,8 +79,36 @@ describe('runner protocol v2 host (integration)', () => {
   let adminToken: string;
   let userToken: string;
   const stops: Array<() => void> = [];
+  const hooks: Array<{ body: Record<string, unknown> }> = [];
+  let receiverUrl = '';
+  const receiver = createServer((req: IncomingMessage, res) => {
+    let data = '';
+    req.on('data', (c: Buffer) => (data += c.toString()));
+    req.on('end', () => {
+      hooks.push({ body: JSON.parse(data) as Record<string, unknown> });
+      res.writeHead(200).end('thanks');
+    });
+  });
+  const registry = createServer((req, res) => {
+    if (req.url?.startsWith('/token')) {
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{"token":"T1"}');
+    } else if (req.url === '/v2/acme/a/manifests/1' && req.headers.authorization === 'Bearer T1') {
+      res.writeHead(200, { 'docker-content-digest': TAG_DIGEST }).end('{}');
+    } else if (req.url === '/v2/acme/a/manifests/1') {
+      res
+        .writeHead(401, {
+          'www-authenticate': `Bearer realm="http://${REGISTRY}/token",service="fake",scope="repository:acme/a:pull"`,
+        })
+        .end();
+    } else {
+      res.writeHead(404).end();
+    }
+  });
 
   beforeAll(async () => {
+    if (PRIVATE_IP)
+      receiverUrl = `http://${PRIVATE_IP}:${await listen(receiver, 0, PRIVATE_IP)}/hook`;
+    await listen(registry, 3172);
     await ensureS3Bucket();
     app = await createTestApp({ runnerV2: true });
     await runMigrations();
@@ -75,6 +128,8 @@ describe('runner protocol v2 host (integration)', () => {
   afterAll(async () => {
     await v2.stopRunnerV2Host();
     await app.close();
+    receiver.close();
+    registry.close();
   });
 
   const users = async () => {
@@ -96,7 +151,7 @@ describe('runner protocol v2 host (integration)', () => {
     loadConfig({
       RUNNER_API_URL: url,
       RUNNER_DATA_DIR: await mkdtemp(join(tmpdir(), 'rv2-host-')),
-      RUNNER_ALLOWED_IMAGES: 'ghcr.io/acme/*',
+      RUNNER_ALLOWED_IMAGES: `ghcr.io/acme/*,${REGISTRY}/acme/*`,
       RUNNER_ENROLL_TOKEN: token,
       RUNNER_MEMORY_MB: '4096',
       ...extra,
@@ -109,11 +164,12 @@ describe('runner protocol v2 host (integration)', () => {
     const id = await loadOrEnroll(cfg);
     const docker = new FakeDocker();
     docker.pullResult = (ref) => ({ id: 'img', repoDigests: [ref], repoTags: [] });
+    const dbg = process.env.RV2_DEBUG ? (m: string) => console.log('[runner]', m) : () => {};
     const runs = new RunManager(cfg, id, docker, () => {}, {
-      log: () => {},
+      log: dbg,
       timing: { logFlushMs: 10 },
     });
-    const conn = new RunnerConnection(cfg, id, { log: () => {}, runs, metricsMs: 200 });
+    const conn = new RunnerConnection(cfg, id, { log: dbg, runs, metricsMs: 200 });
     void conn.start();
     stops.push(() => {
       conn.stop();
@@ -123,14 +179,15 @@ describe('runner protocol v2 host (integration)', () => {
     return { id, docker, conn, runs };
   };
 
-  const startRun = async (dro: Record<string, unknown>) => {
+  const startRun = async (dro: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
     const actor = await app.inject({
       method: 'POST',
       url: '/v2/acts',
       headers: { authorization: `Bearer ${userToken}` },
-      payload: { name: `v2-actor-${Date.now()}`, defaultRunOptions: dro },
+      payload: { name: `v2-actor-${Date.now()}`, defaultRunOptions: dro, ...extra },
     });
     expect(actor.statusCode).toBe(201);
+    lastActorId = actor.json().data.id as string;
     const run = await app.inject({
       method: 'POST',
       url: `/v2/acts/${actor.json().data.id}/runs`,
@@ -140,6 +197,8 @@ describe('runner protocol v2 host (integration)', () => {
     expect(run.statusCode).toBe(201);
     return run.json().data as { id: string; defaultDatasetId: string };
   };
+
+  let lastActorId = '';
 
   const runRow = async (id: string) =>
     (
@@ -354,13 +413,94 @@ describe('runner protocol v2 host (integration)', () => {
       expect((await runRow(run.id)).status).toBe('ABORTED');
     });
 
-    it('fails a run whose image is not pinned, without a container', async () => {
+    it('resolves an unpinned tag to its digest in the registry, and runs that digest', async () => {
       await users();
       const { docker } = await startRunner();
-      const run = await startRun({ image: 'ghcr.io/acme/a:1' });
+      const run = await startRun({ image: `${REGISTRY}/acme/a:1` });
+      await until(() => docker.calls.some((c) => c.startsWith('createContainer')));
+      expect([...docker.containers.values()][0]!.req.image).toBe(
+        `${REGISTRY}/acme/a@${TAG_DIGEST}`
+      );
+      docker.finish(docker.first, 0);
+      await until(async () => (await runRow(run.id)).status === 'SUCCEEDED');
+    });
+
+    it('fails a run whose tag the registry does not know, without a container', async () => {
+      await users();
+      const { docker } = await startRunner();
+      const run = await startRun({ image: `${REGISTRY}/acme/missing:1` });
       await until(async () => (await runRow(run.id)).status === 'FAILED');
-      expect((await runRow(run.id)).status_message).toMatch(/not pinned/);
+      expect((await runRow(run.id)).status_message).toMatch(/not found in its registry/);
       expect(docker.calls.some((c) => c.startsWith('createContainer'))).toBe(false);
+    });
+
+    it.skipIf(!PRIVATE_IP)('delivers the terminal webhook itself, with no v1 runner', async () => {
+      await users();
+      const { docker } = await startRunner();
+      hooks.length = 0;
+      const run = await startRun({ image: 'ghcr.io/acme/a:1', imageDigest: DIGEST });
+      const wh = await app.inject({
+        method: 'POST',
+        url: '/v2/webhooks',
+        headers: { authorization: `Bearer ${userToken}` },
+        payload: {
+          eventTypes: ['ACTOR.RUN.SUCCEEDED'],
+          requestUrl: receiverUrl,
+          condition: { actorId: lastActorId },
+        },
+      });
+      expect(wh.statusCode).toBe(201);
+      await until(() => docker.calls.some((c) => c.startsWith('startContainer')));
+      docker.finish(docker.first, 0);
+      await until(() => hooks.length > 0);
+      expect(hooks[0].body).toMatchObject({
+        eventType: 'ACTOR.RUN.SUCCEEDED',
+        resource: { id: run.id, status: 'SUCCEEDED', exitCode: 0 },
+      });
+      await until(async () => {
+        const d = await pool.query<{ status: string }>(
+          'SELECT status FROM webhook_deliveries WHERE run_id = $1',
+          [run.id]
+        );
+        return d.rows[0]?.status === 'DELIVERED';
+      });
+    });
+
+    it('retries a failed run under the actor policy, and the retry runs on the v2 runner', async () => {
+      await users();
+      const { docker } = await startRunner();
+      const run = await startRun(
+        { image: 'ghcr.io/acme/a:1', imageDigest: DIGEST },
+        { maxRetries: 1, retryDelaySecs: 1 }
+      );
+      await until(() => docker.calls.some((c) => c.startsWith('startContainer')));
+      docker.finish(docker.first, 1);
+      await until(async () => (await runRow(run.id)).status === 'FAILED');
+      let retryId = '';
+      await until(async () => {
+        const r = await pool.query<{ id: string; retry_count: number }>(
+          'SELECT id, retry_count FROM runs WHERE origin_run_id = $1',
+          [run.id]
+        );
+        retryId = r.rows[0]?.id ?? '';
+        return r.rows[0]?.retry_count === 1;
+      });
+      const created = () => docker.calls.filter((c) => c.startsWith('createContainer')).length;
+      await until(
+        () =>
+          created() === 2 &&
+          [...docker.containers.values()].some((c) => c.req.env.APIFY_ACTOR_RUN_ID === retryId),
+        15_000
+      );
+      const second = [...docker.containers.entries()].find(
+        ([, c]) => c.req.env.APIFY_ACTOR_RUN_ID === retryId
+      )![0];
+      await until(() => docker.calls.includes(`startContainer ${second}`));
+      docker.finish(second, 0);
+      await until(async () => (await runRow(retryId)).status === 'SUCCEEDED');
+      // the retry is not retried again
+      const all = await pool.query('SELECT 1 FROM runs WHERE origin_run_id = $1', [run.id]);
+      expect(all.rowCount).toBe(1);
     });
 
     it('takes no run while no v2 runner is online', async () => {
