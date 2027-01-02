@@ -184,6 +184,88 @@ describe('Runs list / filter / pagination (integration)', () => {
     }
   });
 
+  it('filters by actorId given as a name, username~name or username/name (#141)', async () => {
+    // A 21-char username makes every full-name ref longer than the old 21-char cap.
+    ({ token } = await createTestUser(
+      'runs-actor-ref@test.local',
+      'pw-runs-actor-ref-1',
+      'runs-actor-ref-owner1'
+    ));
+    const actorA = await makeActor('ref-actor-a');
+    const actorB = await makeActor('ref-actor-b');
+    const a1 = await startRun(actorA);
+    const a2 = await startRun(actorA);
+    await startRun(actorB);
+
+    const refs = [
+      actorA,
+      'ref-actor-a',
+      'REF-Actor-A',
+      'runs-actor-ref-owner1~ref-actor-a',
+      'runs-actor-ref-owner1/ref-actor-a',
+    ];
+    for (const ref of refs) {
+      const r = await app.inject({
+        method: 'GET',
+        url: `/v2/actor-runs?actorId=${encodeURIComponent(ref)}`,
+        headers: authHeaders(),
+      });
+      expect(r.statusCode, ref).toBe(200);
+      expect(r.json().data.total, ref).toBe(2);
+      expect(r.json().data.items.map((i: { id: string }) => i.id)).toEqual([a2, a1]);
+    }
+
+    // Combines with the other filters and pagination.
+    const page = await app.inject({
+      method: 'GET',
+      url: '/v2/actor-runs?actorId=runs-actor-ref-owner1~ref-actor-a&limit=1&desc=0',
+      headers: authHeaders(),
+    });
+    expect(page.json().data).toMatchObject({ total: 2, count: 1, limit: 1, desc: false });
+    expect(page.json().data.items[0].id).toBe(a1);
+
+    // A ref that resolves to nothing is a 404, not an empty page.
+    for (const ref of [
+      'no-such-actor',
+      'runs-actor-ref-owner1~no-such-actor',
+      'nobody~ref-actor-a',
+    ]) {
+      const r = await app.inject({
+        method: 'GET',
+        url: `/v2/actor-runs?actorId=${encodeURIComponent(ref)}`,
+        headers: authHeaders(),
+      });
+      expect(r.statusCode, ref).toBe(404);
+      expect(r.json()).toEqual({
+        error: { type: 'record-not-found', message: 'Actor not found' },
+      });
+    }
+
+    // Over the longest valid ref (30-char username + `~` + 100-char name) is a 400.
+    const tooLong = await app.inject({
+      method: 'GET',
+      url: `/v2/actor-runs?actorId=${'a'.repeat(30)}~${'b'.repeat(101)}`,
+      headers: authHeaders(),
+    });
+    expect(tooLong.statusCode).toBe(400);
+
+    // Another user gets the same 404 for the owner's actor by every form, and
+    // its own name ref never matches the owner's actor of the same name.
+    ({ token } = await createTestUser('runs-actor-ref-other@test.local', 'pw-runs-actor-ref-2'));
+    for (const ref of refs) {
+      const r = await app.inject({
+        method: 'GET',
+        url: `/v2/actor-runs?actorId=${encodeURIComponent(ref)}`,
+        headers: authHeaders(),
+      });
+      expect(r.statusCode, ref).toBe(404);
+      expect(r.json().error.type).toBe('record-not-found');
+    }
+    const ownA = await makeActor('ref-actor-a');
+    const own1 = await startRun(ownA);
+    expect(await listIds('/v2/actor-runs?actorId=ref-actor-a')).toEqual([own1]);
+  });
+
   it('rejects malformed limit / offset / status', async () => {
     ({ token } = await createTestUser('runs-validate@test.local', 'pw-runs-validate-1'));
 

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { zBoolQuery } from './common.js';
+import { ACTOR_REF_MAX_LENGTH } from '../limits.js';
 
 /**
  * Every Apify run status — the single source for both the list filter and
@@ -58,7 +59,10 @@ export const ListRunsQuerySchema = z.object({
     )
     .pipe(z.array(z.enum(RUN_STATUSES)).min(1))
     .optional(),
-  actorId: z.string().min(1).max(21).optional(),
+  // Crawlee Cloud extension: any actor ref the `:actorId` routes accept (id,
+  // name, `username~name`, `username/name`); GET /v2/actor-runs resolves it
+  // for the caller. Ignored by GET /v2/acts/:actorId/runs (the path wins).
+  actorId: z.string().min(1).max(ACTOR_REF_MAX_LENGTH).optional(),
   // Crawlee Cloud extension (dashboard): creation time, since inclusive,
   // until exclusive.
   since: z.string().datetime().optional(),

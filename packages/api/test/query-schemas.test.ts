@@ -6,6 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   zBoolQuery,
+  ACTOR_REF_MAX_LENGTH,
   ListRunsQuerySchema,
   RUN_STATUSES,
   UpdateRunSchema,
@@ -87,6 +88,15 @@ describe('ListRunsQuerySchema', () => {
 
   it('rejects a non-ISO startedAfter', () => {
     expect(ListRunsQuerySchema.safeParse({ startedAfter: 'yesterday' }).success).toBe(false);
+  });
+
+  it('accepts actorId refs up to username (30) + `~` + name (100) characters (#141)', () => {
+    const longest = `${'a'.repeat(30)}~${'b'.repeat(100)}`;
+    expect(ACTOR_REF_MAX_LENGTH).toBe(131);
+    expect(ListRunsQuerySchema.parse({ actorId: longest }).actorId).toBe(longest);
+    expect(ListRunsQuerySchema.parse({ actorId: 'alice/my-actor' }).actorId).toBe('alice/my-actor');
+    expect(ListRunsQuerySchema.safeParse({ actorId: `${longest}b` }).success).toBe(false);
+    expect(ListRunsQuerySchema.safeParse({ actorId: '' }).success).toBe(false);
   });
 
   it('strips unknown Apify params instead of rejecting them', () => {

@@ -246,6 +246,8 @@ Monitor Actor executions.
 | `GET`  | `/v2/actor-runs/{id}/dataset/items`                 | Get run's dataset items                               |
 | `GET`  | `/v2/actor-runs/{id}/key-value-store/records/{key}` | Get run's KV store record                             |
 
+`GET /v2/actor-runs` filters with `status` (one status or a comma-separated list), `startedAfter`/`startedBefore` (start time, inclusive), and the extensions `since`/`until` (creation time) and `actorId`. `actorId` takes any actor ID the `/v2/acts/{id}` routes take (the ID, the name, `username~name` or `username/name`, up to 131 characters), resolved among your own Actors; one that doesn't resolve, including another user's Actor, is a `404 record-not-found`.
+
 ### Platform extensions (not part of the Apify v2 surface)
 
 These endpoints power the dashboard and are safe to use from custom tooling, but don't expect them from `apify-client` or the Apify platform:
