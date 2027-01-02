@@ -12,6 +12,7 @@ Crawlee Cloud lets you run your Crawlee and Apify Actors on your own infrastruct
 
 - [Quick Start Tutorial](./quickstart-tutorial.md) — Deploy your first scraper in under 10 minutes
 - [Deployment Guide](./deployment.md) — Install and configure your server
+- [Authentication and SSO](./auth.md) — Password login and OIDC single sign-on (Kanidm, Keycloak, Authentik)
 - [SDK Compatibility](./apify-sdk-environment.md) — Using the Apify SDK with Crawlee Cloud
 - [MCP (AI agents)](./mcp.md) — Let Claude, Cursor and other MCP clients run your actors
 

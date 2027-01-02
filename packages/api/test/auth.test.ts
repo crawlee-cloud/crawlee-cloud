@@ -2,10 +2,22 @@
  * Auth Routes Tests
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import Fastify from 'fastify';
 import { authRoutes } from '../src/routes/auth.js';
+import { config, parseOidcEnv } from '../src/config.js';
+import { verifyPassword } from '../src/auth/index.js';
+
+const mockRedeem = vi.fn();
+const mockStart = vi.fn();
+vi.mock('../src/auth/oidc.js', () => ({
+  FLOW_TTL_SECS: 600,
+  startOidcLogin: (...args: unknown[]) => mockStart(...args),
+  finishOidcLogin: vi.fn(),
+  createHandoffCode: vi.fn(),
+  redeemHandoffCode: (...args: unknown[]) => mockRedeem(...args),
+}));
 
 const mockPoolQuery = vi.fn();
 vi.mock('../src/db/index.js', () => ({
@@ -268,6 +280,149 @@ describe('Auth Routes', () => {
       });
 
       expect(response.statusCode).toBe(404);
+    });
+  });
+  describe('sign-in methods (AUTH_PASSWORD_LOGIN, OIDC)', () => {
+    const oidc = parseOidcEnv({
+      OIDC_ISSUER_URL: 'https://idm.example.com/oauth2/openid/crawlee',
+      OIDC_CLIENT_ID: 'crawlee',
+      OIDC_REDIRECT_URL: 'https://example.com/api/v2/auth/oidc/callback',
+      OIDC_DISPLAY_NAME: 'Kanidm',
+    });
+
+    afterEach(() => {
+      config.passwordLogin = true;
+      config.oidc = undefined;
+      config.dashboardUrl = undefined;
+      mockRedeem.mockReset();
+      mockStart.mockReset();
+    });
+
+    it('GET /v2/auth/config reports password login only by default', async () => {
+      const res = await app.inject({ method: 'GET', url: '/v2/auth/config' });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ data: { passwordLogin: true, oidc: { enabled: false } } });
+    });
+
+    it('GET /v2/auth/config gives the browser-facing SSO login URL', async () => {
+      config.oidc = oidc;
+      config.passwordLogin = false;
+      const res = await app.inject({ method: 'GET', url: '/v2/auth/config' });
+      expect(res.json()).toEqual({
+        data: {
+          passwordLogin: false,
+          oidc: {
+            enabled: true,
+            displayName: 'Kanidm',
+            loginUrl: 'https://example.com/api/v2/auth/oidc/login',
+          },
+        },
+      });
+    });
+
+    it('POST /v2/auth/login answers 403 when password login is disabled', async () => {
+      config.passwordLogin = false;
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v2/auth/login',
+        payload: { email: 'test@example.com', password: 'password123' },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.message).toMatch(/Password login is disabled/);
+      expect(mockPoolQuery).not.toHaveBeenCalled();
+    });
+
+    it('POST /v2/auth/login refuses a user without a password (created by SSO)', async () => {
+      vi.mocked(verifyPassword).mockClear();
+      mockPoolQuery.mockResolvedValueOnce({
+        rows: [
+          {
+            id: 'u',
+            email: 'sso@example.com',
+            username: 'sso',
+            password_hash: null,
+            name: null,
+            role: 'user',
+          },
+        ],
+      });
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v2/auth/login',
+        payload: { email: 'sso@example.com', password: 'anything' },
+      });
+      expect(res.statusCode).toBe(401);
+      expect(verifyPassword).not.toHaveBeenCalled();
+    });
+
+    it('the OIDC routes are 404 while OIDC is not configured', async () => {
+      for (const [method, url] of [
+        ['GET', '/v2/auth/oidc/login'],
+        ['GET', '/v2/auth/oidc/callback?code=x&state=y'],
+        ['POST', '/v2/auth/oidc/exchange'],
+      ] as const) {
+        const res = await app.inject({
+          method,
+          url,
+          payload: method === 'POST' ? { code: 'x' } : undefined,
+        });
+        expect(res.statusCode, url).toBe(404);
+      }
+    });
+
+    it('GET /v2/auth/oidc/login sets the state cookie on the proxied path and redirects', async () => {
+      config.oidc = oidc;
+      mockStart.mockResolvedValueOnce({
+        url: 'https://idm.example.com/ui/oauth2?x=1',
+        state: 'st4te',
+      });
+      const res = await app.inject({ method: 'GET', url: '/v2/auth/oidc/login' });
+      expect(res.statusCode).toBe(302);
+      expect(res.headers.location).toBe('https://idm.example.com/ui/oauth2?x=1');
+      expect(res.headers['set-cookie']).toBe(
+        'crawlee_oidc_state=st4te; Path=/api/v2/auth/oidc; Max-Age=600; HttpOnly; SameSite=Lax; Secure'
+      );
+    });
+
+    it('GET /v2/auth/oidc/callback refuses a state that is not bound to the browser', async () => {
+      config.oidc = oidc;
+      config.dashboardUrl = 'https://dash.example.com';
+      for (const cookie of [undefined, 'crawlee_oidc_state=other', 'unrelated=st4te']) {
+        const res = await app.inject({
+          method: 'GET',
+          url: '/v2/auth/oidc/callback?code=c&state=st4te',
+          headers: cookie ? { cookie } : {},
+        });
+        expect(res.statusCode).toBe(302);
+        expect(res.headers.location).toBe('https://dash.example.com/login/sso#error=invalid_state');
+      }
+    });
+
+    it('POST /v2/auth/oidc/exchange returns the login response for a valid code, 401 otherwise', async () => {
+      config.oidc = oidc;
+      mockRedeem.mockResolvedValueOnce('user-1').mockResolvedValueOnce(null);
+      mockPoolQuery.mockResolvedValueOnce({
+        rows: [{ id: 'user-1', email: 'a@example.com', username: 'a', name: null, role: 'admin' }],
+      });
+      const ok = await app.inject({
+        method: 'POST',
+        url: '/v2/auth/oidc/exchange',
+        payload: { code: 'abc' },
+      });
+      expect(ok.statusCode).toBe(200);
+      expect(ok.json()).toEqual({
+        data: {
+          user: { id: 'user-1', email: 'a@example.com', username: 'a', name: null },
+          token: 'mock_jwt_token',
+        },
+      });
+      expect(mockRedeem).toHaveBeenCalledWith('abc');
+      const bad = await app.inject({
+        method: 'POST',
+        url: '/v2/auth/oidc/exchange',
+        payload: { code: 'abc' },
+      });
+      expect(bad.statusCode).toBe(401);
     });
   });
 });

@@ -82,6 +82,43 @@ export interface Config {
    * resource's API URL instead.
    */
   dashboardUrl: string | undefined;
+
+  /**
+   * AUTH_PASSWORD_LOGIN: whether `POST /v2/auth/login` (email + password)
+   * is accepted. Default true; `false` leaves sign-in to OIDC (it then
+   * answers 403) and requires OIDC to be configured.
+   */
+  passwordLogin: boolean;
+  /** OIDC single sign-on (docs/auth.md); undefined when OIDC_ISSUER_URL is unset. */
+  oidc: OidcConfig | undefined;
+}
+
+/** Client authentication at the OIDC token endpoint. */
+export type OidcTokenAuthMethod = 'client_secret_basic' | 'client_secret_post' | 'none';
+
+export interface OidcConfig {
+  /** OIDC_ISSUER_URL, as the provider publishes it (discovery is `<issuer>/.well-known/openid-configuration`). */
+  issuerUrl: string;
+  /** OIDC_CLIENT_ID */
+  clientId: string;
+  /** OIDC_CLIENT_SECRET; unset for a public client (PKCE only). */
+  clientSecret: string | undefined;
+  /** OIDC_TOKEN_AUTH_METHOD; default client_secret_basic with a secret, none without. */
+  tokenAuthMethod: OidcTokenAuthMethod;
+  /** OIDC_REDIRECT_URL: the browser-facing URL of `GET /v2/auth/oidc/callback` on this API. */
+  redirectUrl: string;
+  /** OIDC_SCOPES, space-separated; always contains `openid`. */
+  scopes: string;
+  /** OIDC_GROUPS_CLAIM: claim holding the user's groups or roles (default `groups`; dotted path allowed). */
+  groupsClaim: string;
+  /** OIDC_ADMIN_GROUP: members are admins, everyone else a user (synced on every SSO login). */
+  adminGroup: string | undefined;
+  /** OIDC_USER_GROUP: when set, only members of it (or of OIDC_ADMIN_GROUP) may sign in. */
+  userGroup: string | undefined;
+  /** OIDC_ID_TOKEN_ALGS: accepted ID token signature algorithms (default RS256,ES256). */
+  idTokenAlgs: string[];
+  /** OIDC_DISPLAY_NAME: label of the dashboard button ("Sign in with <name>"), default `SSO`. */
+  displayName: string;
 }
 
 const isDevelopment = process.env.NODE_ENV !== 'production';
@@ -171,6 +208,126 @@ function envBaseUrl(key: string, opts: { stripV2?: boolean } = {}): string | und
   return base;
 }
 
+/** Asymmetric JWS algorithms an ID token may be signed with (never `none` or HS*). */
+export const OIDC_SUPPORTED_ID_TOKEN_ALGS: readonly string[] = [
+  'RS256',
+  'RS384',
+  'RS512',
+  'PS256',
+  'PS384',
+  'PS512',
+  'ES256',
+  'ES384',
+  'ES512',
+  'EdDSA',
+  'Ed25519',
+];
+
+/** The path OIDC_REDIRECT_URL must end with: the API's callback route. */
+export const OIDC_CALLBACK_PATH = '/v2/auth/oidc/callback';
+
+/**
+ * OIDC settings from the environment, or undefined when OIDC_ISSUER_URL is
+ * unset. A value that cannot work (a missing client id, a redirect URL that
+ * is not this API's callback, scopes without `openid`, an unsupported
+ * algorithm) stops startup. Whether http URLs are acceptable is a security
+ * question, checked in config-validator.ts.
+ */
+export function parseOidcEnv(e: NodeJS.ProcessEnv): OidcConfig | undefined {
+  const get = (key: string): string | undefined => {
+    const v = e[key]?.trim();
+    return v ? v : undefined;
+  };
+  const issuerUrl = get('OIDC_ISSUER_URL');
+  if (!issuerUrl) {
+    const stray = ['OIDC_CLIENT_ID', 'OIDC_REDIRECT_URL'].filter((k) => get(k));
+    if (stray.length > 0) {
+      throw new Error(`${stray.join(' and ')} set without OIDC_ISSUER_URL`);
+    }
+    return undefined;
+  }
+  const absoluteUrl = (key: string, value: string): URL => {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new Error(`Invalid ${key}=${value} — must be an absolute http(s) URL`);
+    }
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.search || url.hash) {
+      throw new Error(
+        `Invalid ${key}=${value} — must be an http(s) URL without a query or fragment`
+      );
+    }
+    return url;
+  };
+  absoluteUrl('OIDC_ISSUER_URL', issuerUrl);
+
+  const clientId = get('OIDC_CLIENT_ID');
+  if (!clientId) throw new Error('OIDC_CLIENT_ID is required when OIDC_ISSUER_URL is set');
+
+  const redirectRaw = get('OIDC_REDIRECT_URL');
+  if (!redirectRaw) throw new Error('OIDC_REDIRECT_URL is required when OIDC_ISSUER_URL is set');
+  const redirectUrl = absoluteUrl('OIDC_REDIRECT_URL', redirectRaw);
+  if (!redirectUrl.pathname.endsWith(OIDC_CALLBACK_PATH)) {
+    throw new Error(
+      `Invalid OIDC_REDIRECT_URL=${redirectRaw} — must be this API's callback URL, ending in ${OIDC_CALLBACK_PATH}`
+    );
+  }
+
+  const clientSecret = get('OIDC_CLIENT_SECRET');
+  const method = get('OIDC_TOKEN_AUTH_METHOD');
+  let tokenAuthMethod: OidcTokenAuthMethod;
+  if (method === undefined) {
+    tokenAuthMethod = clientSecret ? 'client_secret_basic' : 'none';
+  } else if (
+    method === 'client_secret_basic' ||
+    method === 'client_secret_post' ||
+    method === 'none'
+  ) {
+    tokenAuthMethod = method;
+  } else {
+    throw new Error(
+      `Invalid OIDC_TOKEN_AUTH_METHOD=${method} — must be client_secret_basic, client_secret_post or none`
+    );
+  }
+  if (tokenAuthMethod !== 'none' && !clientSecret) {
+    throw new Error(`OIDC_TOKEN_AUTH_METHOD=${tokenAuthMethod} needs OIDC_CLIENT_SECRET`);
+  }
+  if (tokenAuthMethod === 'none' && clientSecret) {
+    throw new Error('OIDC_CLIENT_SECRET is set but OIDC_TOKEN_AUTH_METHOD=none would not send it');
+  }
+
+  const scopeList = (get('OIDC_SCOPES') ?? 'openid email profile').split(/\s+/);
+  if (!scopeList.includes('openid')) {
+    throw new Error(`Invalid OIDC_SCOPES=${get('OIDC_SCOPES')} — must include openid`);
+  }
+
+  const idTokenAlgs = (get('OIDC_ID_TOKEN_ALGS') ?? 'RS256,ES256')
+    .split(',')
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const unsupported = idTokenAlgs.filter((a) => !OIDC_SUPPORTED_ID_TOKEN_ALGS.includes(a));
+  if (idTokenAlgs.length === 0 || unsupported.length > 0) {
+    throw new Error(
+      `Invalid OIDC_ID_TOKEN_ALGS=${get('OIDC_ID_TOKEN_ALGS')} — must list one or more of ${OIDC_SUPPORTED_ID_TOKEN_ALGS.join(', ')}`
+    );
+  }
+
+  return {
+    issuerUrl,
+    clientId,
+    clientSecret,
+    tokenAuthMethod,
+    redirectUrl: redirectUrl.toString(),
+    scopes: scopeList.join(' '),
+    groupsClaim: get('OIDC_GROUPS_CLAIM') ?? 'groups',
+    adminGroup: get('OIDC_ADMIN_GROUP'),
+    userGroup: get('OIDC_USER_GROUP'),
+    idTokenAlgs,
+    displayName: get('OIDC_DISPLAY_NAME') ?? 'SSO',
+  };
+}
+
 function envCron(key: string, defaultValue: string): string {
   const v = process.env[key] ?? defaultValue;
   if (!cron.validate(v)) {
@@ -234,4 +391,7 @@ export const config: Config = {
 
   publicApiUrl: envBaseUrl('PUBLIC_API_URL', { stripV2: true }),
   dashboardUrl: envBaseUrl('DASHBOARD_URL'),
+
+  passwordLogin: envBool('AUTH_PASSWORD_LOGIN', true),
+  oidc: parseOidcEnv(process.env),
 };

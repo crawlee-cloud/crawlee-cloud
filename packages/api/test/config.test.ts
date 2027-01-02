@@ -185,3 +185,111 @@ describe('config — PUBLIC_API_URL / DASHBOARD_URL', () => {
     await expect(import('../src/config.js')).rejects.toThrow(/DASHBOARD_URL/);
   });
 });
+
+describe('config — OIDC (parseOidcEnv)', () => {
+  const base = {
+    OIDC_ISSUER_URL: 'https://idm.example.com/oauth2/openid/crawlee',
+    OIDC_CLIENT_ID: 'crawlee',
+    OIDC_CLIENT_SECRET: 's3cret',
+    OIDC_REDIRECT_URL: 'https://api.example.com/v2/auth/oidc/callback',
+  };
+
+  async function parse(env: Record<string, string | undefined>) {
+    const { parseOidcEnv } = await import('../src/config.js');
+    return () => parseOidcEnv(env);
+  }
+
+  it('is off without OIDC_ISSUER_URL, and by default in config', async () => {
+    delete process.env.OIDC_ISSUER_URL;
+    delete process.env.AUTH_PASSWORD_LOGIN;
+    const { config, parseOidcEnv } = await import('../src/config.js');
+    expect(config.oidc).toBeUndefined();
+    expect(config.passwordLogin).toBe(true);
+    expect(parseOidcEnv({})).toBeUndefined();
+    expect(parseOidcEnv({ OIDC_ISSUER_URL: '  ' })).toBeUndefined();
+  });
+
+  it('applies defaults', async () => {
+    expect((await parse(base))()).toEqual({
+      issuerUrl: 'https://idm.example.com/oauth2/openid/crawlee',
+      clientId: 'crawlee',
+      clientSecret: 's3cret',
+      tokenAuthMethod: 'client_secret_basic',
+      redirectUrl: 'https://api.example.com/v2/auth/oidc/callback',
+      scopes: 'openid email profile',
+      groupsClaim: 'groups',
+      adminGroup: undefined,
+      userGroup: undefined,
+      idTokenAlgs: ['RS256', 'ES256'],
+      displayName: 'SSO',
+    });
+  });
+
+  it('reads every setting, keeping the issuer exactly as given', async () => {
+    const cfg = (
+      await parse({
+        ...base,
+        OIDC_ISSUER_URL: 'https://authentik.example.com/application/o/crawlee/',
+        OIDC_CLIENT_SECRET: undefined,
+        OIDC_REDIRECT_URL: 'https://example.com/api/v2/auth/oidc/callback',
+        OIDC_SCOPES: ' openid  email groups ',
+        OIDC_GROUPS_CLAIM: 'realm_access.roles',
+        OIDC_ADMIN_GROUP: 'crawlee-admins',
+        OIDC_USER_GROUP: 'crawlee-users',
+        OIDC_ID_TOKEN_ALGS: 'ES256, EdDSA',
+        OIDC_DISPLAY_NAME: 'Kanidm',
+      })
+    )();
+    expect(cfg).toMatchObject({
+      issuerUrl: 'https://authentik.example.com/application/o/crawlee/',
+      clientSecret: undefined,
+      tokenAuthMethod: 'none',
+      redirectUrl: 'https://example.com/api/v2/auth/oidc/callback',
+      scopes: 'openid email groups',
+      groupsClaim: 'realm_access.roles',
+      adminGroup: 'crawlee-admins',
+      userGroup: 'crawlee-users',
+      idTokenAlgs: ['ES256', 'EdDSA'],
+      displayName: 'Kanidm',
+    });
+    expect(
+      (await parse({ ...base, OIDC_TOKEN_AUTH_METHOD: 'client_secret_post' }))()?.tokenAuthMethod
+    ).toBe('client_secret_post');
+  });
+
+  it('rejects settings that cannot work', async () => {
+    const cases: [Record<string, string | undefined>, RegExp][] = [
+      [{ ...base, OIDC_CLIENT_ID: undefined }, /OIDC_CLIENT_ID is required/],
+      [{ ...base, OIDC_REDIRECT_URL: undefined }, /OIDC_REDIRECT_URL is required/],
+      [{ ...base, OIDC_ISSUER_URL: 'idm.example.com' }, /OIDC_ISSUER_URL/],
+      [{ ...base, OIDC_ISSUER_URL: 'https://idm.example.com/?x=1' }, /OIDC_ISSUER_URL/],
+      [{ ...base, OIDC_REDIRECT_URL: 'https://api.example.com/callback' }, /ending in/],
+      [{ ...base, OIDC_REDIRECT_URL: 'ftp://api.example.com/v2/auth/oidc/callback' }, /http/],
+      [{ ...base, OIDC_SCOPES: 'email profile' }, /must include openid/],
+      [{ ...base, OIDC_ID_TOKEN_ALGS: 'HS256' }, /OIDC_ID_TOKEN_ALGS/],
+      [{ ...base, OIDC_ID_TOKEN_ALGS: 'none' }, /OIDC_ID_TOKEN_ALGS/],
+      [{ ...base, OIDC_ID_TOKEN_ALGS: ',' }, /OIDC_ID_TOKEN_ALGS/],
+      [{ ...base, OIDC_TOKEN_AUTH_METHOD: 'private_key_jwt' }, /OIDC_TOKEN_AUTH_METHOD/],
+      [{ ...base, OIDC_TOKEN_AUTH_METHOD: 'none' }, /would not send it/],
+      [
+        { ...base, OIDC_CLIENT_SECRET: undefined, OIDC_TOKEN_AUTH_METHOD: 'client_secret_basic' },
+        /needs OIDC_CLIENT_SECRET/,
+      ],
+      [{ OIDC_CLIENT_ID: 'x' }, /set without OIDC_ISSUER_URL/],
+    ];
+    for (const [env, message] of cases) {
+      expect(await parse(env), JSON.stringify(env)).toThrow(message);
+    }
+  });
+
+  it('reads AUTH_PASSWORD_LOGIN and stops startup on a bad OIDC setting', async () => {
+    process.env.AUTH_PASSWORD_LOGIN = 'false';
+    Object.assign(process.env, base);
+    const { config } = await import('../src/config.js');
+    expect(config.passwordLogin).toBe(false);
+    expect(config.oidc?.clientId).toBe('crawlee');
+    vi.resetModules();
+    process.env.OIDC_SCOPES = 'profile';
+    await expect(import('../src/config.js')).rejects.toThrow(/OIDC_SCOPES/);
+  });
+});
