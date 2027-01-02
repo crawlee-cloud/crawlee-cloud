@@ -32,7 +32,7 @@ const REQUEST_BODY_STORAGE_CAP = 4096;
 const SECRET_KEY_PATTERN = /auth|token|password|secret|cookie|signature|hmac|key$/i;
 const MIN_REDACTED_VALUE_LEN = 8;
 
-function redactSecretsForStorage(jsonString: string): string {
+export function redactSecretsForStorage(jsonString: string): string {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonString);
