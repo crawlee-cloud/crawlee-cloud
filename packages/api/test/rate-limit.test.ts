@@ -47,6 +47,13 @@ describe('classifyRequest', () => {
     });
   });
 
+  it('puts the SSO callback and code exchange in the login class, not the redirect', () => {
+    expect(classifyRequest(req('/v2/auth/oidc/callback'))?.cls).toBe('login');
+    expect(classifyRequest(req('/v2/auth/oidc/exchange'))?.cls).toBe('login');
+    expect(classifyRequest(req('/v2/auth/oidc/login'))?.cls).toBe('anonymous');
+    expect(classifyRequest(req('/v2/auth/config'))?.cls).toBe('anonymous');
+  });
+
   it('keys IPv6 clients by /64 and IPv4-mapped clients as IPv4', () => {
     expect(classifyRequest(req('/v2/users/me', undefined, '2001:db8:1:2:aaaa::1'))?.subject).toBe(
       '2001:db8:1:2::'

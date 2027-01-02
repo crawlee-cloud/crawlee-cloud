@@ -15,7 +15,10 @@
  *
  *   login      POST /v2/auth/login, per client IP. Strict: it is the one
  *              route that takes a password, so this bounds credential
- *              stuffing and password guessing.
+ *              stuffing and password guessing. The SSO sign-in steps that
+ *              turn a one-time value into a session (GET
+ *              /v2/auth/oidc/callback, POST /v2/auth/oidc/exchange) share
+ *              this class, so their codes can't be guessed at line rate.
  *   anonymous  any other /v2 request that reaches its handler without
  *              credentials (optionalAuth routes such as GET /v2/users/me),
  *              per client IP.
@@ -83,6 +86,13 @@ const STORAGE_ROUTE =
 
 export const LOGIN_ROUTE = '/v2/auth/login';
 
+/** Routes in the login class (see the class table above). */
+export const LOGIN_ROUTES: ReadonlySet<string> = new Set([
+  LOGIN_ROUTE,
+  '/v2/auth/oidc/callback',
+  '/v2/auth/oidc/exchange',
+]);
+
 /**
  * Class and subject of a request, or null when it is exempt. Pure: reads
  * only the matched route pattern, `request.user` (set by the auth hooks,
@@ -100,7 +110,7 @@ export function classifyRequest(
   if (user) return { cls: STORAGE_ROUTE.test(url) ? 'storage' : 'user', subject: user.id };
 
   const ip = normalizeIP(request.ip);
-  return { cls: url === LOGIN_ROUTE ? 'login' : 'anonymous', subject: ip };
+  return { cls: LOGIN_ROUTES.has(url) ? 'login' : 'anonymous', subject: ip };
 }
 
 export function classLimit(limits: RateLimitConfig, cls: RateLimitClass): number {
