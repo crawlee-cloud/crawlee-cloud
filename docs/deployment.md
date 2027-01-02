@@ -25,7 +25,7 @@ cd crawlee-cloud
 docker compose up -d --build
 ```
 
-> **Important:** The stock `docker-compose.yml` does **not** read a `.env` file — it hard-codes dev admin credentials (`ADMIN_EMAIL=admin@crawlee.cloud`, `ADMIN_PASSWORD=crawlee.cloud`), so that is the login for this flow. Setting `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env` applies to the non-Docker flow below and to `deploy/vps/docker-compose.prod.yml` (which does substitute `${ADMIN_EMAIL}`). Note that `.env.example` does not include `ADMIN_EMAIL`, `ADMIN_PASSWORD`, or `CORS_ORIGINS` — add these keys yourself where needed.
+> **Important:** The stock `docker-compose.yml` does **not** read a `.env` file — it hard-codes dev admin credentials (`ADMIN_EMAIL=admin@crawlee.cloud`, `ADMIN_PASSWORD=crawlee.cloud`), so that is the login for this flow. Setting `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env` applies to the non-Docker flow below and to `deploy/vps/docker-compose.prod.yml` (which does substitute `${ADMIN_EMAIL}`). `.env.example` has `ADMIN_EMAIL`, `ADMIN_PASSWORD` and `CORS_ORIGINS` commented out: uncomment them where needed.
 
 This brings up the full stack — API (which also runs the cron scheduler), Runner, Dashboard, PostgreSQL, Redis, and MinIO (which creates the storage bucket on first start). Once running:
 
@@ -98,7 +98,7 @@ Create a `.env` file with your production settings:
 | `S3_ACCESS_KEY`       | S3 access key                                                                                                                                                  | Yes                                                  |
 | `S3_SECRET_KEY`       | S3 secret key                                                                                                                                                  | Yes                                                  |
 | `S3_BUCKET`           | S3 bucket name                                                                                                                                                 | Yes                                                  |
-| `S3_REGION`           | S3 region                                                                                                                                                      | No (default: us-east-1)                              |
+| `S3_REGION`           | S3 region                                                                                                                                                      | Yes (development default: us-east-1)                 |
 | `S3_FORCE_PATH_STYLE` | Use path-style S3 URLs (for MinIO)                                                                                                                             | No (default: true)                                   |
 | `API_SECRET`          | JWT signing secret (min 32 chars)                                                                                                                              | Yes                                                  |
 | `CORS_ORIGINS`        | Comma-separated allowed origins                                                                                                                                | Yes                                                  |

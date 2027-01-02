@@ -21,9 +21,9 @@ hundreds-to-thousands of dataset items per run, ≤ 10 concurrent runs.
    ```
 
 2. Edit `.env`. Minimum required: set `API_SECRET` to at least 32 random
-   characters, and add `ADMIN_EMAIL` and `ADMIN_PASSWORD` keys (the template
-   does not include them) for the initial admin user. Defaults for everything
-   else are fine for hobby scale.
+   characters, and uncomment `ADMIN_EMAIL` and `ADMIN_PASSWORD` for the
+   initial admin user. Defaults for everything else are fine for hobby
+   scale.
 
    Note: these `.env` credentials apply to the from-source flow below and to
    `deploy/vps/docker-compose.prod.yml`. The root `docker-compose.yml` does
