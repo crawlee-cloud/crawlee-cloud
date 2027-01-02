@@ -10,6 +10,19 @@ http://localhost:3001
 
 The dashboard listens on port 3001 both locally (`npm run dev`) and in the Docker Compose stack.
 
+## API URL
+
+The browser calls the API at the URL the dashboard resolves **per request** from its environment, so one image works for any deployment (first non-empty wins):
+
+| Source                            | Notes                                                                              |
+| --------------------------------- | ---------------------------------------------------------------------------------- |
+| `CRAWLEE_CLOUD_API_URL` (runtime) | Preferred. `/` means the dashboard's own origin (a proxy routes `/v2` to the API). |
+| `NEXT_PUBLIC_API_URL` (runtime)   | What the bundled Compose, Render, Railway and DigitalOcean configs set.            |
+| `NEXT_PUBLIC_API_URL` (build arg) | Baked in by `docker build --build-arg`; the fallback for the two above.            |
+| `http://localhost:3000`           | Default, for local development.                                                    |
+
+The root layout writes the resolved URL into each page (`window.__CRAWLEE_CLOUD_CONFIG__`, `src/lib/runtime-config.ts`), so pages are rendered on request rather than prerendered at build time. See [Using published images](./deployment.md#using-published-images).
+
 ## Features
 
 ### Home

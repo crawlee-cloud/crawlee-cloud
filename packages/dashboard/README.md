@@ -28,13 +28,18 @@ npm install
 npm run dev --workspace=@crawlee-cloud/dashboard
 ```
 
-`npm run dev` serves the dashboard at [http://localhost:3001](http://localhost:3001), alongside the API on port 3000. It talks to the API server at `NEXT_PUBLIC_API_URL` (defaults to `http://localhost:3000`).
+`npm run dev` serves the dashboard at [http://localhost:3001](http://localhost:3001), alongside the API on port 3000. It talks to the API server at `CRAWLEE_CLOUD_API_URL` or `NEXT_PUBLIC_API_URL` (defaults to `http://localhost:3000`).
 
 ## Configuration
 
-| Variable              | Description                              |
-| --------------------- | ---------------------------------------- |
-| `NEXT_PUBLIC_API_URL` | Base URL of the Crawlee Cloud API server |
+| Variable                   | Description                                                                                                         |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `CRAWLEE_CLOUD_API_URL`    | Base URL of the Crawlee Cloud API server, read at request time (`/` for the dashboard's own origin)                 |
+| `NEXT_PUBLIC_API_URL`      | Same, read at request time when `CRAWLEE_CLOUD_API_URL` is unset; as a build arg, the fallback baked into the image |
+| `NEXT_PUBLIC_ROUTE_PREFIX` | Build time only: path prefix when served behind a path-stripping proxy (e.g. `/dashboard`)                          |
+| `NEXT_PUBLIC_ASSET_PREFIX` | Build time only: prefix for `/_next` assets behind such a proxy                                                     |
+
+See [docs/dashboard.md](../../docs/dashboard.md#api-url) for the resolution order.
 
 Authentication is a simple token cookie checked in the Next.js middleware — there is no NextAuth dependency and no extra auth configuration.
 
