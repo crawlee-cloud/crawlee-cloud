@@ -18,6 +18,7 @@ import { authenticate } from '../auth/middleware.js';
 import { applyWebhookTemplate } from '../webhooks/apply-template.js';
 import { parsePrivateAllowlist, publicErrorMessage, safeRequest } from '../lib/safe-http.js';
 import { config } from '../config.js';
+import { parseOffsetQuery } from '../lib/pagination.js';
 
 /**
  * Redaction + length cap for the rendered webhook body before persisting
@@ -316,7 +317,7 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
       runActorId?: string;
     };
   }>('/webhooks', async (request, reply) => {
-    const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
+    const offset = parseOffsetQuery(request.query.offset);
     const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     const SCOPE_CLAUSES: Record<string, string> = {
@@ -545,7 +546,7 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
     Querystring: { offset?: string; limit?: string };
   }>('/webhooks/:webhookId/deliveries', async (request, reply) => {
     const { webhookId } = request.params;
-    const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
+    const offset = parseOffsetQuery(request.query.offset);
     const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     // Verify webhook ownership

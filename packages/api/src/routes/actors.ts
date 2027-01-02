@@ -35,6 +35,7 @@ import { publicUrls, withPublicUrls } from '../lib/public-urls.js';
 import { formatVersion, type VersionRow } from './registry.js';
 import { authorizeImageInTransaction } from '../lib/image-ownership.js';
 import { parseImageRef } from '../lib/image-policy.js';
+import { parseOffsetQuery } from '../lib/pagination.js';
 
 /** ActorRow as returned by the queries below, with the owner's username. */
 type ActorRowWithUsername = ActorRow & { username: string | null };
@@ -417,7 +418,7 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     // lists are always the caller's own actors.
     Querystring: { offset?: string; limit?: string; q?: string; my?: string };
   }>(`/${segment}`, async (request) => {
-    const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
+    const offset = parseOffsetQuery(request.query.offset);
     const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     const params: unknown[] = [request.user!.id];

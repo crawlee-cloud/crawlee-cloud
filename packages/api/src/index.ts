@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { config } from './config.js';
-import { API_BODY_LIMIT, configureHttp } from './http-setup.js';
+import { API_BODY_LIMIT, configureHttp, platformClientErrorHandler } from './http-setup.js';
 import { enforceSecurityConfig, assertPlatformConfig } from './config-validator.js';
 import { initDatabase } from './db/index.js';
 import { initS3 } from './storage/s3.js';
@@ -30,6 +30,8 @@ const app = Fastify({
   // Also used by createTestApp (test/integration/setup.ts). Fastify's default
   // (100) is too short for `username~name` actor IDs.
   maxParamLength: MAX_PARAM_LENGTH,
+  // Node's pre-routing errors (431, 408, bad HTTP) in the platform envelope.
+  clientErrorHandler: platformClientErrorHandler,
 });
 
 // CORS, compression, content-type parsers, global error handler

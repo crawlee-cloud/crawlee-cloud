@@ -25,6 +25,7 @@
 
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import type { ActorsSegmentOptions } from './actors.js';
+import type pg from 'pg';
 import { nanoid } from 'nanoid';
 import { query, getClient } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
@@ -50,6 +51,7 @@ import {
   markLongPoll,
   type WaitAbortHandle,
 } from '../lib/wait-for-terminal.js';
+import { parseOffsetQuery } from '../lib/pagination.js';
 
 export interface VersionRow {
   id: string;
@@ -167,34 +169,68 @@ export const registryRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     const actor = await ownedActor(request, reply);
     if (!actor) return ACTOR_NOT_FOUND;
 
-    // The build_tag column has a partial UNIQUE index per actor (see
-    // db/migrate.ts: idx_actor_versions_actor_tag). To avoid a constraint
-    // violation when the caller wants the new version to claim a tag that
-    // an existing version still holds, we clear siblings in the same
-    // statement. This mirrors the behaviour of findOrCreateActorVersion in
-    // routes/actors.ts so both insertion paths converge on the same
-    // "single-pointer-per-tag" invariant.
+    // A version number is unique per actor (UNIQUE (actor_id,
+    // version_number)), and a build tag may point at one version per actor
+    // (partial UNIQUE index idx_actor_versions_actor_tag, see db/migrate.ts).
+    // Both used to surface as a 500 from the unique violation. Now, in one
+    // transaction holding the actor row lock (so concurrent creates and
+    // pushes of this actor go one after the other):
+    //   - an existing version number is a 409 version-already-exists;
+    //   - a tag another version holds moves to the new version, the
+    //     "single pointer per tag" rule of findOrCreateActorVersion in
+    //     routes/actors.ts. Clear first, then insert, as two statements: the
+    //     clear in a data-modifying CTE ran after the INSERT, whose unique
+    //     check then failed on the tag the CTE was meant to free (the same
+    //     trap as #117).
     const id = nanoid();
-    const result = await query<VersionRow>(
-      `WITH cleared AS (
-         UPDATE actor_versions SET build_tag = NULL
-         WHERE actor_id = $2 AND build_tag IS NOT NULL AND build_tag = $7 AND version_number <> $3
-       )
-       INSERT INTO actor_versions
-         (id, actor_id, version_number, source_type, source_url, dockerfile, build_tag, env_vars)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING *`,
-      [
-        id,
-        actor.id,
-        versionNumber,
-        sourceType || 'GIT_REPO',
-        sourceUrl,
-        dockerfile,
-        buildTag,
-        envVars ? JSON.stringify(envVars) : null,
-      ]
-    );
+    const client = await getClient();
+    let result: pg.QueryResult<VersionRow>;
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT 1 FROM actors WHERE id = $1 FOR UPDATE`, [actor.id]);
+      const existing = await client.query(
+        `SELECT 1 FROM actor_versions WHERE actor_id = $1 AND version_number = $2`,
+        [actor.id, versionNumber]
+      );
+      if (existing.rows[0]) {
+        await client.query('ROLLBACK');
+        reply.status(409);
+        return {
+          error: {
+            type: 'version-already-exists',
+            message: `Version ${versionNumber} of this actor already exists`,
+          },
+        };
+      }
+      if (buildTag != null) {
+        await client.query(
+          `UPDATE actor_versions SET build_tag = NULL WHERE actor_id = $1 AND build_tag = $2`,
+          [actor.id, buildTag]
+        );
+      }
+      result = await client.query<VersionRow>(
+        `INSERT INTO actor_versions
+           (id, actor_id, version_number, source_type, source_url, dockerfile, build_tag, env_vars)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING *`,
+        [
+          id,
+          actor.id,
+          versionNumber,
+          sourceType || 'GIT_REPO',
+          sourceUrl,
+          dockerfile,
+          buildTag,
+          envVars ? JSON.stringify(envVars) : null,
+        ]
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
 
     reply.status(201);
     return { data: formatVersion(result.rows[0]!) };
@@ -273,7 +309,7 @@ export const registryRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
   }>(`/${segment}/:actorId/builds`, async (request, reply) => {
     // Apify's pagination. Newest first unless `desc=0`/`false` (the
     // dashboard relies on newest first, which predates the parameter).
-    const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
+    const offset = parseOffsetQuery(request.query.offset);
     const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '1000', 10) || 1000));
     const desc = request.query.desc === undefined ? true : isTrueQuery(request.query.desc);
 
@@ -485,7 +521,7 @@ export const registryRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
 
     // Clamped like the other list params: Redis refuses an LRANGE bound that
     // is NaN or outside 64-bit integers. 2^32 is far past any build log.
-    const offset = Math.min(2 ** 32, Math.max(0, parseInt(request.query.offset || '0', 10) || 0));
+    const offset = parseOffsetQuery(request.query.offset);
     const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     const logs = await redis.lrange(`build_logs:${buildId}`, offset, offset + limit - 1);

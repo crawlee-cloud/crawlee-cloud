@@ -131,8 +131,20 @@ describe('Registry Routes', () => {
   });
 
   describe('POST /v2/acts/:actorId/versions', () => {
+    // The route runs in a transaction on a client: answer its statements and
+    // record them. `existing` is what the version-number lookup finds.
+    function answerVersionTx(row: Record<string, unknown>, existing: unknown[] = []) {
+      mockClientQuery.mockImplementation(async (sql: string) => {
+        if (sql.includes('INSERT INTO actor_versions')) return { rows: [row] };
+        if (sql.includes('SELECT 1 FROM actor_versions')) return { rows: existing };
+        return { rows: [] };
+      });
+    }
+    const txCalls = () => mockClientQuery.mock.calls as [string, unknown[] | undefined][];
+    const insertParams = () => txCalls().find(([sql]) => sql.includes('INSERT INTO'))[1];
+
     it('creates a version with defaults and clears sibling build tags', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [createVersionRow()] }); // insert
+      answerVersionTx(createVersionRow());
 
       const response = await app.inject({
         method: 'POST',
@@ -142,18 +154,66 @@ describe('Registry Routes', () => {
 
       expect(response.statusCode).toBe(201);
       expect(response.json().data.versionNumber).toBe('0.1');
-      const [sql, params] = mockQuery.mock.calls[0] as [string, unknown[]];
-      // Sibling versions holding the same tag are cleared in the same statement.
-      expect(sql).toContain('UPDATE actor_versions SET build_tag = NULL');
-      expect(sql).toContain('INSERT INTO actor_versions');
+      const sqls = txCalls().map(([sql]) => sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      // Lock the actor, check the number, clear the tag, then insert: the
+      // clear is its own statement, before the INSERT's unique check.
+      expect(sqls).toEqual([
+        'BEGIN',
+        'SELECT 1 FROM',
+        'SELECT 1 FROM',
+        'UPDATE actor_versions SET',
+        'INSERT INTO actor_versions',
+        'COMMIT',
+      ]);
+      expect(txCalls()[1][0]).toContain('FOR UPDATE');
+      expect(txCalls()[3][1]).toEqual(['actor-1', 'latest']);
+      const params = insertParams();
       expect(params[1]).toBe('actor-1'); // the resolved actor id
       expect(params[2]).toBe('0.1');
       expect(params[3]).toBe('GIT_REPO'); // sourceType default
       expect(params[7]).toBe(JSON.stringify({ FOO: 'bar' }));
+      expect(mockClientRelease).toHaveBeenCalledOnce();
+    });
+
+    // Found by the input robustness suite (#217): the unique violation
+    // answered 500.
+    it('answers 409 version-already-exists for an existing versionNumber', async () => {
+      answerVersionTx(createVersionRow(), [{ '?column?': 1 }]);
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/acts/actor-1/versions',
+        payload: { versionNumber: '0.1', buildTag: 'latest' },
+      });
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.type).toBe('version-already-exists');
+      const sqls = txCalls().map(([sql]) => sql);
+      expect(sqls.some((sql) => sql.includes('INSERT INTO'))).toBe(false);
+      expect(sqls.some((sql) => sql.includes('UPDATE actor_versions'))).toBe(false);
+      expect(sqls.at(-1)).toBe('ROLLBACK');
+      expect(mockClientRelease).toHaveBeenCalledOnce();
+    });
+
+    it('rolls back and releases the client when the insert fails', async () => {
+      mockClientQuery.mockImplementation(async (sql: string) => {
+        if (sql.includes('INSERT INTO')) throw new Error('boom');
+        return { rows: [] };
+      });
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v2/acts/actor-1/versions',
+        payload: { versionNumber: '0.1' },
+      });
+
+      expect(response.statusCode).toBe(500);
+      expect(txCalls().at(-1)[0]).toBe('ROLLBACK');
+      expect(mockClientRelease).toHaveBeenCalledOnce();
     });
 
     it("accepts Apify's array envVars (what apify-client 3 sends) and stores the map", async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [createVersionRow()] });
+      answerVersionTx(createVersionRow());
 
       const response = await app.inject({
         method: 'POST',
@@ -168,8 +228,7 @@ describe('Registry Routes', () => {
       });
 
       expect(response.statusCode).toBe(201);
-      const [, params] = mockQuery.mock.calls[0] as [string, unknown[]];
-      expect(params[7]).toBe(JSON.stringify({ FOO: 'bar', BAZ: 'qux' }));
+      expect(insertParams()[7]).toBe(JSON.stringify({ FOO: 'bar', BAZ: 'qux' }));
     });
 
     it.each([
@@ -197,10 +256,11 @@ describe('Registry Routes', () => {
       expect(response.statusCode).toBe(404);
       expect(response.json().error.type).toBe('record-not-found');
       expect(mockQuery).not.toHaveBeenCalled();
+      expect(mockClientQuery).not.toHaveBeenCalled();
     });
 
-    it('stores null env vars when none are provided', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [createVersionRow({ env_vars: null })] });
+    it('stores null env vars and clears no tag when none are provided', async () => {
+      answerVersionTx(createVersionRow({ env_vars: null }));
 
       await app.inject({
         method: 'POST',
@@ -208,8 +268,8 @@ describe('Registry Routes', () => {
         payload: { versionNumber: '0.2' },
       });
 
-      const [, params] = mockQuery.mock.calls[0] as [string, unknown[]];
-      expect(params[7]).toBeNull();
+      expect(insertParams()[7]).toBeNull();
+      expect(txCalls().some(([sql]) => sql.includes('UPDATE actor_versions'))).toBe(false);
     });
   });
 
