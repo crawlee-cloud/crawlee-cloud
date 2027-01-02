@@ -53,6 +53,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@crawlee-cloud/runner-protocol": "*",
     "typescript": "^5.7.2",
     "vitest": "^4.1.12",
     "zod": "^4.6.7"

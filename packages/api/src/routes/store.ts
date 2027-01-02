@@ -13,7 +13,7 @@ import { query } from '../db/index.js';
 import { escapeLikePattern } from '../db/like.js';
 import { authenticate } from '../auth/middleware.js';
 import { selectDefaultInputSchemas } from '../lib/builds.js';
-import { StoreListQuerySchema } from '@crawlee-cloud/contract';
+import { StoreListQuerySchema, listPage, type StoreActor } from '@crawlee-cloud/contract';
 
 export interface StoreActorRow {
   id: string;
@@ -48,7 +48,10 @@ export function storeInputSchema(input: unknown): Record<string, unknown> | null
  * one: Apify's spec types it as an optional object, not nullable, so "no
  * schema" is an absent key.
  */
-export function formatStoreItem(row: StoreActorRow, inputSchema?: Record<string, unknown> | null) {
+export function formatStoreItem(
+  row: StoreActorRow,
+  inputSchema?: Record<string, unknown> | null
+): StoreActor<Date> {
   return {
     id: row.id,
     name: row.name,
@@ -170,16 +173,17 @@ export const storeRoutes: FastifyPluginAsync = async (fastify) => {
       : undefined;
 
     return {
-      data: {
-        total: parseInt(countResult.rows[0]?.total ?? '0', 10),
-        count: rows.length,
-        offset: q.offset,
-        limit: q.limit,
-        desc: false,
-        items: rows.map((row) =>
+      data: listPage(
+        rows.map((row) =>
           formatStoreItem(row, schemas ? storeInputSchema(schemas.get(row.id)) : undefined)
         ),
-      },
+        {
+          total: parseInt(countResult.rows[0]?.total ?? '0', 10),
+          offset: q.offset,
+          limit: q.limit,
+          desc: false,
+        }
+      ),
     };
   });
 };

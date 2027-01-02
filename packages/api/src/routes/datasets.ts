@@ -13,7 +13,7 @@ import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.j
 import { authenticate } from '../auth/middleware.js';
 import { config } from '../config.js';
 import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
-import { CreateDatasetSchema } from '@crawlee-cloud/contract';
+import { CreateDatasetSchema, listPage, type Dataset } from '@crawlee-cloud/contract';
 
 interface DatasetRow {
   id: string;
@@ -59,15 +59,11 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
     const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
 
     return {
-      data: {
-        total,
-        count: pageResult.rows.length,
-        offset,
-        limit,
-        // Newest first, always (see ORDER BY above).
-        desc: true,
-        items: pageResult.rows.map((row) => formatDataset(row, publicUrls(request))),
-      },
+      // Newest first, always (see ORDER BY above).
+      data: listPage(
+        pageResult.rows.map((row) => formatDataset(row, publicUrls(request))),
+        { total, offset, limit, desc: true }
+      ),
     };
   });
 
@@ -301,7 +297,7 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
   });
 };
 
-function formatDataset(row: DatasetRow, urls: PublicUrls) {
+function formatDataset(row: DatasetRow, urls: PublicUrls): Dataset<Date> {
   return {
     id: row.id,
     name: row.name,

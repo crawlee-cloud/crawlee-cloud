@@ -21,7 +21,7 @@ import { ZodError } from 'zod';
 import { pool } from '../db/index.js';
 import { optionalAuth, authenticate } from '../auth/middleware.js';
 import { decryptProxyPassword, encryptProxyPassword } from '../lib/proxy-crypto.js';
-import { UpdateUserSchema } from '@crawlee-cloud/contract';
+import { UpdateUserSchema, type UserMe } from '@crawlee-cloud/contract';
 
 /**
  * `plan` in Apify's shape (an object; apify-client 3 rejects the bare
@@ -53,7 +53,7 @@ export const usersRoutes: FastifyPluginAsync = async (fastify) => {
           profile: {},
           isPaidUser: false,
           plan: USER_PLAN,
-        },
+        } satisfies UserMe,
       };
     }
 
@@ -75,7 +75,7 @@ export const usersRoutes: FastifyPluginAsync = async (fastify) => {
 
     // `username` is the URL- and tool-name-safe slug (src/auth/username.ts);
     // before #110 it carried the email, which now has its own field.
-    const data: Record<string, unknown> = {
+    const data: UserMe = {
       id: request.user.id,
       username: u.username,
       // Run tokens (actor code, possibly third-party) don't get the owner's
