@@ -23,6 +23,7 @@
 import type { FastifyReply } from 'fastify';
 import { listDatasetItems, iterateDatasetItems, countDatasetItems } from '../storage/s3.js';
 import { buildItemProjection, isTrueQuery, parseKeyList } from '@crawlee-cloud/contract';
+import { parseOffsetQuery } from './pagination.js';
 
 export interface DatasetItemsQuery {
   offset?: string;
@@ -168,7 +169,7 @@ export async function sendDatasetItems(
   // skips from the end — Apify's desc+offset semantics.
   if (q.limit === undefined || q.limit === '') {
     const total = await knownTotal();
-    const fullOffset = Math.max(0, parseInt(q.offset || '0', 10) || 0);
+    const fullOffset = parseOffsetQuery(q.offset);
     return streamJsonArray(
       reply,
       {
@@ -182,7 +183,7 @@ export async function sendDatasetItems(
     );
   }
 
-  const offset = Math.max(0, parseInt(q.offset || '0', 10) || 0);
+  const offset = parseOffsetQuery(q.offset);
   const limit = Math.min(1000, Math.max(1, parseInt(q.limit, 10) || 100));
 
   // Pass total = dataset.item_count so listDatasetItems can short-circuit

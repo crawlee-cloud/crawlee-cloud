@@ -14,6 +14,8 @@ import { authenticate } from '../auth/middleware.js';
 import { config } from '../config.js';
 import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
 import { CreateDatasetSchema } from '@crawlee-cloud/contract';
+import { parseOffsetQuery } from '../lib/pagination.js';
+import { JsonTooDeepError, parseJsonWithDepthLimit } from '../lib/json-depth.js';
 
 interface DatasetRow {
   id: string;
@@ -34,7 +36,7 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get<{
     Querystring: { offset?: string; limit?: string; q?: string };
   }>('/datasets', async (request, _reply) => {
-    const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
+    const offset = parseOffsetQuery(request.query.offset);
     const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     const params: unknown[] = [request.user!.id];
@@ -217,8 +219,10 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
     if (Buffer.isBuffer(body)) {
       const bufferContent = body.toString('utf-8');
       try {
-        body = JSON.parse(bufferContent);
-      } catch {
+        body = parseJsonWithDepthLimit(bufferContent);
+      } catch (err) {
+        // Nested too deep: a 400, like a JSON body (lib/json-depth.ts).
+        if (err instanceof JsonTooDeepError) throw err;
         // If not valid JSON, treat as single item
         body = { raw: bufferContent };
       }

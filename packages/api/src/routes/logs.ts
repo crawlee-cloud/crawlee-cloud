@@ -11,6 +11,15 @@ import { query } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
 import { zBoolQuery } from '@crawlee-cloud/contract';
 import { z } from 'zod';
+import { parseOffsetQuery } from '../lib/pagination.js';
+
+/**
+ * Largest stored log entry (the JSON of `{ timestamp, level, message }`), in
+ * UTF-8 bytes. A run keeps its last 1000 entries and a read returns up to
+ * 2000, so without a bound one read could move the 10 MiB body limit a
+ * thousand times over. 16 KiB holds any real log line, stack traces included.
+ */
+export const MAX_LOG_ENTRY_BYTES = 16 * 1024;
 
 // Any JSON object. No body, `null`, an array or a scalar used to reach the
 // destructuring below and answer 500; now they are a 400.
@@ -56,6 +65,15 @@ export const logsRoutes: FastifyPluginAsync = async (fastify) => {
     };
 
     const logEntry = JSON.stringify({ timestamp, level, message });
+    if (Buffer.byteLength(logEntry) > MAX_LOG_ENTRY_BYTES) {
+      reply.status(400);
+      return {
+        error: {
+          type: 'invalid-input',
+          message: `A log entry must be at most ${MAX_LOG_ENTRY_BYTES} bytes serialized`,
+        },
+      };
+    }
 
     // Store in Redis list (capped at 1000 entries)
     await redis.rpush(`logs:${runId}`, logEntry);
@@ -103,8 +121,7 @@ export const logsRoutes: FastifyPluginAsync = async (fastify) => {
       // runs read from the bottom — that's where the error is.
       offset = Math.max(0, total - limit);
     } else {
-      const requested = parseInt(request.query.offset || '0', 10);
-      offset = Math.max(0, Number.isFinite(requested) ? requested : 0);
+      offset = parseOffsetQuery(request.query.offset);
     }
 
     const stop = Math.min(total - 1, offset + limit - 1);

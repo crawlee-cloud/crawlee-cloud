@@ -44,7 +44,8 @@ export async function createTestApp(): Promise<FastifyInstance> {
   const { initRedis } = await import('../../src/storage/redis.js');
   const { authRoutes } = await import('../../src/routes/auth.js');
   const { registerV2Routes } = await import('../../src/routes/index.js');
-  const { API_BODY_LIMIT, configureHttp } = await import('../../src/http-setup.js');
+  const { API_BODY_LIMIT, configureHttp, platformClientErrorHandler } =
+    await import('../../src/http-setup.js');
 
   await initDatabase();
   await initS3();
@@ -56,6 +57,8 @@ export async function createTestApp(): Promise<FastifyInstance> {
     logger: false,
     bodyLimit: API_BODY_LIMIT,
     maxParamLength: MAX_PARAM_LENGTH,
+    // Node's pre-routing errors (431, 408, bad HTTP) in the platform envelope.
+    clientErrorHandler: platformClientErrorHandler,
   });
 
   // Same plugins, parsers, and error handler as production (src/index.ts).

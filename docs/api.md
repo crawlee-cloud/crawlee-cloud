@@ -380,6 +380,19 @@ All successful responses wrap data in a `data` field:
 }
 ```
 
+### Request Limits
+
+| Limit                                                                 | Value                        | Over the limit                                            |
+| --------------------------------------------------------------------- | ---------------------------- | --------------------------------------------------------- |
+| Request body                                                          | 10 MiB                       | `413`                                                     |
+| JSON nesting of a body (arrays and objects)                           | 512 levels                   | `400 invalid-input`                                       |
+| Request line and headers (a long query string counts)                 | 16 KiB (Node's default)      | `431 request-header-too-large`                            |
+| `offset` on list routes (`GET /v2/actor-runs`: 1,000,000, else `400`) | 2^32                         | Clamped to 2^32 (the page is empty)                       |
+| One log entry (`POST /v2/actor-runs/{id}/logs`)                       | 16 KiB as stored JSON        | `400 invalid-input`                                       |
+| A schedule's `input`                                                  | 1 MiB serialized, JSONB-safe | `400 validation_error` (also a NUL or unpaired surrogate) |
+
+`POST /v2/acts/{id}/versions` with a `versionNumber` the Actor already has returns `409 version-already-exists`; a `buildTag` another version holds moves to the new version.
+
 ### Validation Errors
 
 Invalid request bodies return a 400 with Zod validation details:
@@ -415,4 +428,5 @@ A route that does not exist returns `404` with type `page-not-found` (`"message"
 | `401`     | Authentication required         |
 | `404`     | Resource not found              |
 | `409`     | Conflict (e.g., locked request) |
+| `431`     | Request headers too large       |
 | `500`     | Internal server error           |

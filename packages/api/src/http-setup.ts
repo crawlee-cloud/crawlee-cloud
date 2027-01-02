@@ -8,13 +8,15 @@
  * form/binary uploads, ZodError → 400). Create the Fastify instance with
  * `bodyLimit: API_BODY_LIMIT` for the same reason.
  */
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyServerOptions } from 'fastify';
+import http from 'node:http';
 import cors from '@fastify/cors';
 import compress from '@fastify/compress';
 import pg from 'pg';
 import { ZodError } from 'zod';
 import { config } from './config.js';
 import { setPlatformNotFoundHandler } from './routes/not-found.js';
+import { JsonTooDeepError, jsonExceedsDepth } from './lib/json-depth.js';
 
 /**
  * SQLSTATEs Postgres raises for text it cannot store: a NUL character in a
@@ -49,6 +51,20 @@ export async function configureHttp(app: FastifyInstance): Promise<void> {
 
   // Enable compression/decompression (handles gzip request bodies from SDK)
   await app.register(compress, { global: true });
+
+  // JSON bodies: Fastify's own parser (empty-body, invalid-JSON and
+  // prototype-poisoning checks unchanged), after a nesting bound. A body
+  // nested thousands deep parsed fine and then overflowed the stack when
+  // serialized again (500); see lib/json-depth.ts.
+  const defaultJsonParser = app.getDefaultJsonParser('error', 'error');
+  app.removeContentTypeParser('application/json');
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    if (jsonExceedsDepth(body as string)) {
+      done(new JsonTooDeepError(), undefined);
+      return;
+    }
+    void defaultJsonParser(req, body as string, done);
+  });
 
   // Add content type parsers for Apify SDK compatibility
   // The SDK sends form-urlencoded for some endpoints
@@ -87,6 +103,12 @@ export async function configureHttp(app: FastifyInstance): Promise<void> {
       });
     }
 
+    if (error instanceof JsonTooDeepError) {
+      return reply.status(400).send({
+        error: { type: 'invalid-input', message: error.message },
+      });
+    }
+
     if (error instanceof pg.DatabaseError && PG_UNSTORABLE_TEXT_CODES.has(error.code ?? '')) {
       return reply.status(400).send({
         error: {
@@ -114,3 +136,38 @@ export async function configureHttp(app: FastifyInstance): Promise<void> {
   // Unknown routes get the platform error envelope (page-not-found).
   setPlatformNotFoundHandler(app);
 }
+
+/**
+ * Answers the errors Node's HTTP parser raises before a request reaches
+ * Fastify (headers over the 16 KiB limit, a request timeout, malformed HTTP)
+ * with the platform error envelope. Fastify's default handler writes the same
+ * statuses with no `error.type`. Pass it as `clientErrorHandler` when
+ * creating the Fastify instance, like `bodyLimit`.
+ */
+export const platformClientErrorHandler: NonNullable<FastifyServerOptions['clientErrorHandler']> =
+  function (err, socket) {
+    // A reset or destroyed socket has nobody to answer.
+    if ((err as NodeJS.ErrnoException).code === 'ECONNRESET' || socket.destroyed) return;
+
+    const code = (err as NodeJS.ErrnoException).code;
+    const [status, type, message] =
+      code === 'ERR_HTTP_REQUEST_TIMEOUT'
+        ? [408, 'request-timeout', 'The request was not received in time']
+        : code === 'HPE_HEADER_OVERFLOW'
+          ? [
+              431,
+              'request-header-too-large',
+              'The request line and headers must be at most 16 KiB (a long query string counts)',
+            ]
+          : [400, 'invalid-request', 'The request is not valid HTTP'];
+    const body = JSON.stringify({ error: { type, message } });
+    if (socket.writable) {
+      socket.write(
+        `HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\n` +
+          `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+          `Content-Type: application/json; charset=utf-8\r\n` +
+          `Connection: close\r\n\r\n${body}`
+      );
+    }
+    socket.destroy(err);
+  };

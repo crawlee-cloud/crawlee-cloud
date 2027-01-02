@@ -17,6 +17,7 @@ import {
 import { authenticate } from '../auth/middleware.js';
 import { publicUrls, consoleUrl, recordUrl, type PublicUrls } from '../lib/public-urls.js';
 import { CreateKeyValueStoreSchema } from '@crawlee-cloud/contract';
+import { parseOffsetQuery } from '../lib/pagination.js';
 
 interface KVStoreRow {
   id: string;
@@ -36,7 +37,7 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get<{
     Querystring: { offset?: string; limit?: string; q?: string };
   }>('/key-value-stores', async (request) => {
-    const offset = Math.max(0, parseInt(request.query.offset || '0', 10) || 0);
+    const offset = parseOffsetQuery(request.query.offset);
     const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
 
     const params: unknown[] = [request.user!.id];
