@@ -24,7 +24,7 @@ import { authenticate } from '../auth/middleware.js';
 import { invalidateApiKey } from '../auth/api-key-cache.js';
 
 const loginSchema = z.object({
-  email: z.string().email(),
+  email: z.email(),
   password: z.string(),
 });
 

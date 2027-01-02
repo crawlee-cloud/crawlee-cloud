@@ -1,12 +1,11 @@
 import { z } from 'zod';
+import {
+  STORE_DEFAULT_LIMIT,
+  STORE_MAX_LIMIT,
+  STORE_MAX_LIMIT_WITH_INPUT_SCHEMA,
+  STORE_MAX_OFFSET,
+} from '../constants.js';
 import { zBoolQuery } from './common.js';
-
-export const STORE_DEFAULT_LIMIT = 10;
-export const STORE_MAX_LIMIT = 100;
-// Apify's cap when items carry their input schema (the MCP server's
-// MAX_LIMIT_WITH_INPUT_SCHEMA): schemas can be large.
-export const STORE_MAX_LIMIT_WITH_INPUT_SCHEMA = 10;
-export const STORE_MAX_OFFSET = 1_000_000;
 
 /**
  * A string query param. Fastify parses a repeated param (`?a=x&a=y`) into an

@@ -10,6 +10,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./helpers": {
+      "types": "./dist/helpers.d.ts",
+      "import": "./dist/helpers.js",
+      "default": "./dist/helpers.js"
     }
   },
   "files": [
@@ -45,11 +50,11 @@
     "node": ">=20.0.0"
   },
   "peerDependencies": {
-    "zod": "^3.24.0"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "typescript": "^5.7.2",
     "vitest": "^4.1.12",
-    "zod": "^3.24.0"
+    "zod": "^4.6.7"
   }
 }

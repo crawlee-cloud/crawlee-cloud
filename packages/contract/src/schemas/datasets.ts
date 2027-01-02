@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { zBoolQuery } from './common.js';
 
 export const CreateDatasetSchema = z.object({
   name: z
@@ -11,3 +12,13 @@ export const CreateDatasetSchema = z.object({
     )
     .optional(),
 });
+
+/**
+ * Boolean list-items query flag (`desc`, `clean`, ...) via the shared
+ * zBoolQuery (`1`/`0`/`true`/`false`; anything else throws a ZodError, a 400
+ * validation_error). Absent or empty is false: like `fields=`, apify-client
+ * may serialize an unset flag as an empty string.
+ */
+export function isTrueQuery(value: string | undefined): boolean {
+  return zBoolQuery.parse(value === '' ? undefined : value) ?? false;
+}
