@@ -12,15 +12,18 @@ WORKDIR /app
 COPY package*.json ./
 COPY packages/api/package*.json ./packages/api/
 COPY packages/contract/package*.json ./packages/contract/
+COPY packages/runner-protocol/package*.json ./packages/runner-protocol/
 
-RUN npm ci --workspace=@crawlee-cloud/api --workspace=@crawlee-cloud/contract --ignore-scripts
+RUN npm ci --workspace=@crawlee-cloud/api --workspace=@crawlee-cloud/contract --workspace=@crawlee-cloud/runner-protocol --ignore-scripts
 
 # Copy source and build
 COPY tsconfig.base.json ./
 COPY packages/contract ./packages/contract
+COPY packages/runner-protocol ./packages/runner-protocol
 COPY packages/api ./packages/api
 
 RUN npm run build --workspace=@crawlee-cloud/contract && \
+  npm run build --workspace=@crawlee-cloud/runner-protocol && \
   npm run build --workspace=@crawlee-cloud/api
 
 # Stage 2: Production
@@ -38,9 +41,11 @@ COPY --from=builder /app/packages/api/package*.json ./packages/api/
 COPY --from=builder /app/packages/api/dist ./packages/api/dist
 COPY --from=builder /app/packages/contract/package*.json ./packages/contract/
 COPY --from=builder /app/packages/contract/dist ./packages/contract/dist
+COPY --from=builder /app/packages/runner-protocol/package*.json ./packages/runner-protocol/
+COPY --from=builder /app/packages/runner-protocol/dist ./packages/runner-protocol/dist
 
 # Install production dependencies only
-RUN npm ci --omit=dev --workspace=@crawlee-cloud/api --workspace=@crawlee-cloud/contract --ignore-scripts
+RUN npm ci --omit=dev --workspace=@crawlee-cloud/api --workspace=@crawlee-cloud/contract --workspace=@crawlee-cloud/runner-protocol --ignore-scripts
 
 USER nodejs
 

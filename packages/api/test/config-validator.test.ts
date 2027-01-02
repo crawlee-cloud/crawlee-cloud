@@ -186,3 +186,53 @@ describe('assertPlatformConfig', () => {
     expect(() => assertPlatformConfig()).toThrow(/\{userId\}/);
   });
 });
+
+describe('runner protocol v2 config', () => {
+  const m = mockConfig as typeof mockConfig & Record<string, unknown>;
+  beforeEach(() => {
+    secureBaseline();
+    Object.assign(m, {
+      runnerProtocolV2: true,
+      runnerV2ActorApiUrl: 'https://api.example.com',
+      runnerV2JobSpecSigningKey: undefined,
+      runnerV2WorkspaceId: 'default',
+    });
+  });
+  afterEach(() => {
+    m.runnerProtocolV2 = false;
+  });
+
+  it('is silent when v2 is off', async () => {
+    m.runnerProtocolV2 = false;
+    const { runnerV2ConfigProblems } = await import('../src/config-validator.js');
+    expect(runnerV2ConfigProblems()).toEqual([]);
+  });
+
+  it('needs the actor API URL, a valid signing seed and a plain workspace id', async () => {
+    const { runnerV2ConfigProblems } = await import('../src/config-validator.js');
+    expect(runnerV2ConfigProblems()).toEqual([]);
+    m.runnerV2ActorApiUrl = undefined;
+    m.runnerV2JobSpecSigningKey = 'not-a-seed';
+    m.runnerV2WorkspaceId = 'has spaces';
+    const problems = runnerV2ConfigProblems();
+    expect(problems).toHaveLength(3);
+    expect(problems.join('\n')).toMatch(/RUNNER_V2_ACTOR_API_URL/);
+    expect(problems.join('\n')).toMatch(/RUNNER_V2_JOBSPEC_SIGNING_KEY/);
+    expect(problems.join('\n')).toMatch(/RUNNER_V2_WORKSPACE_ID/);
+    m.runnerV2JobSpecSigningKey = Buffer.alloc(32, 7).toString('base64');
+    m.runnerV2ActorApiUrl = 'https://api.example.com';
+    m.runnerV2WorkspaceId = 'default';
+    expect(runnerV2ConfigProblems()).toEqual([]);
+  });
+
+  it('requires an explicit signing key in production', () => {
+    m.nodeEnv = 'production';
+    expect(
+      validateSecurityConfig().errors.some((e) => e.includes('RUNNER_V2_JOBSPEC_SIGNING_KEY'))
+    ).toBe(true);
+    m.runnerV2JobSpecSigningKey = Buffer.alloc(32, 7).toString('base64');
+    expect(
+      validateSecurityConfig().errors.some((e) => e.includes('RUNNER_V2_JOBSPEC_SIGNING_KEY'))
+    ).toBe(false);
+  });
+});

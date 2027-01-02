@@ -82,6 +82,27 @@ export interface Config {
    * resource's API URL instead.
    */
   dashboardUrl: string | undefined;
+
+  /**
+   * RUNNER_PROTOCOL_V2: host runner protocol v2 in this API (src/runner-v2/):
+   * enrollment, the runners' WebSocket and dispatch of READY runs to v2
+   * runners. Off by default; off, nothing of it is registered or started.
+   */
+  runnerProtocolV2: boolean;
+  /**
+   * RUNNER_V2_JOBSPEC_SIGNING_KEY: base64 of the 32-byte Ed25519 seed the
+   * host signs job specs with (runners pin its public half at enrollment).
+   * Required in production when v2 is on; elsewhere, generated at the first
+   * start and kept in the database.
+   */
+  runnerV2JobSpecSigningKey: string | undefined;
+  /**
+   * RUNNER_V2_ACTOR_API_URL: the API base URL Actor containers on v2 runners
+   * are given (APIFY_API_BASE_URL); falls back to PUBLIC_API_URL.
+   */
+  runnerV2ActorApiUrl: string | undefined;
+  /** RUNNER_V2_WORKSPACE_ID: the workspace id runners enroll into (default `default`). */
+  runnerV2WorkspaceId: string;
 }
 
 const isDevelopment = process.env.NODE_ENV !== 'production';
@@ -234,4 +255,11 @@ export const config: Config = {
 
   publicApiUrl: envBaseUrl('PUBLIC_API_URL', { stripV2: true }),
   dashboardUrl: envBaseUrl('DASHBOARD_URL'),
+
+  runnerProtocolV2: envBool('RUNNER_PROTOCOL_V2', false),
+  runnerV2JobSpecSigningKey: envOptional('RUNNER_V2_JOBSPEC_SIGNING_KEY') || undefined,
+  runnerV2ActorApiUrl:
+    envBaseUrl('RUNNER_V2_ACTOR_API_URL', { stripV2: true }) ??
+    envBaseUrl('PUBLIC_API_URL', { stripV2: true }),
+  runnerV2WorkspaceId: envOptional('RUNNER_V2_WORKSPACE_ID') || 'default',
 };

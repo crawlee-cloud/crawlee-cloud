@@ -11,7 +11,7 @@ docker run -d --name runner --restart unless-stopped \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v runner-data:/data \
   -e RUNNER_API_URL=https://<your API host> \
-  -e RUNNER_ENROLL_TOKEN=<one-time token from the dashboard> \
+  -e RUNNER_ENROLL_TOKEN=<one-time token: POST /v2/runners/enrollment-tokens> \
   -e RUNNER_ALLOWED_IMAGES='ghcr.io/<your-org>/*' \
   <runner image built from docker/Dockerfile.runner-v2>
 ```

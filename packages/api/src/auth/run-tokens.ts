@@ -35,9 +35,11 @@
  * replica.
  *
  * KEEP-IN-SYNC with packages/runner/src/run-token.ts: prefix and hashing
- * (SHA-256 hex of the raw token).
+ * (SHA-256 hex of the raw token), and mintRunToken's statement and expiry
+ * (the runner protocol v2 host mints here what the v1 runner mints there).
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { nanoid } from 'nanoid';
 import { pool } from '../db/index.js';
 
 export const RUN_TOKEN_PREFIX = 'cpr_';
@@ -73,6 +75,33 @@ export async function validateRunToken(
   );
   const row = result.rows[0];
   return row ? { userId: row.user_id, runId: row.run_id, running: row.status === 'RUNNING' } : null;
+}
+
+/** Added to the run timeout for the hard expiry (the runner's RUN_TOKEN_EXPIRY_GRACE_SECS). */
+export const RUN_TOKEN_EXPIRY_GRACE_SECS = 3600;
+
+/**
+ * Create a token for `run` and return the raw value, replacing any earlier
+ * token of the run. Throws when the run has no owner; the caller must then
+ * fail the run rather than fall back to any shared key. Used by the runner
+ * protocol v2 host (src/runner-v2/job-spec.ts), which builds the container
+ * environment itself.
+ */
+export async function mintRunToken(run: {
+  id: string;
+  user_id: string | null;
+  timeout_secs: number | null;
+}): Promise<string> {
+  if (!run.user_id) throw new Error(`Run ${run.id} has no owner; cannot issue a run token`);
+  const token = RUN_TOKEN_PREFIX + randomBytes(32).toString('hex');
+  const expirySecs = (run.timeout_secs || 3600) + RUN_TOKEN_EXPIRY_GRACE_SECS;
+  await pool.query(
+    `WITH replaced AS (DELETE FROM run_tokens WHERE run_id = $2)
+     INSERT INTO run_tokens (id, run_id, user_id, token_sha256, expires_at)
+     VALUES ($1, $2, $3, $4, NOW() + make_interval(secs => $5))`,
+    [nanoid(), run.id, run.user_id, hashRunToken(token), expirySecs]
+  );
+  return token;
 }
 
 /**

@@ -328,11 +328,15 @@ export async function claimNextRun(
     WHERE id = (
       SELECT id FROM runs
       WHERE status = 'READY' AND (run_after IS NULL OR run_after <= NOW())
+        -- taken by the API's runner protocol v2 host (RUNNER_PROTOCOL_V2):
+        -- a v2 runner executes it, this runner must not
+        AND dispatch_protocol IS NULL
         AND ($4::int IS NULL OR (
           LEAST(COALESCE(memory_mbytes, $5), $6) <= $4
           AND NOT EXISTS (
             SELECT 1 FROM runs starved
             WHERE starved.status = 'READY'
+              AND starved.dispatch_protocol IS NULL
               AND (starved.run_after IS NULL OR starved.run_after <= NOW())
               AND LEAST(COALESCE(starved.memory_mbytes, $5), $6) > $4
               AND GREATEST(starved.created_at, COALESCE(starved.run_after, starved.created_at))

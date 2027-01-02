@@ -18,6 +18,7 @@ import { registerHealthRoutes } from './health.js';
 import { getApiVersion } from './version.js';
 import { isLongPollRequest } from './lib/wait-for-terminal.js';
 import { MAX_PARAM_LENGTH } from './lib/resolve-actor.js';
+import { registerRunnerV2Routes, startRunnerV2Host, stopRunnerV2Host } from './runner-v2/index.js';
 
 // Validate security configuration at startup
 enforceSecurityConfig();
@@ -64,6 +65,9 @@ await authRoutes(app);
 
 // Register v2 API routes
 await registerV2Routes(app);
+
+// Runner protocol v2 (opt-in): enrollment, the runners' WebSocket, admin routes
+if (config.runnerProtocolV2) await registerRunnerV2Routes(app);
 
 // Health check routes (liveness + readiness)
 registerHealthRoutes(app);
@@ -121,6 +125,9 @@ async function start() {
   // Start auto-scaler (disabled by default, no-op when SCALER_ENABLED != true)
   await initScaler();
 
+  // Host runner protocol v2 (no-op unless RUNNER_PROTOCOL_V2=true)
+  await startRunnerV2Host();
+
   await app.listen({ port: config.port, host: '0.0.0.0' });
   console.log(`Server on http://0.0.0.0:${String(config.port)}`);
 }
@@ -148,6 +155,8 @@ function setupGracefulShutdown(): void {
       unregisterRetention();
       const { stopScaler } = await import('./scaler/index.js');
       stopScaler();
+      // saves the runner protocol v2 state and closes runner sockets (they reconnect)
+      await stopRunnerV2Host();
 
       // 2. Close HTTP server (drain in-flight requests)
       await app.close();

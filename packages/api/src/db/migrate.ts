@@ -510,6 +510,54 @@ CREATE TABLE IF NOT EXISTS run_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_run_tokens_run ON run_tokens(run_id);
 
+-- Runner protocol v2 (RUNNER_PROTOCOL_V2, src/runner-v2/). Created whether
+-- or not v2 is on, so switching it on needs no migration.
+--
+-- runs.dispatch_protocol: 'v2' once the v2 host has taken a READY run. The
+-- v1 runner's claim skips such rows (packages/runner/src/queue.ts), so a run
+-- is executed by exactly one kind of runner. NULL for every other run.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS dispatch_protocol TEXT;
+CREATE INDEX IF NOT EXISTS idx_runs_dispatch_protocol
+  ON runs(status) WHERE dispatch_protocol IS NOT NULL;
+
+-- One-time enrollment tokens (only their SHA-256 is stored), optionally
+-- bound to one machine id. runner_id is set when a runner enrolled with it:
+-- a retry with the same keys gets the same runner back.
+CREATE TABLE IF NOT EXISTS runner_v2_enroll_tokens (
+  id VARCHAR(21) PRIMARY KEY,
+  token_sha256 TEXT NOT NULL UNIQUE,
+  machine_id TEXT,
+  name TEXT,
+  created_by VARCHAR(21) REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  runner_id VARCHAR(21)
+);
+
+-- Enrolled runners: the public halves of their keys (raw, base64). A removed
+-- runner keeps its row (removed_at) so its connections are refused for good.
+CREATE TABLE IF NOT EXISTS runner_v2_runners (
+  id VARCHAR(21) PRIMARY KEY,
+  name TEXT,
+  machine_id TEXT,
+  signing_key TEXT NOT NULL,
+  encryption_key TEXT NOT NULL,
+  token_id VARCHAR(21),
+  enrolled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  removed_at TIMESTAMPTZ,
+  removed_reason TEXT
+);
+
+-- The host's own records: 'state' (the runner-protocol state machine, plain
+-- JSON) and 'jobspec_signing_seed' (the generated signing key, only when
+-- RUNNER_V2_JOBSPEC_SIGNING_KEY is unset outside production).
+CREATE TABLE IF NOT EXISTS runner_v2_host (
+  key TEXT PRIMARY KEY,
+  value JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- image_repository_owners (actor image ownership) is created and backfilled
 -- by migrateImageOwnership() in src/lib/image-ownership.ts, after this
 -- schema: grandfathering needs the TypeScript image-reference parser.
