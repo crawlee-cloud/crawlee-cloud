@@ -1,0 +1,347 @@
+{
+  "$comment": "Differences between the last release and this checkout that are intended. run.mjs fails on any difference no entry explains, and on any entry that explains nothing. request: id pattern(s) from requests.json (* = any characters); path: dot path into { status, contentType, body } (* = one segment, ** = any); kind: added | removed | changed (optional). changelog names the CHANGELOG entry (section: bold lead) or says it has none; pr is the pull request that made the change. volatile: paths dropped from both answers before the diff (values that differ between two requests by nature: read timestamps bumped by the previous request, latencies, ages).",
+  "volatile": [
+    "body.**.accessedAt",
+    "body.data.storage.*.latencyMs",
+    "body.data.queue.oldestReadyAgeMs"
+  ],
+  "differences": [
+    {
+      "request": "*",
+      "path": "body.data.**.consoleUrl",
+      "kind": "added",
+      "reason": "consoleUrl on datasets, key-value stores, request queues and runs",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "kvs-keys*",
+      "path": "body.data.items.*.recordPublicUrl",
+      "kind": "added",
+      "reason": "recordPublicUrl on every listed key",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["run-get-*", "runs-list*", "acts-runs*"],
+      "path": "body.data.**.meta",
+      "kind": "added",
+      "reason": "meta.origin on runs; rows from before the migration (runs.origin NULL) read as API",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["acts-build*", "actor-builds-*"],
+      "path": "body.data.**.meta.origin",
+      "kind": "added",
+      "reason": "meta (with origin) on builds",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["run-get-*", "runs-list*", "acts-runs*"],
+      "path": "body.data.**.options.build",
+      "kind": "added",
+      "reason": "options.build on runs",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["run-get-*", "runs-list*", "acts-runs*"],
+      "path": "body.data.**.options.diskMbytes",
+      "kind": "added",
+      "reason": "options.diskMbytes on runs",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["run-get-*", "runs-list*", "acts-runs*"],
+      "path": "body.data.**.executionStartedAt",
+      "kind": "added",
+      "reason": "new executionStartedAt: the runner start, null until a runner claimed the run",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["run-get-ready", "runs-list", "acts-runs"],
+      "path": "body.data.**.startedAt",
+      "kind": "changed",
+      "reason": "a READY run's startedAt is its creation time instead of null",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "acts-get*",
+      "path": "body.data.isPublic",
+      "kind": "added",
+      "reason": "isPublic on actors",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "acts-list*",
+      "path": "body.data.items.*.isPublic",
+      "kind": "added",
+      "reason": "isPublic on actors",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "acts-get*",
+      "path": "body.data.stats",
+      "kind": "added",
+      "reason": "stats on actors",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "acts-get*",
+      "path": "body.data.versions",
+      "kind": "added",
+      "reason": "versions on actors",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["acts-get-bare", "acts-list"],
+      "path": "body.data.**.defaultRunOptions",
+      "kind": "changed",
+      "reason": "defaultRunOptions is an object ({}) instead of null",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["acts-list", "acts-list-user2"],
+      "path": "body.data.items.*.stats.lastRunStartedAt",
+      "kind": "removed",
+      "reason": "stats.lastRunStartedAt on actor list items is left out rather than null when there is none",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "rq-head",
+      "path": "body.data.hadMultipleClients",
+      "kind": "added",
+      "reason": "hadMultipleClients on the queue head",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "schedule*",
+      "path": "body.data.**.actions",
+      "kind": "added",
+      "reason": "actions on schedules",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "schedule*",
+      "path": "body.data.**.isExclusive",
+      "kind": "added",
+      "reason": "isExclusive on schedules",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "users-me*",
+      "path": "body.data.plan",
+      "kind": "changed",
+      "reason": "plan is an object on GET /v2/users/me",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "store",
+      "path": "body.data.items.*.stats.actorReviewCount",
+      "kind": "added",
+      "reason": "review counts in store stats",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "store",
+      "path": "body.data.items.*.stats.actorReviewRating",
+      "kind": "added",
+      "reason": "review counts in store stats",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "store",
+      "path": "body.data.items.*.stats.totalUsers",
+      "kind": "added",
+      "reason": "totalUsers in store stats",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "*",
+      "path": "body.data.desc",
+      "kind": "added",
+      "reason": "desc on list pages",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "acts-builds*",
+      "path": "body.data.count",
+      "kind": "added",
+      "reason": "the actor builds list is paginated (offset, limit, desc, newest first)",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "acts-builds*",
+      "path": "body.data.limit",
+      "kind": "added",
+      "reason": "the actor builds list is paginated",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "acts-builds*",
+      "path": "body.data.offset",
+      "kind": "added",
+      "reason": "the actor builds list is paginated",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": "webhook*",
+      "path": "body.data.**.condition",
+      "kind": "added",
+      "reason": "webhooks carry Apify's condition; a global webhook's condition is {} instead of null",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#152"
+    },
+    {
+      "request": "acts-version*",
+      "path": "body.data.**.envVars",
+      "kind": "changed",
+      "reason": "version envVars is Apify's [{ name, value }] array",
+      "changelog": "API: `apify-client` 3 and Apify SDK 4 compatibility (behaviour change)",
+      "pr": "#182"
+    },
+    {
+      "request": ["run-get-*", "runs-list*", "acts-runs*"],
+      "path": "body.data.**.usageTotalUsd",
+      "kind": "added",
+      "reason": "usageTotalUsd (0) on runs, required by the Apify OpenAPI run schema",
+      "changelog": "not in CHANGELOG",
+      "pr": "#182"
+    },
+    {
+      "request": ["run-get-*", "runs-list*", "acts-runs*"],
+      "path": "body.data.**.containerUrl",
+      "kind": "removed",
+      "reason": "containerUrl is left out rather than null when the run has none",
+      "changelog": "not in CHANGELOG",
+      "pr": "#182"
+    },
+    {
+      "request": ["acts-list", "acts-list-user2"],
+      "path": "body.data.items.*.title",
+      "kind": "removed",
+      "reason": "actor list items leave title out rather than null when the actor has none",
+      "changelog": "not in CHANGELOG",
+      "pr": "#182"
+    },
+    {
+      "request": "kvs-keys*",
+      "path": "body.data.exclusiveStartKey",
+      "kind": "added",
+      "reason": "the keys page echoes exclusiveStartKey (null when none was sent)",
+      "changelog": "not in CHANGELOG",
+      "pr": "#182"
+    },
+    {
+      "request": "kvs-keys",
+      "path": "body.data.nextExclusiveStartKey",
+      "kind": "changed",
+      "reason": "nextExclusiveStartKey is null unless the page is truncated (was the last key of every page)",
+      "changelog": "not in CHANGELOG",
+      "pr": "#182"
+    },
+    {
+      "request": "webhook*",
+      "path": "body.data.**.isAdHoc",
+      "kind": "added",
+      "reason": "isAdHoc on webhooks",
+      "changelog": "not in CHANGELOG",
+      "pr": "#152"
+    },
+    {
+      "request": "webhook*",
+      "path": "body.data.**.headersTemplate",
+      "kind": "added",
+      "reason": "headersTemplate on webhooks (the stored headers as a JSON string)",
+      "changelog": "not in CHANGELOG",
+      "pr": "#152"
+    },
+    {
+      "request": "webhook*",
+      "path": "body.data.**.doNotRetry",
+      "kind": "added",
+      "reason": "doNotRetry on webhooks",
+      "changelog": "not in CHANGELOG",
+      "pr": "#182"
+    },
+    {
+      "request": "webhook*",
+      "path": "body.data.**.ignoreSslErrors",
+      "kind": "added",
+      "reason": "ignoreSslErrors on webhooks",
+      "changelog": "not in CHANGELOG",
+      "pr": "#182"
+    },
+    {
+      "request": "run-cost",
+      "path": "body.data.inputs.apifyCuPrice",
+      "kind": "changed",
+      "reason": "APIFY_CU_PRICE defaults to 0.20 instead of 0.40",
+      "changelog": "API: `APIFY_CU_PRICE` defaults to `0.20` (behaviour change)"
+    },
+    {
+      "request": "run-cost",
+      "path": "body.data.apifyCostUsd",
+      "kind": "changed",
+      "reason": "the Apify estimate follows the 0.20 compute-unit price",
+      "changelog": "API: `APIFY_CU_PRICE` defaults to `0.20` (behaviour change)"
+    },
+    {
+      "request": "run-cost",
+      "path": "body.data.apifyCostPer1kItems",
+      "kind": "changed",
+      "reason": "the Apify estimate follows the 0.20 compute-unit price",
+      "changelog": "API: `APIFY_CU_PRICE` defaults to `0.20` (behaviour change)"
+    },
+    {
+      "request": "run-cost",
+      "path": "body.data.yourCostUsd",
+      "kind": "changed",
+      "reason": "a run with no recorded runner price costs null (unknown) instead of 0",
+      "changelog": "Dashboard: Cost API: unknown, not `$0`, for runners with no recorded price (behaviour change)"
+    },
+    {
+      "request": "run-cost",
+      "path": "body.data.yourCostPer1kItems",
+      "kind": "changed",
+      "reason": "a run with no recorded runner price costs null (unknown) instead of 0",
+      "changelog": "Dashboard: Cost API: unknown, not `$0`, for runners with no recorded price (behaviour change)"
+    },
+    {
+      "request": "run-cost",
+      "path": "body.data.savingsPct",
+      "kind": "changed",
+      "reason": "savingsPct is null when the run cost is unknown",
+      "changelog": "Dashboard: Cost API: unknown, not `$0`, for runners with no recorded price (behaviour change)"
+    },
+    {
+      "request": ["system-info*", "err-user2-system-info"],
+      "path": "body.data.version",
+      "kind": "changed",
+      "reason": "the running version; always differs between two releases",
+      "changelog": "n/a"
+    }
+  ]
+}
