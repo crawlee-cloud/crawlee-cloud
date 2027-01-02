@@ -494,7 +494,8 @@ describe('Actor Routes', () => {
       expect(response.statusCode).toBe(200);
       const updateCall = mockQuery.mock.calls[1] as [string, unknown[]];
       const sql = updateCall[0];
-      expect(sql).toMatch(/default_run_options = \$/);
+      // Through runOptionsWriteSql: a body with an image is stored as sent.
+      expect(sql).toMatch(/default_run_options = CASE\s+WHEN \$\d+::jsonb IS NULL/);
       const storedJson = updateCall[1].find(
         (v) => typeof v === 'string' && v.includes('"image"')
       ) as string;
@@ -733,7 +734,7 @@ describe('Actor Routes', () => {
       expect(mockQuery).toHaveBeenCalledTimes(1);
     });
 
-    it('PUT replacing defaultRunOptions without an image rejects actorDefinition', async () => {
+    it('PUT clearing the image (image: null) rejects actorDefinition', async () => {
       mockQuery.mockResolvedValueOnce({
         rows: [createActorRow({ default_run_options: { image: IMAGE } })],
       });
@@ -741,13 +742,44 @@ describe('Actor Routes', () => {
       const response = await app.inject({
         method: 'PUT',
         url: '/v2/acts/actor-1',
-        payload: { defaultRunOptions: { timeoutSecs: 60 }, actorDefinition: definition },
+        payload: {
+          defaultRunOptions: { image: null, timeoutSecs: 60 },
+          actorDefinition: definition,
+        },
       });
 
       expect(response.statusCode).toBe(400);
       // Only the actor lookup ran — the stored image doesn't count when the
-      // body replaces defaultRunOptions.
+      // body clears it.
       expect(mockQuery).toHaveBeenCalledTimes(1);
+    });
+
+    it('PUT of defaultRunOptions without an image keeps the stored one for actorDefinition (#170)', async () => {
+      // Without `image` the stored image (and its pin) is kept, so it counts.
+      const row = createActorRow({ default_run_options: { image: IMAGE } });
+      mockQuery
+        .mockResolvedValueOnce({ rows: [row] }) // resolveActor
+        .mockResolvedValueOnce({ rows: [row] }) // UPDATE actors
+        .mockResolvedValueOnce({ rows: [{ default_run_options: { image: IMAGE } }] }) // actor row lock
+        .mockResolvedValueOnce({ rows: [{ id: 'build-1', image_name: IMAGE, version_id: null }] })
+        .mockResolvedValueOnce({ rows: [] });
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/v2/acts/actor-1',
+        payload: { defaultRunOptions: { timeoutSecs: 60 }, actorDefinition: definition },
+      });
+
+      expect(response.statusCode).toBe(200);
+      // The image-less options are merged with the stored image in SQL, on
+      // the row (both the route's UPDATE and the build lock).
+      for (const i of [1, 2]) {
+        const [sql, params] = mockQuery.mock.calls[i] as [string, unknown[]];
+        expect(sql).toMatch(/WHERE e\.key IN \('image', 'imageDigest', 'imageId'\)/);
+        expect(params).toContain(JSON.stringify({ timeoutSecs: 60 }));
+      }
+      const [sql] = mockQuery.mock.calls[4] as [string];
+      expect(sql).toContain('UPDATE actor_builds');
     });
 
     it('PUT with only actorDefinition on an unknown actor returns 404', async () => {
@@ -962,8 +994,11 @@ describe('Actor Routes', () => {
 
       expect(response.statusCode).toBe(200);
       const sqls = (mockQuery.mock.calls as Array<[string]>).slice(2).map(([sql]) => sql);
-      // The lock is an UPDATE that re-writes the requested defaultRunOptions.
-      expect(sqls[0]).toMatch(/UPDATE actors SET default_run_options = COALESCE\(\$2::jsonb/);
+      // The lock is an UPDATE that re-writes the requested defaultRunOptions
+      // (runOptionsWriteSql: kept when none were sent).
+      expect(sqls[0]).toMatch(
+        /UPDATE actors SET default_run_options = CASE\s+WHEN \$2::jsonb IS NULL THEN default_run_options/
+      );
       expect((mockQuery.mock.calls[2] as [string, unknown[]])[1]).toEqual([
         'actor-1',
         JSON.stringify({ image: IMAGE }),

@@ -93,6 +93,15 @@ export interface ActorDefaultRunOptions {
   envVars?: Record<string, string>;
 }
 
+/**
+ * defaultRunOptions as a PUT /v2/acts/:id sends them. `image` left out keeps
+ * the stored image and its pin (imageDigest / imageId, never returned);
+ * `null` clears it. See configRunOptions in lib/actor-config.ts.
+ */
+export type ActorDefaultRunOptionsUpdate = Omit<ActorDefaultRunOptions, 'image'> & {
+  image?: string | null;
+};
+
 export interface Actor {
   id: string;
   name: string;
@@ -1094,7 +1103,7 @@ export async function updateActor(
   patch: Partial<{
     title: string;
     description: string;
-    defaultRunOptions: ActorDefaultRunOptions;
+    defaultRunOptions: ActorDefaultRunOptionsUpdate;
     maxRetries: number;
     retryDelaySecs: number;
     proxyPassword: string | null;

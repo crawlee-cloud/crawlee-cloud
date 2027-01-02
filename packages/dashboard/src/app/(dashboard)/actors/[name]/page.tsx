@@ -25,6 +25,7 @@ import { AppLink } from '@/components/app-link';
 import { DeleteActorConfirmContent } from '@/components/delete-actor-confirm-content';
 import { CopyButton } from '@/components/ui/copy-button';
 import { prefixPath } from '@/lib/path-prefix';
+import { configRunOptions } from '@/lib/actor-config';
 import { Badge, StatusChip } from '@/components/ui/badge';
 import {
   abortBuild,
@@ -500,20 +501,15 @@ function ConfigPanel({ actor, onSaved }: { actor: Actor; onSaved: (a: Actor) => 
     setSaving(true);
     setError(null);
     try {
-      const env: Record<string, string> = {};
-      for (const { key, value } of envVars) {
-        if (key.trim()) env[key.trim()] = value;
-      }
       const updated = await updateActor(actor.id, {
         title: title || undefined,
         description: description || undefined,
-        defaultRunOptions: {
-          image: image || undefined,
-          build: build || undefined,
-          timeoutSecs: timeoutSecs === '' ? undefined : Number(timeoutSecs),
-          memoryMbytes: memoryMbytes === '' ? undefined : Number(memoryMbytes),
-          envVars: Object.keys(env).length ? env : undefined,
-        },
+        // Leaves the image out unless it was changed, so the pin `crc push`
+        // recorded survives the save (#170).
+        defaultRunOptions: configRunOptions(
+          { image, build, timeoutSecs, memoryMbytes, envVars },
+          actor.defaultRunOptions?.image
+        ),
         maxRetries: maxRetries === '' ? undefined : Number(maxRetries),
         retryDelaySecs: retryDelaySecs === '' ? undefined : Number(retryDelaySecs),
       });
