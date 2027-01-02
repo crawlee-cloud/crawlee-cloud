@@ -9,7 +9,13 @@
  * Tests assume an API server is reachable at process.env.CRAWLEE_CLOUD_API_URL
  * (default http://localhost:3000) — the same dev API the rest of the
  * integration tests run against. Spin it up with `npm run docker:dev`
- * + `npm run dev --workspace=@crawlee-cloud/api` before running these.
+ * + `npm run dev --workspace=@crawlee-cloud/api` before running these, or
+ * let `scripts/e2e.sh cli` run them against the full Compose stack.
+ *
+ * The admin defaults to the dev API's seeded one; CRAWLEE_CLOUD_TEST_ADMIN_EMAIL
+ * and CRAWLEE_CLOUD_TEST_ADMIN_PASSWORD point the suite at another (the
+ * Compose stack seeds admin@crawlee.cloud). With CRAWLEE_CLOUD_E2E_REQUIRED=1
+ * an unreachable API fails the run instead of skipping every suite.
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -35,8 +41,8 @@ const TSX_BIN = await (async () => {
 })();
 
 export const TEST_API_URL = process.env.CRAWLEE_CLOUD_API_URL ?? 'http://localhost:3000';
-export const TEST_ADMIN_EMAIL = 'admin@local.dev';
-export const TEST_ADMIN_PASSWORD = 'admin12345';
+export const TEST_ADMIN_EMAIL = process.env.CRAWLEE_CLOUD_TEST_ADMIN_EMAIL ?? 'admin@local.dev';
+export const TEST_ADMIN_PASSWORD = process.env.CRAWLEE_CLOUD_TEST_ADMIN_PASSWORD ?? 'admin12345';
 
 export interface RunCliResult {
   code: number;
@@ -83,6 +89,9 @@ export function runCli(args: string[], options: RunCliOptions): Promise<RunCliRe
     // explicitly provides one.
     delete env.CRAWLEE_CLOUD_TOKEN;
     delete env.APIFY_TOKEN;
+    // The test admin's credentials are for the harness, not the CLI.
+    delete env.CRAWLEE_CLOUD_TEST_ADMIN_EMAIL;
+    delete env.CRAWLEE_CLOUD_TEST_ADMIN_PASSWORD;
 
     const proc = spawn(TSX_BIN, [CLI_BIN, ...args], {
       cwd: options.cwd ?? options.home,
@@ -154,10 +163,10 @@ export async function readActiveProfile(home: string): Promise<{
   // New shape
   if (raw.profiles) {
     const name = raw.activeProfile ?? 'default';
-    return (raw.profiles[name] as never) ?? null;
+    return raw.profiles[name] ?? null;
   }
   // Legacy flat shape (pre-migration): the file IS the active profile.
-  return raw as never;
+  return raw;
 }
 
 /**
@@ -183,6 +192,11 @@ export const API_REACHABLE = await (async () => {
     return false;
   }
 })();
+
+// In the e2e job a skipped suite would pass silently; fail it instead.
+if (!API_REACHABLE && process.env.CRAWLEE_CLOUD_E2E_REQUIRED === '1') {
+  throw new Error(`CRAWLEE_CLOUD_E2E_REQUIRED=1 but ${TEST_API_URL}/health is not reachable`);
+}
 
 /** Get an admin JWT for direct API calls (cleanup, fixtures). */
 export async function adminToken(): Promise<string> {

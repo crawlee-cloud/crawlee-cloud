@@ -24,6 +24,17 @@ npm run lint
 npm run build
 ```
 
+### End-to-end tests
+
+`scripts/e2e.sh all` builds the API, dashboard and runner images, starts
+`docker-compose.yml`, pushes and runs a real Actor with the CLI, then runs
+`tests/mcp-e2e`, the CLI's integration tests and runner-v2's real-daemon tests,
+and tears the stack down. It needs Docker (Compose v2.24+), jq, Node 22 and
+`npm ci && npm run build` first. CI runs the same phases in the `e2e` job. Set
+`E2E_API_PORT` / `E2E_DASHBOARD_PORT` (default 3000 / 3001) and `E2E_PROJECT`
+to run it beside another stack; the header of the script lists every phase and
+variable.
+
 ## Project Structure
 
 ```
