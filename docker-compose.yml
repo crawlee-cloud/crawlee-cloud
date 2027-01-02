@@ -7,10 +7,8 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.api
-    # Migrate, then start — only if the migration succeeded. The schema is
-    # idempotent, so this is safe on every boot. `exec` makes node PID 1 so
-    # `docker compose stop` reaches the API's graceful shutdown.
-    command: sh -c "node packages/api/dist/db/migrate.js && exec node packages/api/dist/index.js"
+    # The image's entrypoint migrates, then starts the API only if the
+    # migration succeeded (docker/api-entrypoint.sh, MIGRATE_ON_START).
     ports:
       - '3000:3000'
     environment:

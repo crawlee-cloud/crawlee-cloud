@@ -251,8 +251,8 @@ describe('deploy/vps', () => {
   });
 
   it('bakes the public API URL into the dashboard at build time', () => {
-    // Next.js inlines NEXT_PUBLIC_* during `next build`; a runtime-only value
-    // leaves the browser bundle on the http://localhost:3000 fallback.
+    // The dashboard reads its API URL at request time now (#165), but the
+    // build arg stays supported as the fallback for images built before.
     expect(read('docker/Dockerfile.dashboard')).toContain('ARG NEXT_PUBLIC_API_URL');
     expect(service('dashboard')).toMatch(
       /\n {4}build:\n(?: {6}.*\n)*? {6}args:\n {8}- NEXT_PUBLIC_API_URL=https:\/\/\$\{DOMAIN\}\n/
@@ -304,6 +304,23 @@ describe('deploy/runner/deploy-runner.sh', () => {
 });
 
 describe('PaaS blueprints (Railway, Render)', () => {
+  it.each(['railway.json', 'deploy/railway/railway.json'])(
+    "%s starts the API with the image's default command, so migrations run",
+    (file) => {
+      const deploy = JSON.parse(read(file)).services.api.deploy as Record<string, unknown>;
+      expect(deploy).not.toHaveProperty('startCommand');
+    }
+  );
+
+  it.each(['render.yaml', 'deploy/render/render.yaml'])(
+    "%s starts the API with the image's default command, so migrations run",
+    (file) => {
+      const render = read(file);
+      const api = render.slice(render.indexOf('name: crawlee-api'));
+      expect(api.slice(0, api.indexOf('\n  - type:'))).not.toMatch(/dockerCommand|startCommand/);
+    }
+  );
+
   // Health routes are registered outside the /v2 prefix (packages/api/src/index.ts).
   const HEALTH_PATHS = ['/health', '/health/live', '/health/ready'];
 
@@ -328,14 +345,132 @@ describe('PaaS blueprints (Railway, Render)', () => {
 describe('stock docker-compose.yml', () => {
   const compose = read('docker-compose.yml');
 
-  it('starts the API only if the migration succeeded, with node as the signalled process', () => {
-    expect(compose).toContain(
-      'command: sh -c "node packages/api/dist/db/migrate.js && exec node packages/api/dist/index.js"'
-    );
+  it("leaves the API's command to the image, whose entrypoint migrates first", () => {
+    const api = compose.slice(compose.indexOf('\n  api:\n'), compose.indexOf('\n  runner:\n'));
+    expect(api).toContain('dockerfile: docker/Dockerfile.api');
+    expect(api).not.toMatch(/^ {4}(command|entrypoint):/m);
+    expect(api).not.toMatch(/- MIGRATE_ON_START=/);
   });
 
   it('uses a network name that does not depend on the checkout directory and differs from the VPS stack', () => {
     expect(compose).toMatch(/\n {2}crawlee-network:\n {4}name: crawlee-network\n/);
     expect(compose).toMatch(/^ {6}- DOCKER_NETWORK=crawlee-network$/m);
+  });
+});
+
+describe('docker/api-entrypoint.sh, run against a stub node', () => {
+  const script = fileURLToPath(new URL('../../../docker/api-entrypoint.sh', import.meta.url));
+
+  /**
+   * Runs the entrypoint with `args`, a `node` on PATH that records each call
+   * and exits `migrateExit` for the migration, and `env` on top.
+   */
+  function entrypoint(args: string[], env: Record<string, string> = {}, migrateExit = 0) {
+    const dir = mkdtempSync(join(tmpdir(), 'entrypoint-stub-'));
+    try {
+      const log = join(dir, 'calls.log');
+      const stub = join(dir, 'node');
+      writeFileSync(
+        stub,
+        `#!/bin/sh\necho "node $*" >> "${log}"\n` +
+          `[ "$1" = packages/api/dist/db/migrate.js ] && exit ${migrateExit}\nexit 0\n`
+      );
+      chmodSync(stub, 0o755);
+      const r = spawnSync('sh', [script, ...args], {
+        encoding: 'utf8',
+        env: { PATH: `${dir}:/usr/bin:/bin`, ...env },
+      });
+      let calls: string[] = [];
+      try {
+        calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean);
+      } catch {
+        // no call recorded
+      }
+      return { status: r.status, calls, stdout: r.stdout };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const SERVER = ['node', 'packages/api/dist/index.js'];
+
+  it('migrates, then starts the server', () => {
+    expect(entrypoint(SERVER)).toMatchObject({
+      status: 0,
+      calls: ['node packages/api/dist/db/migrate.js', 'node packages/api/dist/index.js'],
+    });
+  });
+
+  it('does not start the server when the migration fails, and exits with its status', () => {
+    expect(entrypoint(SERVER, {}, 3)).toMatchObject({
+      status: 3,
+      calls: ['node packages/api/dist/db/migrate.js'],
+    });
+  });
+
+  it.each(['false', 'FALSE', '0', 'no', 'off'])(
+    'skips the migration with MIGRATE_ON_START=%s',
+    (v) => {
+      expect(entrypoint(SERVER, { MIGRATE_ON_START: v })).toMatchObject({
+        status: 0,
+        calls: ['node packages/api/dist/index.js'],
+      });
+    }
+  );
+
+  it.each(['true', '1', ''])('migrates with MIGRATE_ON_START=%j', (v) => {
+    expect(entrypoint(SERVER, { MIGRATE_ON_START: v }).calls).toEqual([
+      'node packages/api/dist/db/migrate.js',
+      'node packages/api/dist/index.js',
+    ]);
+  });
+
+  it('runs any other command as given, without migrating', () => {
+    // e.g. deploy/vps/deploy.sh, which runs the migration as its own command
+    expect(entrypoint(['node', 'packages/api/dist/db/migrate.js']).calls).toEqual([
+      'node packages/api/dist/db/migrate.js',
+    ]);
+    expect(entrypoint(['sh', '-c', 'echo hi'])).toMatchObject({ calls: [], stdout: 'hi\n' });
+  });
+
+  it('is the API image entrypoint, run through sh, with the server as the default command', () => {
+    const dockerfile = read('docker/Dockerfile.api');
+    expect(dockerfile).toContain(
+      'COPY docker/api-entrypoint.sh /usr/local/bin/crawlee-cloud-api-entrypoint'
+    );
+    expect(dockerfile).toContain(
+      'ENTRYPOINT ["/bin/sh", "/usr/local/bin/crawlee-cloud-api-entrypoint"]'
+    );
+    expect(dockerfile).toContain('CMD ["node", "packages/api/dist/index.js"]');
+    expect(read('docker/api-entrypoint.sh')).toContain('exec "$@"');
+  });
+});
+
+describe('platform Dockerfiles', () => {
+  const PLATFORM = ['api', 'dashboard', 'runner', 'runner-v2'];
+
+  it.each(PLATFORM)('docker/Dockerfile.%s builds and runs on Node 24', (name) => {
+    const froms = [...read(`docker/Dockerfile.${name}`).matchAll(/^FROM (\S+)/gm)].map((m) => m[1]);
+    expect(froms.length).toBeGreaterThan(0);
+    for (const from of froms) expect(from).toMatch(/^node:24-(alpine|slim)$/);
+  });
+
+  it('keeps the actor base image on Node 20 by default, with Node 24 as a build arg', () => {
+    // Existing Actors built FROM it must keep their runtime (#165).
+    const dockerfile = read('docker/Dockerfile.actor-base');
+    expect(dockerfile).toMatch(/^ARG NODE_VERSION=20$/m);
+    expect(dockerfile).toMatch(/^FROM node:\$\{NODE_VERSION\}-slim$/m);
+  });
+
+  it.each(['api', 'dashboard'])('docker/Dockerfile.%s runs as a non-root user', (name) => {
+    const dockerfile = read(`docker/Dockerfile.${name}`);
+    const final = dockerfile.slice(dockerfile.lastIndexOf('\nFROM '));
+    expect(final).toMatch(/^USER nodejs$/m);
+    expect(final).toContain('adduser -S nodejs -u 1001');
+  });
+
+  it('ships the runner without a Docker CLI: it only talks to the socket through dockerode', () => {
+    const dockerfile = read('docker/Dockerfile.runner');
+    expect(dockerfile).not.toMatch(/docker\.io|docker-ce|apt-get install/);
   });
 });

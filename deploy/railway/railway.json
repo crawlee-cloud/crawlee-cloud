@@ -12,7 +12,6 @@
         "dockerfilePath": "docker/Dockerfile.api"
       },
       "deploy": {
-        "startCommand": "node packages/api/dist/index.js",
         "healthcheckPath": "/v2/health"
       },
       "networking": {

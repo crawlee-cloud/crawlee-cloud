@@ -107,8 +107,8 @@ services:
     build:
       context: ../../
       dockerfile: docker/Dockerfile.dashboard
-      # Next.js inlines NEXT_PUBLIC_* into the browser bundle during the build,
-      # so the API URL must be a build arg; a runtime env var comes too late.
+      # Baked in as the fallback; CRAWLEE_CLOUD_API_URL under `environment`
+      # overrides it at runtime (docs/dashboard.md).
       args:
         - NEXT_PUBLIC_API_URL=https://${DOMAIN}
     environment:

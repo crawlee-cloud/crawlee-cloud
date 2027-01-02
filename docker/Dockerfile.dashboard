@@ -1,5 +1,5 @@
 # Dashboard Dockerfile
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
@@ -14,26 +14,45 @@ RUN npm ci --workspace=@crawlee-cloud/dashboard --ignore-scripts
 COPY tsconfig.base.json ./
 COPY packages/dashboard ./packages/dashboard
 
-# Build Next.js app (DO App Platform passes env vars as Docker ARGs)
+# Build Next.js app (DO App Platform passes env vars as Docker ARGs).
+# NEXT_PUBLIC_API_URL is optional: the API URL is read at request time from
+# CRAWLEE_CLOUD_API_URL (or a runtime NEXT_PUBLIC_API_URL), and the build arg
+# is only the fallback when neither is set (docs/dashboard.md).
 ARG NEXT_PUBLIC_ASSET_PREFIX
 ARG NEXT_PUBLIC_ROUTE_PREFIX
 ARG NEXT_PUBLIC_API_URL
+ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build --workspace=@crawlee-cloud/dashboard
 
 # Production stage
-FROM node:20-alpine AS production
+FROM node:24-alpine AS production
 
 WORKDIR /app
 
-# Copy built app
-COPY --from=builder /app/packages/dashboard/.next/standalone ./
-COPY --from=builder /app/packages/dashboard/.next/static ./packages/dashboard/.next/static
-COPY --from=builder /app/packages/dashboard/public ./packages/dashboard/public
+# Non-root user (same uid/gid as the API image)
+RUN addgroup -g 1001 -S nodejs && \
+  adduser -S nodejs -u 1001
+
+# Copy built app, owned by that user so Next.js can write its cache
+COPY --from=builder --chown=nodejs:nodejs /app/packages/dashboard/.next/standalone ./
+COPY --from=builder --chown=nodejs:nodejs /app/packages/dashboard/.next/static ./packages/dashboard/.next/static
+COPY --from=builder --chown=nodejs:nodejs /app/packages/dashboard/public ./packages/dashboard/public
+
+USER nodejs
 
 ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=3001
+# Listen on every interface; Docker sets HOSTNAME to the container id, which
+# the Next.js standalone server would otherwise bind to.
+ENV HOSTNAME=0.0.0.0
 
 EXPOSE 3001
+
+LABEL org.opencontainers.image.title="Crawlee Cloud Dashboard" \
+  org.opencontainers.image.description="Web UI of Crawlee Cloud" \
+  org.opencontainers.image.source="https://github.com/crawlee-cloud/crawlee-cloud" \
+  org.opencontainers.image.licenses="MIT"
 
 # Start the server
 CMD ["node", "packages/dashboard/server.js"]

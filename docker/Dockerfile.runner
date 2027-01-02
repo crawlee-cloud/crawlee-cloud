@@ -1,5 +1,5 @@
 # Multi-stage build for Runner service
-FROM node:20-slim AS builder
+FROM node:24-slim AS builder
 
 WORKDIR /app
 
@@ -9,7 +9,7 @@ COPY packages/runner/package*.json ./packages/runner/
 COPY tsconfig.base.json ./
 
 # Install dependencies (ignore husky)
-RUN npm install --ignore-scripts
+RUN npm ci --workspace=@crawlee-cloud/runner --ignore-scripts
 
 # Copy source
 COPY packages/runner ./packages/runner
@@ -18,13 +18,12 @@ COPY packages/runner ./packages/runner
 RUN npm run build --workspace=@crawlee-cloud/runner
 
 # Production stage
-FROM node:20-slim
+FROM node:24-slim
 
-# Install Docker CLI for container management
-RUN apt-get update && apt-get install -y \
-  docker.io \
-  --no-install-recommends \
-  && rm -rf /var/lib/apt/lists/*
+# No Docker CLI: the runner talks to the Engine API on DOCKER_SOCKET through
+# dockerode and never runs `docker`. Registry credential helpers
+# (docker-credential-<name>, docs/runner.md) are not included either; install
+# the ones you use in an image built FROM this one.
 
 WORKDIR /app
 
@@ -32,12 +31,17 @@ WORKDIR /app
 COPY --from=builder /app/package*.json ./
 COPY --from=builder /app/packages/runner/dist ./dist
 COPY --from=builder /app/packages/runner/package*.json ./packages/runner/
+# dist/ sits outside packages/runner, so the nearest package.json would be the
+# root one, which has no "type": "module"; Node then re-parses every file.
+RUN echo '{"type":"module"}' > dist/package.json
 
 # Install production dependencies only
-RUN npm install --omit=dev --ignore-scripts
+RUN npm ci --omit=dev --workspace=@crawlee-cloud/runner --ignore-scripts
 
 # Labels
-LABEL org.opencontainers.image.title="Crawlee Platform Runner"
-LABEL org.opencontainers.image.description="Docker container runner for Actor execution"
+LABEL org.opencontainers.image.title="Crawlee Platform Runner" \
+  org.opencontainers.image.description="Docker container runner for Actor execution" \
+  org.opencontainers.image.source="https://github.com/crawlee-cloud/crawlee-cloud" \
+  org.opencontainers.image.licenses="MIT"
 
 CMD ["node", "dist/index.js"]

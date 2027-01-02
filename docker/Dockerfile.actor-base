@@ -1,7 +1,13 @@
 # Base image for user Actors
 # Pre-configured with Node.js, Chrome, and common dependencies
+#
+# Stays on Node 20 by default so existing Actors keep the runtime they were
+# built against; the platform images moved to Node 24. Build another line with
+# --build-arg NODE_VERSION=24 (published as the `-node24` tags, see
+# docs/deployment.md "Using published images").
+ARG NODE_VERSION=20
 
-FROM node:20-slim
+FROM node:${NODE_VERSION}-slim
 
 # Install Chrome and dependencies for Playwright/Puppeteer
 RUN apt-get update && apt-get install -y \
@@ -45,13 +51,15 @@ ENV CRAWLEE_STORAGE_DIR=/tmp/storage
 ENV APIFY_LOCAL_STORAGE_DIR=/tmp/storage
 
 # Labels
-LABEL org.opencontainers.image.title="Crawlee Platform Actor Base"
-LABEL org.opencontainers.image.description="Base image for Crawlee Platform Actors with Chrome"
+LABEL org.opencontainers.image.title="Crawlee Platform Actor Base" \
+  org.opencontainers.image.description="Base image for Crawlee Platform Actors with Chrome" \
+  org.opencontainers.image.source="https://github.com/crawlee-cloud/crawlee-cloud" \
+  org.opencontainers.image.licenses="MIT"
 
 # The Actor's code will be added on top of this
 # Users extend this image in their Dockerfile:
 #
-# FROM crawlee-cloud/actor-base:latest
+# FROM ghcr.io/crawlee-cloud/actor-base:<version>   (or a local build)
 # COPY package*.json ./
 # RUN npm ci --omit=dev
 # COPY . .
