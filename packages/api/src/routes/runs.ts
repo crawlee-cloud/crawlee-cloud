@@ -2,7 +2,7 @@
  * Run routes - Apify-compatible endpoints for Actor runs.
  */
 
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { nanoid } from 'nanoid';
 import { query, getClient } from '../db/index.js';
@@ -23,6 +23,7 @@ import {
   createWaitAbortFactory,
   isTerminalStatus,
   markLongPoll,
+  type WaitAbortHandle,
 } from '../lib/wait-for-terminal.js';
 import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.js';
 import { selectRunBuildStamp } from '../lib/builds.js';
@@ -240,49 +241,12 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   /**
-   * GET /v2/actor-runs/:runId - Get run (user-scoped)
-   *
-   * `waitForFinish=N` (seconds, floored, clamped to 60) long-polls: the
-   * request is held until the run is terminal or N seconds pass (at most
-   * MAX_WAIT_MS, ~55s, to stay under 60s proxy timeouts), then returns the
-   * current state (terminal or not). A failed re-poll returns the last state. Client disconnect and server shutdown
-   * end the wait early. Not-found returns 404 without waiting.
+   * GET /v2/actor-runs/:runId - Get run (user-scoped). `waitForFinish=N`
+   * long-polls; see sendRun.
    */
-  fastify.get<{ Params: { runId: string } }>('/actor-runs/:runId', async (request, reply) => {
-    const { runId } = request.params;
-    const waitSecs = parseWaitForFinish(request.query);
-
-    const load = () => loadRun(runId, request.user!.id);
-
-    let row: RunRow | null;
-    if (waitSecs > 0) {
-      const abort = waitAbortSignal(reply);
-      try {
-        row = await waitForTerminal({
-          load,
-          isTerminal: (r) => isTerminalStatus(r.status),
-          waitSecs,
-          signal: abort.signal,
-          // Only requests that are actually held open leave the latency
-          // histogram; already-terminal / not-found answers stay in it.
-          onWait: () => markLongPoll(request),
-          onLoadError: (err) =>
-            request.log.warn({ err, runId }, 'waitForFinish re-poll failed; returning last state'),
-        });
-      } finally {
-        abort.dispose();
-      }
-    } else {
-      row = await load();
-    }
-
-    if (!row) {
-      reply.status(404);
-      return { error: { type: 'record-not-found', message: 'Run not found' } };
-    }
-
-    return { data: formatRun(row, publicUrls(request)) };
-  });
+  fastify.get<{ Params: { runId: string } }>('/actor-runs/:runId', (request, reply) =>
+    sendRun(request, reply, request.params.runId, waitAbortSignal)
+  );
 
   /**
    * GET /v2/actor-runs/:runId/cost - Run cost analysis (user-scoped).
@@ -1194,6 +1158,60 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
     }
   );
 };
+
+/**
+ * The answer of GET /v2/actor-runs/:runId for `runId`, scoped to the
+ * caller: the run object, or 404 record-not-found. Also serves GET
+ * /v2/acts/:actorId/runs/last (routes/last-run.ts) once that route has
+ * resolved the run, so both honour `waitForFinish` identically.
+ *
+ * `waitForFinish=N` (seconds, floored, clamped to 60) long-polls: the
+ * request is held until the run is terminal or N seconds pass (at most
+ * MAX_WAIT_MS, ~55s, to stay under 60s proxy timeouts), then returns the
+ * current state (terminal or not). A failed re-poll returns the last state.
+ * Client disconnect and server shutdown end the wait early (`waitAbort` is
+ * the calling plugin's createWaitAbortFactory). Not-found returns 404
+ * without waiting.
+ */
+export async function sendRun(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  runId: string,
+  waitAbort: (reply: FastifyReply) => WaitAbortHandle
+) {
+  const waitSecs = parseWaitForFinish(request.query);
+
+  const load = () => loadRun(runId, request.user!.id);
+
+  let row: RunRow | null;
+  if (waitSecs > 0) {
+    const abort = waitAbort(reply);
+    try {
+      row = await waitForTerminal({
+        load,
+        isTerminal: (r) => isTerminalStatus(r.status),
+        waitSecs,
+        signal: abort.signal,
+        // Only requests that are actually held open leave the latency
+        // histogram; already-terminal / not-found answers stay in it.
+        onWait: () => markLongPoll(request),
+        onLoadError: (err) =>
+          request.log.warn({ err, runId }, 'waitForFinish re-poll failed; returning last state'),
+      });
+    } finally {
+      abort.dispose();
+    }
+  } else {
+    row = await load();
+  }
+
+  if (!row) {
+    reply.status(404);
+    return { error: { type: 'record-not-found', message: 'Run not found' } };
+  }
+
+  return { data: formatRun(row, publicUrls(request)) };
+}
 
 /**
  * Shared WHERE/ORDER/COUNT builder behind GET /v2/actor-runs and

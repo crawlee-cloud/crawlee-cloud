@@ -88,8 +88,12 @@ export async function revokeRunTokens(runId: string): Promise<number> {
  * 'any': no extra check. 'own-run': `:runId` must be the token's run.
  * 'handler': the route handler restricts run tokens itself (the decision
  * depends on the parsed body), keyed off `request.user.runId`.
+ * 'forward': the route only resolves which resource is meant and forwards
+ * the request to that resource's own route (lib/forward-request.ts), where
+ * this scope is checked again against the inner route. It reaches nothing
+ * the token could not call directly.
  */
-type Scope = 'any' | 'own-run' | 'handler';
+type Scope = 'any' | 'own-run' | 'handler' | 'forward';
 
 /**
  * Routes a run token may call, keyed by `METHOD route-pattern` (Fastify's
@@ -133,6 +137,13 @@ const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
   add(['POST'], '/v2/actor-runs/:runId/logs', 'own-run');
   add(['GET'], '/v2/actor-runs/:runId/dataset/items');
   add(['GET'], '/v2/actor-runs/:runId/key-value-store/records/:key');
+  // A run's default storages under its path (routes/run-storages.ts),
+  // forwarded to the storage routes above.
+  const forwarded = ['GET', 'POST', 'PUT', 'DELETE'];
+  for (const storage of ['dataset', 'key-value-store', 'request-queue']) {
+    add(forwarded, `/v2/actor-runs/:runId/${storage}`, 'forward');
+    add(forwarded, `/v2/actor-runs/:runId/${storage}/*`, 'forward');
+  }
 
   // Actors: read and start the owner's actors (Actor.call / Actor.start);
   // no create/update/delete, versions or builds.
@@ -143,6 +154,11 @@ const RUN_TOKEN_SCOPE: ReadonlyMap<string, Scope> = (() => {
     add(['POST'], `/v2/${seg}/:actorId/run-sync`);
     add(['GET'], `/v2/${seg}/:actorId/builds/default`);
     add(['GET'], `/v2/${seg}/:actorId/builds/:buildId`);
+    // The actor's last run (routes/last-run.ts): the run object is GET
+    // /v2/actor-runs/:runId's answer; every sub-path is forwarded to the
+    // run's own route (so e.g. runs/last/resurrect stays refused).
+    add(['GET'], `/v2/${seg}/:actorId/runs/last`);
+    add(forwarded, `/v2/${seg}/:actorId/runs/last/*`, 'forward');
   }
   add(['GET'], '/v2/actor-builds/:buildId');
 

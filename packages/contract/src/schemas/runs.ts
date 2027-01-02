@@ -77,6 +77,40 @@ export const ListRunsQuerySchema = z.object({
 export type ListRunsQuery = z.infer<typeof ListRunsQuerySchema>;
 
 /**
+ * Apify's run origins (`meta.origin`, its OpenAPI RunOrigin enum): how a run
+ * was started. Crawlee Cloud itself stamps API, SCHEDULER and ACTOR.
+ */
+export const RUN_ORIGINS = [
+  'DEVELOPMENT',
+  'WEB',
+  'API',
+  'SCHEDULER',
+  'TEST',
+  'WEBHOOK',
+  'ACTOR',
+  'CLI',
+  'CI',
+  'STANDBY',
+  'MCP',
+  'APIFY_AI',
+] as const;
+
+export type RunOrigin = (typeof RUN_ORIGINS)[number];
+
+/**
+ * The selectors of Apify's `.../runs/last` endpoints: the newest run that
+ * has this status and/or this origin. One value each, as Apify takes them.
+ * Non-strict: every other query parameter belongs to the endpoint the
+ * last run is then served by (e.g. `waitForFinish`, dataset `limit`).
+ */
+export const LastRunQuerySchema = z.object({
+  status: z.enum(RUN_STATUSES).optional(),
+  origin: z.enum(RUN_ORIGINS).optional(),
+});
+
+export type LastRunQuery = z.infer<typeof LastRunQuerySchema>;
+
+/**
  * Querystring for GET /v2/actor-runs/histogram. `hours` controls the trailing
  * window AND the bucket count (one bucket per hour). Capped at 168 = 7d so the
  * generate_series spine never produces more than a week of rows.
