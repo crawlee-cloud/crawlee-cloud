@@ -33,18 +33,15 @@ import {
   type User,
 } from '@/lib/api';
 import { buildMcpConfig, resolveApiBase } from '@/lib/mcp-config';
+import { getApiUrl } from '@/lib/runtime-config';
 import { cn } from '@/lib/utils';
-
-// Same fallback as the API client (lib/api.ts), so the URL shown here is
-// the one the dashboard itself calls.
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 
 const noSubscribe = () => () => {};
 
 /**
  * document.baseURI after hydration, undefined during the server render and
  * the hydration pass. Reading it during render directly would make the two
- * disagree (a hydration mismatch) whenever API_BASE is relative.
+ * disagree (a hydration mismatch) whenever the API URL is relative.
  */
 function useDocumentBase(): string | undefined {
   return useSyncExternalStore(
@@ -56,7 +53,9 @@ function useDocumentBase(): string | undefined {
 
 export default function SettingsPage() {
   const confirm = useConfirm();
-  const apiBase = resolveApiBase(API_BASE, useDocumentBase());
+  // getApiUrl() is what the API client (lib/api.ts) calls, so the URL shown
+  // here is the one the dashboard itself uses.
+  const apiBase = resolveApiBase(getApiUrl(), useDocumentBase());
   const toast = useToast();
 
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);

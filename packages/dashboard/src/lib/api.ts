@@ -4,7 +4,7 @@
  * Handles authenticated requests to the backend API.
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
+import { getApiUrl } from './runtime-config';
 
 /**
  * Apify-shaped pagination envelope. The API's list endpoints return this
@@ -344,7 +344,7 @@ export async function openInTabAsBlob(
   const placeholder = window.open('about:blank', '_blank');
   try {
     const token = getToken();
-    const res = await fetch(`${API_URL}${endpoint}`, {
+    const res = await fetch(`${getApiUrl()}${endpoint}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -394,7 +394,7 @@ export async function openInTabAsBlob(
  */
 export async function downloadAsBlob(endpoint: string, filename: string): Promise<void> {
   const token = getToken();
-  const res = await fetch(`${API_URL}${endpoint}`, {
+  const res = await fetch(`${getApiUrl()}${endpoint}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -442,7 +442,7 @@ export async function fetchKVRecordContent(
 ): Promise<{ text: string; truncated: boolean; size: number; contentType: string } | null> {
   const token = getToken();
   const res = await fetch(
-    `${API_URL}/v2/key-value-stores/${storeId}/records/${encodeURIComponent(key)}`,
+    `${getApiUrl()}/v2/key-value-stores/${storeId}/records/${encodeURIComponent(key)}`,
     { headers: token ? { Authorization: `Bearer ${token}` } : {} }
   );
   if (res.status === 404) return null;
@@ -496,7 +496,7 @@ async function fetchApi<T>(endpoint: string, options: RequestInit = {}): Promise
     (headers as Record<string, string>)['Authorization'] = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_URL}${endpoint}`, {
+  const res = await fetch(`${getApiUrl()}${endpoint}`, {
     ...options,
     headers,
   });
@@ -762,7 +762,7 @@ export function wouldReadAsLegacy(input: unknown): boolean {
 /**
  * First API release that accepts the Apify run-start contract (#115). The
  * dashboard can be deployed apart from the API (it only needs
- * NEXT_PUBLIC_API_URL), and an older API reads the body as the legacy
+ * its API URL, lib/runtime-config.ts), and an older API reads the body as the legacy
  * wrapper — a raw input body would start the run with input `{}` and the
  * query options ignored. Same gate as the CLI
  * (packages/cli/src/utils/api-capabilities.ts).
@@ -794,7 +794,7 @@ let runBodyShape: Promise<RunBodyShape> | null = null;
 function getRunBodyShape(): Promise<RunBodyShape> {
   runBodyShape ??= (async (): Promise<RunBodyShape> => {
     try {
-      const res = await fetch(`${API_URL}/health`, { signal: AbortSignal.timeout(2000) });
+      const res = await fetch(`${getApiUrl()}/health`, { signal: AbortSignal.timeout(2000) });
       if (!res.ok) return 'legacy';
       const body = (await res.json()) as { version?: unknown };
       return supportsApifyRunBody(body?.version) ? 'apify' : 'legacy';

@@ -74,7 +74,7 @@ This starts:
 - Redis
 - MinIO (which creates the storage bucket on first start)
 
-With the stock `docker-compose.yml`, the API container runs the database migrations each time it starts. The production Compose file (`deploy/vps/docker-compose.prod.yml`) does not: `deploy/vps/deploy.sh` runs them once before starting the stack, and after an upgrade you run them yourself:
+The API image runs the database migrations each time it starts, then starts the server only if they succeeded (see [Migrations on start](#migrations-on-start)). `deploy/vps/deploy.sh` also runs them once with the new image before it replaces the running stack, so a failed migration leaves the old API running; do the same when you upgrade by hand:
 
 ```bash
 docker compose -f docker-compose.prod.yml run --rm --build api node packages/api/dist/db/migrate.js
@@ -83,6 +83,61 @@ docker compose -f docker-compose.prod.yml run --rm --build api node packages/api
 If you are running from source outside Docker, run `npm run db:migrate` instead before starting the server.
 
 The **Dashboard** at `http://localhost:3001` provides a web UI for monitoring Actor runs, viewing datasets and key-value stores, and managing Actors.
+
+### Using published images
+
+Every release publishes multi-arch (`linux/amd64`, `linux/arm64`) images to GHCR, with SBOM and provenance attestations:
+
+| Image                              | Built from                     | Notes                                                                 |
+| ---------------------------------- | ------------------------------ | --------------------------------------------------------------------- |
+| `ghcr.io/crawlee-cloud/api`        | `docker/Dockerfile.api`        | Node 24, non-root, migrates on start                                  |
+| `ghcr.io/crawlee-cloud/dashboard`  | `docker/Dockerfile.dashboard`  | Node 24, non-root, API URL set at runtime                             |
+| `ghcr.io/crawlee-cloud/runner`     | `docker/Dockerfile.runner`     | Node 24, needs the Docker socket (runs as root), no Docker CLI        |
+| `ghcr.io/crawlee-cloud/runner-v2`  | `docker/Dockerfile.runner-v2`  | Node 24, runner protocol v2 (`packages/runner-v2`)                    |
+| `ghcr.io/crawlee-cloud/actor-base` | `docker/Dockerfile.actor-base` | Node 20 (unchanged for existing Actors); Node 24 under `-node24` tags |
+
+Tags for release `vX.Y.Z`: `X.Y.Z`, `X.Y`, `X`, `sha-<commit>`, and `latest` for the newest stable release. Prereleases (`vX.Y.Z-rc.1`) get only `X.Y.Z-rc.1` and `sha-<commit>`. For actor-base, the Node 24 line adds `-node24` to each tag (`X.Y.Z-node24`, `latest-node24`). The digests of each release are listed in the summary of its **Publish container images** workflow run, or look one up:
+
+```bash
+docker buildx imagetools inspect ghcr.io/crawlee-cloud/api:2.0.0
+```
+
+Pin by digest for a reproducible install: a tag can be moved, a digest cannot. In a Compose file, replace each `build:` block with an `image:` line:
+
+```yaml
+services:
+  api:
+    # 2.0.0; the digest is the multi-arch index, so it works on amd64 and arm64
+    image: ghcr.io/crawlee-cloud/api:2.0.0@sha256:<digest of api 2.0.0>
+  runner:
+    image: ghcr.io/crawlee-cloud/runner:2.0.0@sha256:<digest of runner 2.0.0>
+  dashboard:
+    image: ghcr.io/crawlee-cloud/dashboard:2.0.0@sha256:<digest of dashboard 2.0.0>
+    environment:
+      # Read per request: the same image works for any deployment.
+      - CRAWLEE_CLOUD_API_URL=https://api.example.com
+```
+
+Docker checks the digest and ignores the tag when both are given; keep the tag for readability. Use the same version for the API, runner and dashboard.
+
+#### Dashboard API URL
+
+The dashboard reads the API's address when it serves a page, not when it is built, so a published image needs no rebuild. First non-empty wins:
+
+1. `CRAWLEE_CLOUD_API_URL` in the dashboard container's environment
+2. `NEXT_PUBLIC_API_URL` in the dashboard container's environment (what the Compose, Render, Railway and DigitalOcean configs already set)
+3. `NEXT_PUBLIC_API_URL` given as a build arg when the image was built
+4. `http://localhost:3000`
+
+Set it to the API's public URL as the browser reaches it (`https://api.example.com`), or to `/` when a reverse proxy serves the API under the dashboard's own origin (the browser then calls `/v2/...` on the dashboard host). Add the dashboard's origin to the API's `CORS_ORIGINS` unless both share one origin. `NEXT_PUBLIC_ROUTE_PREFIX` and `NEXT_PUBLIC_ASSET_PREFIX` (dashboard behind a path such as `/dashboard`) are still build args: build your own image for those.
+
+#### Migrations on start
+
+The API image's entrypoint (`docker/api-entrypoint.sh`) runs `node packages/api/dist/db/migrate.js` before the server and exits with the migration's status if it fails, so a plain `docker run` needs no separate step. The schema is idempotent, so this is safe on every start. It runs only for the image's default command: any other command (`docker run <image> sh`, the migration itself) runs as given. Set `MIGRATE_ON_START=false` to skip it, e.g. when several API replicas start at once: run the migration as its own job (`docker run --rm <image> node packages/api/dist/db/migrate.js`) and start the replicas with `MIGRATE_ON_START=false`.
+
+#### Runner image
+
+The runner talks to the Docker Engine API on `DOCKER_SOCKET` through `dockerode`; the image has no Docker CLI. Registry credential helpers (`docker-credential-<name>`, see [the runner docs](./runner.md)) are not included: install the ones you use in an image built `FROM ghcr.io/crawlee-cloud/runner:<version>`.
 
 ### Environment Variables
 
@@ -188,13 +243,13 @@ The database schema is out of date. Run migrations:
 npm run db:migrate
 ```
 
-With the stock `docker-compose.yml`, the API container migrates each time it starts, so restarting it is enough:
+The API image migrates each time it starts (unless `MIGRATE_ON_START=false`), so restarting it is enough:
 
 ```bash
 docker compose restart api
 ```
 
-With the production Compose file (`deploy/vps/docker-compose.prod.yml`), run the migration yourself:
+Or run the migration by itself, e.g. with the production Compose file (`deploy/vps/docker-compose.prod.yml`):
 
 ```bash
 docker compose -f docker-compose.prod.yml run --rm --build api node packages/api/dist/db/migrate.js

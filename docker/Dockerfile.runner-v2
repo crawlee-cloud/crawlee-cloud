@@ -1,6 +1,6 @@
 # Runner for the runner protocol v2 (packages/runner-v2).
 # Build from the repo root: docker build -f docker/Dockerfile.runner-v2 -t runner-v2 .
-FROM node:22-slim AS builder
+FROM node:24-slim AS builder
 WORKDIR /app
 COPY package*.json tsconfig.base.json ./
 COPY packages/runner-protocol/package.json ./packages/runner-protocol/
@@ -11,7 +11,7 @@ COPY packages/runner-v2 ./packages/runner-v2
 RUN npm run build --workspace=@crawlee-cloud/runner-protocol && npm run build --workspace=@crawlee-cloud/runner-v2 \
   && npm prune --omit=dev --workspace=@crawlee-cloud/runner-v2 --include-workspace-root=false
 
-FROM node:22-slim
+FROM node:24-slim
 ENV NODE_ENV=production RUNNER_DATA_DIR=/data
 WORKDIR /app
 COPY --from=builder /app/node_modules ./node_modules

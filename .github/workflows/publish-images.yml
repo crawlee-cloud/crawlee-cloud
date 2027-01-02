@@ -1,0 +1,207 @@
+name: Publish container images
+
+# Builds the platform images and pushes them to GHCR for every published
+# GitHub release (docs/deployment.md "Using published images"):
+#
+#   ghcr.io/crawlee-cloud/api          docker/Dockerfile.api
+#   ghcr.io/crawlee-cloud/dashboard    docker/Dockerfile.dashboard
+#   ghcr.io/crawlee-cloud/runner       docker/Dockerfile.runner
+#   ghcr.io/crawlee-cloud/runner-v2    docker/Dockerfile.runner-v2
+#   ghcr.io/crawlee-cloud/actor-base   docker/Dockerfile.actor-base
+#
+# Tags for release vX.Y.Z: `X.Y.Z`, `X.Y`, `X`, `sha-<commit>`, and `latest`
+# only when the release is not a prerelease AND is the highest vX.Y.Z tag in
+# the repository (a 1.x backport released after 2.0.0 must not move `latest`).
+# A prerelease (vX.Y.Z-rc.1, or a release marked prerelease) gets only its
+# full version and `sha-` tags. actor-base keeps Node 20 under the plain tags,
+# so existing Actors keep their runtime; its Node 24 line carries a `-node24`
+# suffix on every tag (`X.Y.Z-node24`, ..., `latest-node24`).
+#
+# Every image is built for linux/amd64 and linux/arm64 (arm64 under QEMU),
+# with SBOM and max-mode provenance attestations. Each build job writes its
+# image digest to the run summary; deploy by digest for reproducible installs.
+#
+# GHCR note: a package pushed for the first time is private. After the first
+# release, make each package public under the organization's Packages
+# settings (once), or anonymous `docker pull` fails.
+
+on:
+  release:
+    types: [published]
+  # Manual re-run for an existing tag (e.g. a failed or newly added image).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build, like v2.0.0'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-images-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      latest: ${{ steps.latest.outputs.latest }}
+    steps:
+      - name: Resolve and check the release tag
+        id: version
+        env:
+          # Through env, never interpolated into the script: a tag name or
+          # dispatch input is user-controlled text.
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${RELEASE_TAG:-$DISPATCH_TAG}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Not a release tag like v2.0.0 or v2.0.0-rc.1: '$TAG'"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.version.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify the package versions match the tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          EXPECTED="${TAG#v}"
+          for DIR in api dashboard runner runner-v2; do
+            PKG=$(node -p "require('./packages/$DIR/package.json').version")
+            if [ "$EXPECTED" != "$PKG" ]; then
+              echo "::error::Tag $TAG but packages/$DIR/package.json says $PKG. Bump every workspace package.json before releasing."
+              exit 1
+            fi
+          done
+
+      - name: Decide whether this release moves latest
+        id: latest
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          LATEST=false
+          case "$TAG" in
+            *-*) ;; # semver prerelease
+            *)
+              if [ "$RELEASE_PRERELEASE" != "true" ]; then
+                HIGHEST=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+                if [ "$HIGHEST" = "$TAG" ]; then LATEST=true; fi
+                echo "Highest release tag: $HIGHEST"
+              fi
+              ;;
+          esac
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "Tag latest: $LATEST"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: api
+            dockerfile: docker/Dockerfile.api
+          - image: dashboard
+            dockerfile: docker/Dockerfile.dashboard
+          - image: runner
+            dockerfile: docker/Dockerfile.runner
+          - image: runner-v2
+            dockerfile: docker/Dockerfile.runner-v2
+          - image: actor-base
+            dockerfile: docker/Dockerfile.actor-base
+            build-args: NODE_VERSION=20
+          - image: actor-base
+            dockerfile: docker/Dockerfile.actor-base
+            build-args: NODE_VERSION=24
+            suffix: -node24
+    name: ${{ matrix.image }}${{ matrix.suffix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          # git: `sha-` tag and revision label from the checked-out tag, not
+          # from the branch a workflow_dispatch was started on.
+          context: git
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          flavor: |
+            latest=false
+          # {{major}} and {{major}}.{{minor}} are not emitted for prereleases.
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }},suffix=${{ matrix.suffix }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},suffix=${{ matrix.suffix }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},suffix=${{ matrix.suffix }}
+            type=raw,value=latest,suffix=${{ matrix.suffix }},enable=${{ needs.prepare.outputs.latest == 'true' }}
+            type=sha,suffix=${{ matrix.suffix }}
+          labels: |
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          # The checked-out tag, not the git context of the triggering ref.
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          build-args: ${{ matrix.build-args }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}${{ matrix.suffix }}
+
+      - name: Write the digest to the run summary
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          SUFFIX: ${{ matrix.suffix }}
+        run: |
+          {
+            echo "### ${IMAGE##*/}${SUFFIX}"
+            echo ""
+            echo '```'
+            echo "${IMAGE}@${DIGEST}"
+            echo '```'
+            echo ""
+            echo "Tags:"
+            printf '%s\n' "$TAGS" | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"

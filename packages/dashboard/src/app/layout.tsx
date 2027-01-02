@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { JetBrains_Mono, Inter_Tight } from 'next/font/google';
 import './globals.css';
+import { RuntimeConfigScript } from '@/components/runtime-config-script';
 import { ThemeProvider } from '@/components/theme-provider';
 import { cn } from '@/lib/utils';
 
@@ -36,6 +37,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="h-full" suppressHydrationWarning>
+      <head>
+        {/* First in <head>: the API URL, read from the environment per request. */}
+        <RuntimeConfigScript />
+      </head>
       <body
         className={cn(
           sans.variable,
