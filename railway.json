@@ -23,7 +23,7 @@
         "PORT": "3000",
         "DATABASE_URL": "${{Postgres.DATABASE_URL}}",
         "REDIS_URL": "${{Redis.REDIS_URL}}",
-        "S3_ENDPOINT": "http://${{minio.RAILWAY_PRIVATE_DOMAIN}}:9000",
+        "S3_ENDPOINT": "http://${{seaweedfs.RAILWAY_PRIVATE_DOMAIN}}:9000",
         "S3_ACCESS_KEY": "minioadmin",
         "S3_SECRET_KEY": {
           "generator": "secret"
@@ -57,17 +57,19 @@
         "NEXT_PUBLIC_API_URL": "https://${{api.RAILWAY_PUBLIC_DOMAIN}}"
       }
     },
-    "minio": {
-      "image": "bitnamilegacy/minio:2025.7.23-debian-12-r5",
+    "seaweedfs": {
+      "build": {
+        "dockerfilePath": "docker/Dockerfile.seaweedfs"
+      },
       "volumes": {
-        "minio-data": {
-          "mountPath": "/bitnami/minio/data"
+        "seaweedfs-data": {
+          "mountPath": "/data"
         }
       },
       "variables": {
-        "MINIO_ROOT_USER": "minioadmin",
-        "MINIO_ROOT_PASSWORD": "${{api.S3_SECRET_KEY}}",
-        "MINIO_DEFAULT_BUCKETS": "crawlee-cloud",
+        "S3_ACCESS_KEY": "${{api.S3_ACCESS_KEY}}",
+        "S3_SECRET_KEY": "${{api.S3_SECRET_KEY}}",
+        "S3_BUCKET": "crawlee-cloud",
         "RAILWAY_RUN_UID": "0"
       }
     }

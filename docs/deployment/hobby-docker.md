@@ -1,7 +1,7 @@
 # Hobby Deployment — Docker Compose on a Single VPS
 
 This recipe is for self-hosted single-machine deployments. All components
-(PostgreSQL, Redis, MinIO, API server, runner) run on the same host via
+(PostgreSQL, Redis, SeaweedFS for S3, API server, runner) run on the same host via
 docker-compose. Suitable for small workloads — a few actors per day,
 hundreds-to-thousands of dataset items per run, ≤ 10 concurrent runs.
 
@@ -34,7 +34,7 @@ hundreds-to-thousands of dataset items per run, ≤ 10 concurrent runs.
 
    ```bash
    npm install
-   npm run docker:dev    # starts PG, Redis, MinIO
+   npm run docker:dev    # starts PG, Redis, SeaweedFS (S3)
    npm run db:migrate --workspace=@crawlee-cloud/api
    npm run dev           # starts the API only
    ```
@@ -53,7 +53,7 @@ All defaults work. The defaults specifically tested for this tier:
 - `DB_POOL_MAX=8` — fits the in-container PG default of `max_connections=100`
   with plenty of headroom.
 - `DATASET_BATCH_SIZE=500` — bounds memory during downloads of large
-  datasets and keeps S3 PUT count manageable on local MinIO.
+  datasets and keeps S3 PUT count manageable on the local SeaweedFS.
 - `RETENTION_ENABLED=true` — daily reaper at 03:00 UTC. On a small dataset
   count, the tick finishes in milliseconds.
 - `RETENTION_DAYS=30` — Apify default. Unnamed datasets/KVs/queues +

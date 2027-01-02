@@ -1,0 +1,40 @@
+name: Start SeaweedFS
+description: >-
+  Start the bundled S3 storage (SeaweedFS, as in docker-compose.yml) on
+  localhost:9000 and wait until the bucket exists. A step rather than a
+  service container: services start before the checkout, so they cannot mount
+  docker/seaweedfs/start.sh, and they cannot take a command.
+inputs:
+  bucket:
+    description: Bucket to create (S3_BUCKET)
+    required: true
+  access-key:
+    description: S3 access key (S3_ACCESS_KEY)
+    default: minioadmin
+  secret-key:
+    description: S3 secret key (S3_SECRET_KEY)
+    default: minioadmin
+runs:
+  using: composite
+  steps:
+    - name: Start SeaweedFS and wait for the bucket
+      shell: bash
+      env:
+        S3_BUCKET: ${{ inputs.bucket }}
+        S3_ACCESS_KEY: ${{ inputs.access-key }}
+        S3_SECRET_KEY: ${{ inputs.secret-key }}
+      run: |
+        # Keep the tag equal to the one in docker-compose.yml.
+        docker run -d --name seaweedfs -p 9000:9000 \
+          -e S3_BUCKET -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+          -v "$GITHUB_WORKSPACE/docker/seaweedfs/start.sh:/crawlee/seaweedfs.sh:ro" \
+          --entrypoint /bin/sh chrislusf/seaweedfs:4.60 /crawlee/seaweedfs.sh
+        for _ in $(seq 1 60); do
+          if docker exec seaweedfs sh /crawlee/seaweedfs.sh check; then
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "SeaweedFS did not create bucket $S3_BUCKET within 60s" >&2
+        docker logs seaweedfs >&2
+        exit 1

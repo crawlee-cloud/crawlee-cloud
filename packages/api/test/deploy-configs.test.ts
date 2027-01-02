@@ -339,3 +339,190 @@ describe('stock docker-compose.yml', () => {
     expect(compose).toMatch(/^ {6}- DOCKER_NETWORK=crawlee-network$/m);
   });
 });
+
+describe('bundled S3 storage (SeaweedFS, #130)', () => {
+  const START = 'docker/seaweedfs/start.sh';
+  const composeFiles = [
+    'docker-compose.yml',
+    'docker-compose.dev.yml',
+    'deploy/vps/docker-compose.prod.yml',
+  ];
+  const imageUsers = [
+    ...composeFiles,
+    'docker/Dockerfile.seaweedfs',
+    '.github/actions/seaweedfs/action.yml',
+    'packages/contract-suite/scripts/local-infra.sh',
+  ];
+  const everyConfig = [
+    ...imageUsers,
+    'render.yaml',
+    'deploy/render/render.yaml',
+    'railway.json',
+    'deploy/railway/railway.json',
+    '.github/workflows/ci.yml',
+    '.github/workflows/compat-nightly.yml',
+  ];
+
+  it('pins one SeaweedFS release everywhere and no longer uses the MinIO archive', () => {
+    const tags = new Set<string>();
+    for (const file of imageUsers) {
+      const refs = [...read(file).matchAll(/chrislusf\/seaweedfs:(\S+?)['"\s]/g)].map((m) => m[1]);
+      expect(refs.length, file).toBeGreaterThan(0);
+      for (const tag of refs) {
+        expect(tag, file).toMatch(/^\d+\.\d+$/);
+        tags.add(tag);
+      }
+    }
+    expect([...tags]).toHaveLength(1);
+    for (const file of everyConfig) expect(read(file), file).not.toMatch(/bitnamilegacy|MINIO_/);
+  });
+
+  // Text of one compose service, from `  <name>:` to the next top-level key.
+  const service = (compose: string, name: string) =>
+    compose.match(
+      new RegExp(`\\n {2}${name}:(\\n[\\s\\S]*?)(?=\\n {2}[a-z-]+:\\n|\\n[a-z]+:\\n)`)
+    )?.[1] ?? '';
+
+  it.each(composeFiles)('%s runs SeaweedFS through start.sh with a bucket healthcheck', (file) => {
+    const compose = read(file);
+    const s3 = service(compose, 'seaweedfs');
+    const mount = file.startsWith('deploy/vps/') ? `../../${START}` : `./${START}`;
+    expect(s3).toContain(`\n    entrypoint: ['/bin/sh', '/crawlee/seaweedfs.sh']\n`);
+    expect(s3).toContain(`\n      - ${mount}:/crawlee/seaweedfs.sh:ro\n`);
+    expect(s3).toContain('\n      - seaweedfs_data:/data\n');
+    expect(s3).toContain(`test: ['CMD', 'sh', '/crawlee/seaweedfs.sh', 'check']`);
+    expect(s3).toContain('\n      S3_BUCKET: crawlee-cloud\n');
+    expect(compose).toMatch(/\nvolumes:\n(?: {2}.*\n)*? {2}seaweedfs_data:\n/);
+    expect(compose).not.toMatch(/\bminio(_data)?:/);
+  });
+
+  it.each(['docker-compose.yml', 'deploy/vps/docker-compose.prod.yml'])(
+    '%s gives SeaweedFS the same keys as the api and starts the api once it is healthy',
+    (file) => {
+      const compose = read(file);
+      const api = service(compose, 'api');
+      const s3 = service(compose, 'seaweedfs');
+      expect(api).toContain('\n      - S3_ENDPOINT=http://seaweedfs:9000\n');
+      expect(api).toContain('\n      seaweedfs:\n        condition: service_healthy\n');
+      for (const key of ['S3_ACCESS_KEY', 'S3_SECRET_KEY']) {
+        const apiValue = api.match(new RegExp(`\\n {6}- ${key}=(.+)\\n`))?.[1];
+        expect(apiValue, key).toBeTruthy();
+        expect(s3).toContain(`\n      ${key}: ${apiValue}\n`);
+      }
+    }
+  );
+
+  it('the production compose takes the keys from .env and does not publish S3', () => {
+    const s3 = service(read('deploy/vps/docker-compose.prod.yml'), 'seaweedfs');
+    expect(s3).toContain('\n      S3_ACCESS_KEY: ${S3_ACCESS_KEY}\n');
+    expect(s3).toContain('\n      S3_SECRET_KEY: ${S3_SECRET_KEY}\n');
+    expect(s3).not.toContain('ports:');
+  });
+
+  it('the image built for Render and Railway runs the same script with no leftover CMD', () => {
+    const dockerfile = read('docker/Dockerfile.seaweedfs');
+    expect(dockerfile).toContain(`\nCOPY ${START} /crawlee/seaweedfs.sh\n`);
+    expect(dockerfile).toContain('\nENTRYPOINT ["/bin/sh", "/crawlee/seaweedfs.sh"]\nCMD []\n');
+  });
+
+  it.each(['render.yaml', 'deploy/render/render.yaml'])(
+    '%s points the api at the storage service and hands it the api keys',
+    (file) => {
+      const render = read(file);
+      expect(render).toContain(
+        '\n      - key: S3_ENDPOINT\n        value: http://crawlee-seaweedfs:9000\n'
+      );
+      const s3 = render.slice(render.indexOf('\n    name: crawlee-seaweedfs\n'));
+      expect(s3).toContain('\n    dockerfilePath: docker/Dockerfile.seaweedfs\n');
+      expect(s3).toContain('\n      mountPath: /data\n');
+      for (const key of ['S3_ACCESS_KEY', 'S3_SECRET_KEY']) {
+        expect(s3).toContain(
+          `\n      - key: ${key}\n        fromService:\n          name: crawlee-api\n          type: web\n          envVarKey: ${key}\n`
+        );
+      }
+    }
+  );
+
+  it.each(['railway.json', 'deploy/railway/railway.json'])(
+    '%s points the api at the storage service and hands it the api keys',
+    (file) => {
+      const { services } = JSON.parse(read(file));
+      expect(services.api.variables.S3_ENDPOINT).toBe(
+        'http://${{seaweedfs.RAILWAY_PRIVATE_DOMAIN}}:9000'
+      );
+      expect(services.seaweedfs.build.dockerfilePath).toBe('docker/Dockerfile.seaweedfs');
+      expect(services.seaweedfs.volumes['seaweedfs-data'].mountPath).toBe('/data');
+      expect(services.seaweedfs.variables.S3_ACCESS_KEY).toBe('${{api.S3_ACCESS_KEY}}');
+      expect(services.seaweedfs.variables.S3_SECRET_KEY).toBe('${{api.S3_SECRET_KEY}}');
+    }
+  );
+
+  it('keeps the filer, master and volume servers off the network', () => {
+    const script = read(START);
+    expect(script).toContain('-ip=127.0.0.1 -ip.bind=127.0.0.1');
+    expect(script).toContain('-s3 -s3.port=9000 -s3.ip.bind=0.0.0.0');
+    expect(script).toContain('-master.telemetry=false');
+    // Small volumes, so a small disk keeps slots for new ones (#130).
+    expect(script).toContain('-master.volumeSizeLimitMB=256');
+  });
+
+  describe('start.sh check, run against a stub curl', () => {
+    /** Runs `start.sh check` with curl printing `code`; returns the exit status and what curl got. */
+    function check(code: string, env: Record<string, string>) {
+      const dir = mkdtempSync(join(tmpdir(), 'curl-stub-'));
+      try {
+        const stub = join(dir, 'curl');
+        writeFileSync(
+          stub,
+          `#!/bin/sh\nprintf '%s\\n' "$@" > "${join(dir, 'argv')}"\ncat > "${join(dir, 'stdin')}"\nprintf '${code}'\n`
+        );
+        chmodSync(stub, 0o755);
+        // Only the S3_* values given here: none inherited from the test run.
+        const rest = Object.fromEntries(
+          Object.entries(process.env).filter(([name]) => !name.startsWith('S3_'))
+        );
+        const r = spawnSync(
+          'sh',
+          [fileURLToPath(new URL(`../../../${START}`, import.meta.url)), 'check'],
+          {
+            encoding: 'utf8',
+            env: { ...rest, ...env, PATH: `${dir}:${process.env.PATH}` },
+          }
+        );
+        const out = (name: string) => {
+          try {
+            return readFileSync(join(dir, name), 'utf8');
+          } catch {
+            return '';
+          }
+        };
+        return { status: r.status, argv: out('argv'), stdin: out('stdin') };
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    const keys = { S3_ACCESS_KEY: 'access-id', S3_SECRET_KEY: 'very-secret' };
+
+    it('is healthy only when the signed HEAD of the bucket answers 200', () => {
+      const ok = check('200', { ...keys, S3_BUCKET: 'my-bucket' });
+      expect(ok.status).toBe(0);
+      expect(ok.argv).toContain('\n-I\nhttp://127.0.0.1:9000/my-bucket\n');
+      expect(ok.argv).toContain('\n--aws-sigv4\naws:amz:us-east-1:s3\n');
+      expect(check('404', keys).status).not.toBe(0);
+      expect(check('403', keys).status).not.toBe(0);
+      expect(check('000', keys).status).not.toBe(0);
+    });
+
+    it('checks the default bucket and passes the keys on stdin, not in argv', () => {
+      const r = check('200', keys);
+      expect(r.argv).toContain('http://127.0.0.1:9000/crawlee-cloud\n');
+      expect(r.stdin).toBe('user = "access-id:very-secret"\n');
+      expect(r.argv).not.toContain('very-secret');
+    });
+
+    it('refuses to run without both keys', () => {
+      expect(check('200', { S3_ACCESS_KEY: 'access-id' }).status).not.toBe(0);
+      expect(check('200', { S3_SECRET_KEY: 'very-secret' }).status).not.toBe(0);
+    });
+  });
+});

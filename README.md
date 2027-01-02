@@ -140,7 +140,7 @@ cd crawlee-cloud
 docker compose up -d --build
 ```
 
-That starts the API, Runner, Dashboard, PostgreSQL, Redis and MinIO, and runs the database migrations.
+That starts the API, Runner, Dashboard, PostgreSQL, Redis and SeaweedFS (S3-compatible storage), and runs the database migrations. Upgrading a 1.x install that bundled MinIO? See [Migrating from the bundled MinIO](docs/deployment.md#migrating-from-the-bundled-minio).
 
 - **Dashboard:** `http://localhost:3001` (log in with `admin@crawlee.cloud` / `crawlee.cloud`)
 - **API:** `http://localhost:3000` (`curl http://localhost:3000/health`)
@@ -156,7 +156,7 @@ git clone https://github.com/crawlee-cloud/crawlee-cloud.git
 cd crawlee-cloud
 npm install
 
-# Starts PostgreSQL, Redis, and MinIO
+# Starts PostgreSQL, Redis, and SeaweedFS (S3)
 npm run docker:dev
 
 cp .env.example .env
@@ -202,7 +202,7 @@ See [deploy/](deploy/) for detailed instructions.
         │                    │                    │
         ▼                    ▼                    ▼
    ┌──────────┐         ┌─────────┐         ┌─────────┐
-   │PostgreSQL│         │  Redis  │         │ S3/MinIO│
+   │PostgreSQL│         │  Redis  │         │   S3    │
    │ metadata │         │ queues  │         │  blobs  │
    └──────────┘         └─────────┘         └─────────┘
 ```

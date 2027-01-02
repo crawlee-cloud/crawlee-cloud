@@ -8,7 +8,7 @@ Deploy Crawlee Cloud to your own infrastructure.
 - **Docker** & Docker Compose
 - **PostgreSQL** 14+
 - **Redis** 6+
-- **S3-compatible storage** (MinIO, AWS S3, etc.)
+- **S3-compatible storage** (the bundled SeaweedFS, AWS S3, etc.)
 
 ---
 
@@ -27,7 +27,7 @@ docker compose up -d --build
 
 > **Important:** The stock `docker-compose.yml` does **not** read a `.env` file — it hard-codes dev admin credentials (`ADMIN_EMAIL=admin@crawlee.cloud`, `ADMIN_PASSWORD=crawlee.cloud`), so that is the login for this flow. Setting `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env` applies to the non-Docker flow below and to `deploy/vps/docker-compose.prod.yml` (which does substitute `${ADMIN_EMAIL}`). Note that `.env.example` does not include `ADMIN_EMAIL`, `ADMIN_PASSWORD`, or `CORS_ORIGINS` — add these keys yourself where needed.
 
-This brings up the full stack — API (which also runs the cron scheduler), Runner, Dashboard, PostgreSQL, Redis, and MinIO (which creates the storage bucket on first start). Once running:
+This brings up the full stack — API (which also runs the cron scheduler), Runner, Dashboard, PostgreSQL, Redis, and SeaweedFS (S3-compatible storage, which creates the storage bucket on every start if it is missing). Once running:
 
 - **Dashboard:** `http://localhost:3001` — monitor runs, view datasets, manage Actors
 - **API:** `http://localhost:3000`
@@ -39,7 +39,7 @@ This brings up the full stack — API (which also runs the cron scheduler), Runn
 If you want to run the API outside Docker (e.g., for debugging or local development), use the infrastructure-only Compose file:
 
 ```bash
-# Start infrastructure only (PostgreSQL, Redis, MinIO)
+# Start infrastructure only (PostgreSQL, Redis, SeaweedFS for S3)
 docker compose -f docker-compose.dev.yml up -d
 
 # Install dependencies and build
@@ -72,7 +72,9 @@ This starts:
 - Dashboard (port 3001)
 - PostgreSQL
 - Redis
-- MinIO (which creates the storage bucket on first start)
+- SeaweedFS, the S3-compatible storage (which creates the storage bucket on every start if it is missing)
+
+Upgrading an install that ran the bundled MinIO (Crawlee Cloud 1.x)? Its data stays in the old volume until you copy it: see [Migrating from the bundled MinIO](#migrating-from-the-bundled-minio).
 
 With the stock `docker-compose.yml`, the API container runs the database migrations each time it starts. The production Compose file (`deploy/vps/docker-compose.prod.yml`) does not: `deploy/vps/deploy.sh` runs them once before starting the stack, and after an upgrade you run them yourself:
 
@@ -99,7 +101,7 @@ Create a `.env` file with your production settings:
 | `S3_SECRET_KEY`       | S3 secret key                                                                                                                                                  | Yes                                                  |
 | `S3_BUCKET`           | S3 bucket name                                                                                                                                                 | Yes                                                  |
 | `S3_REGION`           | S3 region                                                                                                                                                      | No (default: us-east-1)                              |
-| `S3_FORCE_PATH_STYLE` | Use path-style S3 URLs (for MinIO)                                                                                                                             | No (default: true)                                   |
+| `S3_FORCE_PATH_STYLE` | Use path-style S3 URLs (for SeaweedFS, MinIO)                                                                                                                  | No (default: true)                                   |
 | `API_SECRET`          | JWT signing secret (min 32 chars)                                                                                                                              | Yes                                                  |
 | `CORS_ORIGINS`        | Comma-separated allowed origins                                                                                                                                | Yes                                                  |
 | `ADMIN_EMAIL`         | Initial admin user email                                                                                                                                       | Yes (for first setup)                                |
@@ -175,6 +177,67 @@ The `version` field reflects the release you have installed.
 - **PostgreSQL**: Use `pg_dump` or managed backups
 - **S3**: Enable bucket versioning
 - **Redis**: Enable RDB/AOF persistence
+
+---
+
+## Bundled S3 storage (SeaweedFS)
+
+The compose files and the Render and Railway templates bundle [SeaweedFS](https://github.com/seaweedfs/seaweedfs) (`chrislusf/seaweedfs:4.60`, Apache-2.0) as the S3-compatible storage, started by `docker/seaweedfs/start.sh`:
+
+- **Keys** come from `S3_ACCESS_KEY` / `S3_SECRET_KEY` on the storage service and are read on every start; they are the only S3 identity. To rotate them, change them on both the API and the storage service and restart both: the old keys stop working.
+- **Bucket:** `S3_BUCKET` (default `crawlee-cloud`) is created at startup if it is missing. The compose healthcheck (`start.sh check`, a signed `HEAD` of the bucket) reports healthy only once the keys work and the bucket exists, and the API waits for it.
+- **Network:** only the S3 gateway listens on the network (`:9000`). SeaweedFS's master, volume and filer servers bind to `127.0.0.1` inside the container, because the filer's HTTP API has no authentication and Actor containers share the Docker network. There is no web console (MinIO's `:9001` console is gone).
+- **Data** lives in `/data` (the `seaweedfs_data` volume).
+
+To use external storage instead (AWS S3, R2, Spaces, your own MinIO), set the `S3_*` variables on the API and drop the bundled service.
+
+### Migrating from the bundled MinIO
+
+Crawlee Cloud 1.x bundled MinIO (`bitnamilegacy/minio`). SeaweedFS cannot read MinIO's data files, so an upgraded stack starts with a new, empty `seaweedfs_data` volume and leaves the old `minio_data` volume untouched. Until you copy the objects over, datasets and key-value records written before the upgrade read as empty or missing (their metadata in PostgreSQL is kept). Copy them once, with the old MinIO started from its volume next to the new storage:
+
+```bash
+# 1. After updating the checkout, stop the old stack (volumes are kept)
+docker compose down --remove-orphans
+
+# 2. Find the old volume; the prefix is the compose project name (by default the directory name)
+docker volume ls --filter name=minio_data        # e.g. crawlee-cloud_minio_data
+
+# 3. Start only the new storage (creates the bucket)
+docker compose up -d --wait seaweedfs
+
+# 4. Start the old MinIO once more from its volume, on the stack's network and unpublished
+docker run -d --name crawlee-minio-old --network crawlee-network \
+  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+  -v crawlee-cloud_minio_data:/bitnami/minio/data \
+  bitnamilegacy/minio:2025.7.23-debian-12-r5
+until docker exec crawlee-minio-old curl -sf http://localhost:9000/minio/health/live; do sleep 1; done
+
+# 5. Copy every object (content types included), then compare both sides
+cat > rclone.env <<'EOF'
+RCLONE_CONFIG_OLD_TYPE=s3
+RCLONE_CONFIG_OLD_PROVIDER=Minio
+RCLONE_CONFIG_OLD_ENDPOINT=http://crawlee-minio-old:9000
+RCLONE_CONFIG_OLD_ACCESS_KEY_ID=minioadmin
+RCLONE_CONFIG_OLD_SECRET_ACCESS_KEY=minioadmin
+RCLONE_CONFIG_NEW_TYPE=s3
+RCLONE_CONFIG_NEW_PROVIDER=SeaweedFS
+RCLONE_CONFIG_NEW_ENDPOINT=http://seaweedfs:9000
+RCLONE_CONFIG_NEW_ACCESS_KEY_ID=minioadmin
+RCLONE_CONFIG_NEW_SECRET_ACCESS_KEY=minioadmin
+EOF
+docker run --rm --network crawlee-network --env-file rclone.env rclone/rclone:1.76.1 \
+  copy --metadata --stats-one-line -v old:crawlee-cloud new:crawlee-cloud
+docker run --rm --network crawlee-network --env-file rclone.env rclone/rclone:1.76.1 \
+  check old:crawlee-cloud new:crawlee-cloud          # expect "0 differences found"
+
+# 6. Remove the temporary MinIO and start the stack
+docker rm -f crawlee-minio-old && rm rclone.env
+docker compose up -d
+```
+
+For `deploy/vps/docker-compose.prod.yml`, run the same steps in `deploy/vps` with `-f docker-compose.prod.yml` on every `docker compose` command, the network `crawlee-prod-network`, and your `S3_ACCESS_KEY` / `S3_SECRET_KEY` from `.env` in place of `minioadmin` (both the old MinIO and SeaweedFS use them). On Render and Railway, the updated template adds a new storage service with its own disk and leaves the old MinIO service and disk in place: run the same `rclone copy` and `rclone check` from anywhere that reaches both services' S3 endpoints, then delete the old service.
+
+Once the data looks right in the dashboard, remove the old volume (`docker volume rm crawlee-cloud_minio_data`). Until then, rolling back is checking out the previous release and running `docker compose up -d`: the old volume was never changed. Objects written to SeaweedFS after the upgrade are not in it.
 
 ---
 
