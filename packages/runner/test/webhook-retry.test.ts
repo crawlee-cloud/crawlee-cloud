@@ -438,6 +438,13 @@ describe('processWebhookRetries', () => {
 });
 
 describe('isInfraFailure', () => {
+  // A RUNNER_ALLOWED_IMAGES refusal is policy: no infra retry floor.
+  it('does not classify an allow-list refusal as an infra failure', () => {
+    expect(isInfraFailure('Image not allowed by RUNNER_ALLOWED_IMAGES: evil.example/x:1')).toBe(
+      false
+    );
+  });
+
   it('classifies image pull failures as infra failures', () => {
     expect(
       isInfraFailure('Image pull failed: failed to extract layer: no space left on device')

@@ -167,6 +167,58 @@ describe('image ownership (integration)', () => {
     expect(claims.rowCount).toBe(0);
   });
 
+  it('RUNNER_ALLOWED_IMAGES refuses images outside it for everyone, admins included, before claiming', async () => {
+    await users();
+    const { config } = await import('../../src/config.js');
+    const { pool } = await import('../../src/db/index.js');
+    await pool.query(`UPDATE users SET role = 'admin' WHERE id = $1`, [bob.userId]);
+    const previous = config.runnerAllowedImages;
+    config.runnerAllowedImages = 'ghcr.io/acme/*,crawlee-cloud/actor-*';
+    try {
+      // Outside the list: refused for a user and for an admin, and a public
+      // (ALLOWED_IMAGE_PREFIXES) image is no exception.
+      for (const [token, image] of [
+        [alice.token, 'evil.example/miner:latest'],
+        [bob.token, 'evil.example/miner:latest'],
+        [alice.token, 'apify/actor-node:20'],
+      ] as const) {
+        const res = await push(token, 'x', image);
+        expect(res.statusCode).toBe(403);
+        expect(res.json().error).toEqual({
+          type: 'insufficient-permissions',
+          message: `Image not allowed by RUNNER_ALLOWED_IMAGES: ${image}`,
+        });
+      }
+      const refusedClaims = await pool.query(
+        `SELECT 1 FROM image_repository_owners WHERE repository LIKE 'evil.example/%'`
+      );
+      expect(refusedClaims.rowCount).toBe(0);
+
+      // A PUT onto a refused image leaves the actor unchanged.
+      const ok = await push(alice.token, 'scraper', 'ghcr.io/acme/scraper:1');
+      expect(ok.statusCode).toBe(201);
+      const put = await app.inject({
+        method: 'PUT',
+        url: `/v2/acts/${ok.json().data.id as string}`,
+        headers: { authorization: `Bearer ${alice.token}` },
+        payload: { defaultRunOptions: { image: 'ghcr.io/other/scraper:1' } },
+      });
+      expect(put.statusCode).toBe(403);
+      expect(put.json().error.message).toMatch(/RUNNER_ALLOWED_IMAGES/);
+
+      // Inside the list: the ownership rule still applies (claimed by alice).
+      expect((await push(bob.token, 'mine', 'crawlee-cloud/actor-mine:latest')).statusCode).toBe(
+        201
+      );
+      const owners = await pool.query(
+        `SELECT user_id FROM image_repository_owners WHERE repository = 'ghcr.io/acme/scraper'`
+      );
+      expect(owners.rows.map((r) => r.user_id)).toEqual([alice.userId]);
+    } finally {
+      config.runnerAllowedImages = previous;
+    }
+  });
+
   it('a concurrent first claim of one repository has exactly one winner', async () => {
     await users();
     const [a, b] = await Promise.all([

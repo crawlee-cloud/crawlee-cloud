@@ -16,7 +16,12 @@ import { getDiskUsageRatio } from './heartbeat.js';
 import { waitWithTimeout } from './wait.js';
 import { logClientErrors } from './client-errors.js';
 import { resolveRegistryAuth } from './registry-auth.js';
-import { ensureImage, planImageFetch, ImageMismatchError } from './image-guard.js';
+import {
+  ensureImage,
+  planImageFetch,
+  assertImageAllowlisted,
+  ImageMismatchError,
+} from './image-guard.js';
 import { parseImageRef, parseImagePrefixList, isPublicImage } from './image-policy.js';
 
 let warnedAboutDarwinTranslate = false;
@@ -399,6 +404,12 @@ export async function executeRun(options: RunOptions): Promise<RunResult> {
       isPublicImage(parsedImage, parseImagePrefixList(config.allowedImagePrefixes)),
   });
   const image = fetchPlan.runRef;
+  // The reference that reaches Docker (digest-pinned when recorded) must be
+  // allow-listed before anything is pulled or created. resolveRunImage
+  // already checked the same repository; this is the last point before the
+  // daemon, like the memory re-clamp below. Thrown before any lifecycle log
+  // here: processRun's catch logs "Run failed: Image not allowed by …".
+  assertImageAllowlisted(image, config.runnerAllowedImages);
 
   // Defensive re-clamp: queue.ts already clamps before building the actor
   // env, but this is the single point where the limit reaches Docker, so

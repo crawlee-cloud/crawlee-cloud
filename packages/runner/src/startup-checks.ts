@@ -5,12 +5,17 @@
  * packages/api/src/config-validator.ts.
  */
 import { parsePrivateAllowlist } from './safe-http.js';
-import { imageOwnerPrefixProblem, parseImagePrefixList } from './image-policy.js';
+import {
+  imageOwnerPrefixProblem,
+  parseImagePrefixList,
+  allowedImagesProblem,
+} from './image-policy.js';
 
 export function platformConfigProblems(cfg: {
   webhookAllowPrivateCidrs: string;
   imageOwnerPrefix: string;
   registryAuthPrefixes: string;
+  runnerAllowedImages?: string;
 }): string[] {
   const problems: string[] = [];
   try {
@@ -20,6 +25,8 @@ export function platformConfigProblems(cfg: {
   }
   const prefixProblem = imageOwnerPrefixProblem(cfg.imageOwnerPrefix);
   if (prefixProblem) problems.push(prefixProblem);
+  const allowedImages = allowedImagesProblem(cfg.runnerAllowedImages);
+  if (allowedImages) problems.push(allowedImages);
   // A bare registry host would hand the runner's credentials to every
   // repository on it; require at least one path component.
   for (const prefix of parseImagePrefixList(cfg.registryAuthPrefixes)) {

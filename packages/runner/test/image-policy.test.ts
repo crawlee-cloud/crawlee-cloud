@@ -5,6 +5,8 @@
  * packages carry a copy of src/image-policy.ts and must agree on every case.
  */
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   parseImageRef,
   normalizeImagePrefix,
@@ -15,6 +17,10 @@ import {
   fallbackRepositories,
   imageOwnerPrefixProblem,
   expandOwnerPrefix,
+  parseAllowedImages,
+  isImageAllowlisted,
+  allowedImagesProblem,
+  describeImageNotAllowlisted,
 } from '../src/image-policy.js';
 
 describe('parseImageRef', () => {
@@ -386,5 +392,105 @@ describe('policy edge cases', () => {
       parseImageRef('docker.io/actor-scraper:latest').repository,
     ]);
     expect(fallbackRepositories('scraper', 'docker.io')[1]).toBe('docker.io/library/actor-scraper');
+  });
+});
+
+describe('RUNNER_ALLOWED_IMAGES (parseAllowedImages / isImageAllowlisted)', () => {
+  const allows = (value: string, ref: string): boolean => {
+    const image = parseImageRef(ref);
+    if (!image) throw new Error(`bad test ref ${ref}`);
+    return isImageAllowlisted(image, parseAllowedImages(value));
+  };
+
+  it.each([undefined, '', '   '])('allows every image when unset (%j)', (value) => {
+    expect(parseAllowedImages(value)).toBeNull();
+    expect(isImageAllowlisted(parseImageRef('evil.example/x:1'), parseAllowedImages(value))).toBe(
+      true
+    );
+  });
+
+  it.each([
+    // [RUNNER_ALLOWED_IMAGES, reference, allowed]
+    ['ghcr.io/acme/*', 'ghcr.io/acme/scraper:1.0', true],
+    ['ghcr.io/acme/*', `ghcr.io/acme/scraper@sha256:${'a'.repeat(64)}`, true],
+    ['ghcr.io/acme/*', 'ghcr.io/acme/team/deep:latest', true],
+    ['ghcr.io/acme/*', 'ghcr.io/acme:latest', false],
+    ['ghcr.io/acme/*', 'ghcr.io/acmeevil/x', false],
+    ['ghcr.io/acme/*', 'ghcr.io.evil.example/acme/x', false],
+    ['ghcr.io/acme/*', 'evil.example/ghcr.io/acme/x', false],
+    // A trailing `/` is a prefix (the form the issue asked for).
+    ['ghcr.io/acme/', 'ghcr.io/acme/scraper', true],
+    ['ghcr.io/acme/', 'ghcr.io/acme-evil/scraper', false],
+    // Exact repository; tag and digest never matter.
+    ['ghcr.io/acme/scraper', 'ghcr.io/acme/scraper:v2', true],
+    ['ghcr.io/acme/scraper', 'ghcr.io/acme/scraper-2', false],
+    // Host-less patterns mean Docker Hub / local names, normalised like refs.
+    ['crawlee-cloud/actor-*', 'crawlee-cloud/actor-foo:latest', true],
+    ['crawlee-cloud/actor-*', 'docker.io/crawlee-cloud/actor-foo', true],
+    ['crawlee-cloud/actor-*', 'ghcr.io/crawlee-cloud/actor-foo', false],
+    ['redis', 'redis:7', true],
+    ['redis', 'docker.io/library/redis', true],
+    ['docker.io/redis', 'index.docker.io/library/redis:7', true],
+    ['redis', 'bitnami/redis', false],
+    ['apify/*', 'apify/actor-node:20', true],
+    // Registry aliases and case.
+    ['index.docker.io/apify/*', 'apify/actor-node', true],
+    ['GHCR.io/Acme/*', 'ghcr.io/acme/x', true],
+    ['localhost:5000/team/*', 'localhost:5000/team/x:1', true],
+    ['localhost:5000/team/*', 'localhost:5001/team/x', false],
+    // A wildcard in the first component matches the registry host too.
+    ['*.example.com/actors/*', 'registry.example.com/actors/x', true],
+    ['*.example.com/actors/*', 'example.com/actors/x', false],
+    ['*/actor-*', 'ghcr.io/org/actor-x', true],
+    ['*/actor-*', 'crawlee-cloud/actor-x', true],
+    // `.` is literal.
+    ['ghcr.io/a.b/*', 'ghcr.io/axb/x', false],
+    // Lists: comma- or whitespace-separated, any match wins.
+    ['ghcr.io/acme/*, crawlee-cloud/actor-*', 'crawlee-cloud/actor-x', true],
+    ['ghcr.io/acme/*\nlocalhost:5000/*', 'localhost:5000/x', true],
+    ['ghcr.io/acme/*,localhost:5000/*', 'quay.io/x/y', false],
+  ])('%s: %s → %s', (value, ref, allowed) => {
+    expect(allows(value, ref)).toBe(allowed);
+  });
+
+  it.each([
+    ['*', /can't be "\*"/],
+    [',', /lists no images/],
+    ['ghcr.io/acme/x:1.0', /has a tag/],
+    ['redis:7', /has a tag/],
+    ['ghcr.io/acme/x@sha256:abc', /invalid pattern/],
+    ['/ghcr.io/x', /invalid pattern/],
+    ['ghcr.io/acme/(x|y)', /invalid pattern/],
+  ])('refuses %j', (value, message) => {
+    expect(() => parseAllowedImages(value)).toThrow(message);
+    expect(allowedImagesProblem(value)).toMatch(message);
+  });
+
+  it('accepts registry ports and reports no problem for valid lists', () => {
+    expect(allowedImagesProblem('localhost:5000/team/*,registry.example.com:443/a/')).toBeNull();
+    expect(allowedImagesProblem(undefined)).toBeNull();
+  });
+
+  it('names the setting in the refusal', () => {
+    expect(describeImageNotAllowlisted('evil.example/x:1')).toBe(
+      'Image not allowed by RUNNER_ALLOWED_IMAGES: evil.example/x:1'
+    );
+  });
+});
+
+describe('KEEP-IN-SYNC copies', () => {
+  it('are identical apart from the cross-reference line', () => {
+    const root = fileURLToPath(new URL('../../../', import.meta.url));
+    const read = (p: string) =>
+      readFileSync(`${root}${p}`, 'utf8').replace(/^ \* KEEP-IN-SYNC with .*$/m, '');
+    expect(read('packages/runner/src/image-policy.ts')).toBe(
+      read('packages/api/src/lib/image-policy.ts')
+    );
+    expect(read('packages/runner/test/image-policy.test.ts')).toBe(
+      read('packages/api/test/image-policy.test.ts').replace(
+        'src/lib/image-policy.js',
+        'src/image-policy.js'
+      )
+    );
   });
 });

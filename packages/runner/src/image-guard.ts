@@ -1,6 +1,11 @@
 /**
  * Runner-side image checks.
  *
+ * - assertImageAllowlisted: the operator's RUNNER_ALLOWED_IMAGES
+ *   allow-list, for every user (admins included), checked by
+ *   resolveRunImage before ownership and again by executeRun on the
+ *   reference that reaches Docker, before any pull or container create
+ *   (a cached image skips the pull, so a pull-time check would not do).
  * - resolveRunImage / checkRunImageAllowed: re-checks, when a run is
  *   claimed, that the run's resolved image is allowed for the run owner
  *   (rule in image-policy.ts), recording first claims like the API.
@@ -19,6 +24,9 @@ import {
   normalizeImagePrefix,
   repositoryHasPrefix,
   isPublicImage,
+  parseAllowedImages,
+  isImageAllowlisted,
+  describeImageNotAllowlisted,
   decideImageAccess,
   describeImageDenial,
   CLAIMING_REASONS,
@@ -32,6 +40,32 @@ export interface ImagePolicyConfig {
   imageOwnerPrefix: string;
   /** IMAGE_REGISTRY (raw env value); empty when not configured. */
   imageRegistry: string;
+  /** RUNNER_ALLOWED_IMAGES (raw env value); unset or empty allows every image. */
+  runnerAllowedImages?: string;
+}
+
+/**
+ * The image is outside RUNNER_ALLOWED_IMAGES. A policy refusal, not an
+ * infrastructure failure: the message has no "Image pull failed" prefix,
+ * so the infra retry floor never re-runs it.
+ */
+export class ImageNotAllowedError extends Error {
+  constructor(ref: string) {
+    super(describeImageNotAllowlisted(ref));
+    this.name = 'ImageNotAllowedError';
+  }
+}
+
+/**
+ * Throw ImageNotAllowedError unless `ref` matches RUNNER_ALLOWED_IMAGES
+ * (raw env value; validated at startup). Unparseable references are left
+ * to the ownership check, which refuses them.
+ */
+export function assertImageAllowlisted(ref: string, runnerAllowedImages: string | undefined): void {
+  const patterns = parseAllowedImages(runnerAllowedImages);
+  if (patterns === null) return;
+  const image = parseImageRef(ref);
+  if (!image || !isImageAllowlisted(image, patterns)) throw new ImageNotAllowedError(ref);
 }
 
 export type RunImageCheck =
@@ -139,8 +173,9 @@ export interface RunImageActor {
 /**
  * The image a run uses — the actor's explicit image, else
  * `<IMAGE_REGISTRY>/actor-<name>:latest`, else the local
- * `crawlee-cloud/actor-<name>:latest` — after checking it is allowed for the
- * run owner. Throws `Image not allowed: …` otherwise. The recorded
+ * `crawlee-cloud/actor-<name>:latest` — after checking it against
+ * RUNNER_ALLOWED_IMAGES (ImageNotAllowedError) and that it is allowed for
+ * the run owner (`Image not allowed: …`). The recorded
  * digest/ID only ever describe the explicit image.
  */
 export async function resolveRunImage(
@@ -160,6 +195,8 @@ export async function resolveRunImage(
     image = `crawlee-cloud/actor-${actor.name}:latest`;
   }
 
+  // Before ownership, so a refused image is never claimed.
+  assertImageAllowlisted(image, cfg.runnerAllowedImages);
   const check = await checkRunImageAllowed(db, image, userId, cfg);
   if (!check.allowed) throw new Error(`Image not allowed: ${check.message}`);
 

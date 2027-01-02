@@ -6,6 +6,8 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   checkRunImageAllowed,
   resolveRunImage,
+  assertImageAllowlisted,
+  ImageNotAllowedError,
   planImageFetch,
   ensureImage,
   hasRepoDigest,
@@ -221,6 +223,93 @@ describe('resolveRunImage', () => {
         policy
       )
     ).toEqual({ image: 'ghcr.io/alice/x:1', imageDigest: D1, imageId: D2 });
+  });
+});
+
+describe('RUNNER_ALLOWED_IMAGES', () => {
+  const actor = (name: string, dro: Record<string, string> | null = null) => ({
+    name,
+    default_run_options: dro,
+  });
+  const allowlisted = { ...policy, runnerAllowedImages: 'ghcr.io/org/*,apify/*' };
+
+  it('refuses an explicit image outside the list before any ownership query or claim', async () => {
+    const db = fakeDb({});
+    const err = await resolveRunImage(
+      actor('x', { image: 'evil.example/miner:latest' }),
+      'alice',
+      db,
+      allowlisted
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ImageNotAllowedError);
+    expect((err as Error).message).toBe(
+      'Image not allowed by RUNNER_ALLOWED_IMAGES: evil.example/miner:latest'
+    );
+    expect(db.sqls).toEqual([]);
+    expect(db.owners).toEqual({});
+  });
+
+  it('applies to admins too', async () => {
+    const db = fakeDb({}, { admins: ['root'] });
+    await expect(
+      resolveRunImage(actor('x', { image: 'docker.io/evil/x' }), 'root', db, allowlisted)
+    ).rejects.toThrow(/not allowed by RUNNER_ALLOWED_IMAGES/);
+    expect(db.sqls).toEqual([]);
+  });
+
+  it('checks the name-derived fallback image', async () => {
+    // No IMAGE_REGISTRY: the local crawlee-cloud/actor-<name> fallback.
+    await expect(
+      resolveRunImage(actor('scraper'), 'alice', fakeDb({}), {
+        ...allowlisted,
+        imageRegistry: '',
+      })
+    ).rejects.toThrow(
+      'Image not allowed by RUNNER_ALLOWED_IMAGES: crawlee-cloud/actor-scraper:latest'
+    );
+    expect(
+      await resolveRunImage(actor('scraper'), 'alice', fakeDb({}), {
+        ...allowlisted,
+        imageRegistry: '',
+        runnerAllowedImages: 'crawlee-cloud/actor-*',
+      })
+    ).toEqual({ image: 'crawlee-cloud/actor-scraper:latest' });
+    // With IMAGE_REGISTRY: <registry>/actor-<name>.
+    expect(await resolveRunImage(actor('scraper'), 'alice', fakeDb({}), allowlisted)).toEqual({
+      image: 'ghcr.io/org/actor-scraper:latest',
+    });
+  });
+
+  it('still applies the ownership rule to allow-listed images', async () => {
+    const db = fakeDb({ 'ghcr.io/org/actor-x': ['bob'] });
+    await expect(
+      resolveRunImage(actor('x', { image: 'ghcr.io/org/actor-x:1' }), 'alice', db, allowlisted)
+    ).rejects.toThrow(/owned by another user/);
+  });
+
+  it('allows everything when unset, as before', async () => {
+    expect(
+      await resolveRunImage(actor('x', { image: 'evil.example/x:1' }), 'alice', fakeDb({}), policy)
+    ).toEqual({ image: 'evil.example/x:1' });
+    expect(() => assertImageAllowlisted('evil.example/x:1', '')).not.toThrow();
+    expect(() => assertImageAllowlisted('evil.example/x:1', undefined)).not.toThrow();
+  });
+
+  it('checks the digest-pinned reference that reaches Docker', () => {
+    const plan = planImageFetch({
+      ref: 'ghcr.io/org/actor-x:latest',
+      imageDigest: D1,
+      imageRegistry: 'ghcr.io/org',
+      isPublic: false,
+    });
+    expect(() => assertImageAllowlisted(plan.runRef, 'ghcr.io/org/*')).not.toThrow();
+    expect(() => assertImageAllowlisted(plan.runRef, 'ghcr.io/other/*')).toThrow(
+      ImageNotAllowedError
+    );
+    // An unparseable reference is never allow-listed.
+    expect(() => assertImageAllowlisted(`sha256:${'1'.repeat(64)}`, 'ghcr.io/org/*')).toThrow(
+      ImageNotAllowedError
+    );
   });
 });
 

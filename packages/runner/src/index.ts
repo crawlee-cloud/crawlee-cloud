@@ -42,6 +42,9 @@ async function main() {
   console.log(`Max concurrent runs: ${String(config.maxConcurrentRuns)}`);
   console.log(`Default memory: ${String(config.defaultMemoryMb)}MB`);
   console.log(`Default timeout: ${String(config.defaultTimeoutSecs)}s`);
+  console.log(
+    `Allowed images (RUNNER_ALLOWED_IMAGES): ${config.runnerAllowedImages.trim() ? config.runnerAllowedImages.trim() : 'any'}`
+  );
   console.log('='.repeat(60));
 
   // Check Docker connectivity
