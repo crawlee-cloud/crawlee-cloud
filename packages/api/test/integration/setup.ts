@@ -124,6 +124,7 @@ export async function cleanDatabase(): Promise<void> {
     DELETE FROM webhook_deliveries;
     DELETE FROM schedules;
     DELETE FROM webhooks;
+    DELETE FROM actor_tasks;
     DELETE FROM runs;
     DELETE FROM actor_builds;
     UPDATE actors SET current_version_id = NULL WHERE current_version_id IS NOT NULL;

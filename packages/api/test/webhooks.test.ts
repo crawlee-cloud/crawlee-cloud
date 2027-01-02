@@ -293,7 +293,7 @@ describe('Webhook Routes', () => {
       expect(body.error.type).toBe('invalid-scope');
       // The error message echoes the valid scopes so API users self-recover
       // without reading docs.
-      expect(body.error.message).toMatch(/catalog, run, actor, global, all/);
+      expect(body.error.message).toMatch(/catalog, run, actor, task, global, all/);
       // Importantly, no DB query was issued — the validation short-circuits
       // before touching the connection pool.
       expect(mockQuery).not.toHaveBeenCalled();

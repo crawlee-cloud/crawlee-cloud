@@ -20,9 +20,10 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 /**
  * Path of the first string (value or object key) Postgres JSONB would refuse
  * to store — a NUL character or an unpaired surrogate — or undefined. Caught
- * here as a 400 instead of failing the build write after the actor update.
+ * here as a 400 instead of failing the build write after the actor update
+ * (and the task write, schemas/actor-tasks.ts).
  */
-function findJsonbUnsafeString(
+export function findJsonbUnsafeString(
   value: unknown,
   path: (string | number)[]
 ): (string | number)[] | undefined {

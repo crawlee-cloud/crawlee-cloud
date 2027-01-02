@@ -46,10 +46,11 @@ Each Actor container receives its own token as `APIFY_TOKEN`. The runner creates
 | `POST /v2/actor-runs/{id}/abort`                                                                                                                                                                                                                                             | The owner's runs                                          |
 | `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`                                                                                                                                                                                                                   | The token's own run only                                  |
 | `GET /v2/acts/{id}`, `GET`/`POST /v2/acts/{id}/runs`, `POST /v2/acts/{id}/run-sync`, `GET /v2/acts/{id}/builds/default`, `GET /v2/acts/{id}/builds/{buildId}`, `GET /v2/actor-builds/{buildId}`, `/v2/acts/{id}/runs/last/**` (same under `/v2/actors`; not the builds list) | Read and start the owner's Actors                         |
+| `GET /v2/actor-tasks`, `GET /v2/actor-tasks/{id}`, `GET /v2/actor-tasks/{id}/input`, `GET`/`POST /v2/actor-tasks/{id}/runs`, `POST /v2/actor-tasks/{id}/run-sync`, `/v2/actor-tasks/{id}/runs/last/**`                                                                       | Read and run the owner's tasks (`Actor.callTask`)         |
 | `GET /v2/users/me`, `GET /v2/users/me/limits`                                                                                                                                                                                                                                | The owner's profile without `email` (SDK proxy fallback)  |
 | `POST /v2/webhooks` with `condition.actorRunId` of the token's own run                                                                                                                                                                                                       | `Actor.addWebhook()`                                      |
 
-Refused: `/v2/auth/*` (API keys), `PUT /v2/users/me`, schedules, every other webhook operation, creating/updating/deleting Actors, versions and builds, `resurrect`/`rerun`, cost and stats endpoints, `ingest-crawler-stats`, system, scaler and `/metrics`.
+Refused: `/v2/auth/*` (API keys), `PUT /v2/users/me`, schedules, every other webhook operation, creating/updating/deleting Actors, tasks (and task input and task webhooks), versions and builds, `resurrect`/`rerun`, cost and stats endpoints, `ingest-crawler-stats`, system, scaler and `/metrics`.
 
 ---
 
@@ -190,6 +191,27 @@ The legacy wrapper body `{ input, timeout, memory, envVars, webhooks }` is also 
 
 `DELETE /v2/acts/{id}` refuses to delete an Actor that has runs, returning `409` with error type `actor-has-runs`. Pass `?force=true` to cascade-delete the Actor together with its run history (and the runs' webhook deliveries). Force delete still returns `409` (`actor-has-active-runs`) while any run is `READY`, `RUNNING`, or `ABORTING` — abort those first.
 
+### Actor tasks
+
+A task is a saved input and run options for one of your Actors (`client.tasks()`, `client.task(id)`).
+
+| Method   | Endpoint                            | Description                                                                |
+| -------- | ----------------------------------- | -------------------------------------------------------------------------- |
+| `GET`    | `/v2/actor-tasks`                   | List your tasks (`offset`, `limit`, `desc`; oldest first)                  |
+| `POST`   | `/v2/actor-tasks`                   | Create a task: `actId`, `name`, `title`, `description`, `options`, `input` |
+| `GET`    | `/v2/actor-tasks/{id}`              | Get a task                                                                 |
+| `PUT`    | `/v2/actor-tasks/{id}`              | Update a task (the fields sent replace the stored ones)                    |
+| `DELETE` | `/v2/actor-tasks/{id}`              | Delete a task (its runs stay, its webhooks go)                             |
+| `GET`    | `/v2/actor-tasks/{id}/input`        | The saved input (no `data` wrapper)                                        |
+| `PUT`    | `/v2/actor-tasks/{id}/input`        | Merge the keys sent into the saved input, returns the new input            |
+| `GET`    | `/v2/actor-tasks/{id}/runs`         | The task's runs (same parameters as `/v2/acts/{id}/runs`)                  |
+| `POST`   | `/v2/actor-tasks/{id}/runs`         | Start a run of the task                                                    |
+| `POST`   | `/v2/actor-tasks/{id}/run-sync`     | Start a run, returns the run (like the Actor's `run-sync`)                 |
+| `GET`    | `/v2/actor-tasks/{id}/webhooks`     | Webhooks whose `condition.actorTaskId` is the task                         |
+| `*`      | `/v2/actor-tasks/{id}/runs/last/**` | The task's last run, as under `/v2/acts/{id}/runs/last`                    |
+
+`{id}` is the task ID, its name, `username~name` or `username/name`, like an Actor's; `actId` takes every form an Actor `{id}` does. Task names follow the Actor-name rule and are unique per user (a duplicate is `400 actor-task-name-not-unique`). `options` holds `build`, `timeoutSecs`, `memoryMbytes` and `restartOnError`; `input` is a JSON object (at most 2 MB). A run started from a task uses the task's input with the JSON body's keys on top (no body: the saved input), and `timeout`/`memory` from the query, then the task's `options`, then the Actor's `defaultRunOptions`. Its run object has `actorTaskId`. Deleting an Actor deletes its tasks. See [Apify API compatibility](./apify-compatibility.md#actor-tasks).
+
 ### Input Validation
 
 Actor create/update bodies are validated with the following constraints:
@@ -296,6 +318,7 @@ Every endpoint that returns a run (LIST, GET-by-id, PUT, abort, resurrect, rerun
 | -------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`                       | string         | Apify-style 21-char nanoid.                                                                                                                                                                                                                                                         |
 | `actId`                    | string         | Owning actor id.                                                                                                                                                                                                                                                                    |
+| `actorTaskId`              | string \| null | The actor task the run was started from; null for a run started from the actor.                                                                                                                                                                                                     |
 | `status`                   | enum           | See "Run Status Values" above.                                                                                                                                                                                                                                                      |
 | `defaultDatasetId`         | string \| null | Dataset created at run start; null if the run failed before SDK init.                                                                                                                                                                                                               |
 | `defaultDatasetItemCount`  | number \| null | **Live count** from `datasets.item_count`, joined per-request. Null when there is no default dataset. Always present on the response — sourced via the centralized `RUN_SELECT_WITH_DATASET_COUNT` join in the API. Use this when integrating from the dashboard or custom tooling. |
@@ -337,6 +360,8 @@ Supported event types are the four terminal run events:
 - `ACTOR.RUN.ABORTED`
 
 Subscriptions to other Apify event types (e.g. `ACTOR.RUN.CREATED`) are rejected with a `400`.
+
+A webhook's `condition` is one of `{ actorId }`, `{ actorTaskId }` (fires only for runs started from that task) or `{ actorRunId }`; `{}` or `null` makes it fire for every run of yours. `GET /v2/webhooks?scope=task` lists the task-scoped ones.
 
 ---
 

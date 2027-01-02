@@ -166,6 +166,31 @@ describe('attemptWebhookDelivery', () => {
     expect(sent.data).toEqual({ actorId: 'actor-1', actorRunId: 'run-1' });
   });
 
+  it("names the run's task in eventData and resource for a task run (#148)", async () => {
+    const fetchMock = stubFetch({ ok: true, status: 200 });
+    const db = mockPool();
+
+    await attemptWebhookDelivery(
+      'dlv-1',
+      WEBHOOK,
+      { ...RUN, actor_task_id: 'task-1' },
+      'ACTOR.RUN.SUCCEEDED',
+      db
+    );
+
+    const [, init] = fetchMock.mock.calls[0] as [string, { body: string }];
+    const sent = JSON.parse(init.body) as {
+      eventData: Record<string, unknown>;
+      resource: Record<string, unknown>;
+    };
+    expect(sent.eventData).toEqual({
+      actorId: 'actor-1',
+      actorRunId: 'run-1',
+      actorTaskId: 'task-1',
+    });
+    expect(sent.resource.actorTaskId).toBe('task-1');
+  });
+
   it('schedules a retry with the first backoff delay on an HTTP error', async () => {
     stubFetch({ ok: false, status: 503, body: 'unavailable' });
     // scheduleRetry: SELECT attempt_count, then UPDATE with next_retry_at.
@@ -288,7 +313,19 @@ describe('triggerWebhooks', () => {
     const [matchSql, matchParams] = db.query.mock.calls[1] as [string, unknown[]];
     expect(matchSql).toContain('AND (actor_id IS NULL OR actor_id = $2)');
     expect(matchSql).toContain('AND user_id = $4');
-    expect(matchParams).toEqual(['ACTOR.RUN.SUCCEEDED', 'actor-1', 'run-1', 'user-1']);
+    expect(matchParams).toEqual(['ACTOR.RUN.SUCCEEDED', 'actor-1', 'run-1', 'user-1', null]);
+  });
+
+  it("matches a task's webhooks only for runs started from that task (#148)", async () => {
+    stubFetch({ ok: true, status: 200 });
+    const db = mockPool({ rows: [{ ...RUN, actor_task_id: 'task-1' }] }, { rows: [] });
+
+    await triggerWebhooks('run-1', 'SUCCEEDED', db);
+
+    // A run of the actor itself passes NULL, which no task-scoped webhook matches.
+    const [matchSql, matchParams] = db.query.mock.calls[1] as [string, unknown[]];
+    expect(matchSql).toContain('AND (actor_task_id IS NULL OR actor_task_id = $5)');
+    expect(matchParams).toEqual(['ACTOR.RUN.SUCCEEDED', 'actor-1', 'run-1', 'user-1', 'task-1']);
   });
 
   it('does nothing when the run row is gone', async () => {

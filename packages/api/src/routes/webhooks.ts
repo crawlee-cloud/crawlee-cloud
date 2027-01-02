@@ -12,6 +12,7 @@ import {
   type RunStatus,
 } from '@crawlee-cloud/contract';
 import { resolveActor, ACTOR_NOT_FOUND } from '../lib/resolve-actor.js';
+import { resolveTask, TASK_NOT_FOUND } from '../lib/resolve-task.js';
 import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
 import { authenticate } from '../auth/middleware.js';
@@ -62,13 +63,15 @@ function walkAndRedact(node: unknown): unknown {
   return node;
 }
 
-interface WebhookRow {
+export interface WebhookRow {
   id: string;
   user_id: string;
   event_types: string[];
   request_url: string;
   payload_template: string | null;
   actor_id: string | null;
+  /** condition.actorTaskId (#148): only runs started from that task. */
+  actor_task_id: string | null;
   run_id: string | null;
   headers: Record<string, string> | null;
   description: string | null;
@@ -100,9 +103,10 @@ type WebhookBody = Partial<z.infer<typeof CreateWebhookSchema>>;
  * `actorId`). Before, `condition` was stripped by Zod and the row was stored
  * unscoped, so it fired for every run of the user (#149).
  *   condition.actorId    -> actor_id (resolved like actor routes: id, name, username~name)
+ *   condition.actorTaskId-> actor_task_id (resolved like task routes, #148)
  *   condition.actorRunId -> run_id, as per-run webhooks from run start are stored
- *   condition.actorTaskId-> 400: tasks don't exist here
  *   condition: null / actorId: null -> global (clears the scope on update)
+ * Setting one scope clears the other two (a webhook has at most one).
  * The legacy `actorId` goes through the same resolver, so it gets the same
  * ownership check and name resolution. Sent together with
  * `condition.actorId` (a GET -> PUT round trip does), both must name the
@@ -114,7 +118,7 @@ async function resolveWebhookScope(
   userId: string,
   reply: FastifyReply,
   allowRun: boolean
-): Promise<{ actorId?: string | null; runId?: string | null } | null> {
+): Promise<{ actorId?: string | null; actorTaskId?: string | null; runId?: string | null } | null> {
   const resolveActorId = async (ref: string): Promise<string | null> => {
     const actor = await resolveActor(ref, userId);
     if (!actor) reply.status(404).send(ACTOR_NOT_FOUND);
@@ -125,19 +129,29 @@ async function resolveWebhookScope(
   if (condition === undefined || condition === null) {
     if (typeof data.actorId === 'string') {
       const actorId = await resolveActorId(data.actorId);
-      return actorId ? { actorId, runId: null } : null;
+      return actorId ? { actorId, actorTaskId: null, runId: null } : null;
     }
     // Explicit null (either field) clears the scope; absent leaves it alone.
-    return condition === null || data.actorId === null ? { actorId: null, runId: null } : {};
+    return condition === null || data.actorId === null
+      ? { actorId: null, actorTaskId: null, runId: null }
+      : {};
   }
   if (condition.actorTaskId !== undefined) {
-    reply.status(400).send({
-      error: {
-        type: 'invalid-request',
-        message: 'Actor tasks are not supported; use condition.actorId or condition.actorRunId',
-      },
-    });
-    return null;
+    if (typeof data.actorId === 'string') {
+      reply.status(400).send({
+        error: {
+          type: 'invalid-request',
+          message: 'actorId and condition.actorTaskId are different scopes; send one of them',
+        },
+      });
+      return null;
+    }
+    const task = await resolveTask(condition.actorTaskId, userId);
+    if (!task) {
+      reply.status(404).send(TASK_NOT_FOUND);
+      return null;
+    }
+    return { actorId: null, actorTaskId: task.id, runId: null };
   }
   if (condition.actorId !== undefined) {
     const actorId = await resolveActorId(condition.actorId);
@@ -155,7 +169,7 @@ async function resolveWebhookScope(
         return null;
       }
     }
-    return { actorId, runId: null };
+    return { actorId, actorTaskId: null, runId: null };
   }
   if (!allowRun) {
     reply.status(400).send({
@@ -185,7 +199,7 @@ async function resolveWebhookScope(
     });
     return null;
   }
-  return { actorId: null, runId: run.rows[0].id };
+  return { actorId: null, actorTaskId: null, runId: run.rows[0].id };
 }
 
 /**
@@ -252,8 +266,8 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
 
     const id = nanoid();
     const result = await query<WebhookRow>(
-      `INSERT INTO webhooks (id, user_id, event_types, request_url, payload_template, actor_id, run_id, headers, description, is_enabled)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `INSERT INTO webhooks (id, user_id, event_types, request_url, payload_template, actor_id, run_id, headers, description, is_enabled, actor_task_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        RETURNING *`,
       [
         id,
@@ -266,6 +280,7 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
         headers ? JSON.stringify(headers) : null,
         data.description ?? null,
         data.isEnabled ?? true,
+        scope.actorTaskId ?? null,
       ]
     );
 
@@ -288,7 +303,8 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
    *   run               — per-run hooks only. One-shot, immutable post-dispatch,
    *                       created via POST /v2/acts/:id/runs. Accumulate.
    *   actor             — actor-bound hooks only.
-   *   global            — neither actor- nor run-bound (fires on every run).
+   *   task              — task-bound hooks only (condition.actorTaskId).
+   *   global            — neither actor-, task- nor run-bound (fires on every run).
    *   all               — no scope filter at all.
    *
    * Context filters (compose with `scope` via AND):
@@ -323,7 +339,8 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
       catalog: 'run_id IS NULL',
       run: 'run_id IS NOT NULL',
       actor: 'actor_id IS NOT NULL AND run_id IS NULL',
-      global: 'actor_id IS NULL AND run_id IS NULL',
+      task: 'actor_task_id IS NOT NULL',
+      global: 'actor_id IS NULL AND actor_task_id IS NULL AND run_id IS NULL',
       all: 'TRUE',
     };
     // Auto-relax default scope when a context filter is present, so callers
@@ -470,6 +487,10 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
     if (scope.actorId !== undefined) {
       setClauses.push(`actor_id = $${paramIndex++}`);
       values.push(scope.actorId);
+    }
+    if (scope.actorTaskId !== undefined) {
+      setClauses.push(`actor_task_id = $${paramIndex++}`);
+      values.push(scope.actorTaskId);
     }
     if (headers !== undefined) {
       setClauses.push(`headers = $${paramIndex++}`);
@@ -865,7 +886,7 @@ async function deliverTestWebhook(
   return updated.rows[0] ?? initial;
 }
 
-function formatWebhook(row: WebhookRow) {
+export function formatWebhook(row: WebhookRow) {
   return {
     id: row.id,
     userId: row.user_id,
@@ -884,7 +905,9 @@ function formatWebhook(row: WebhookRow) {
       ? { actorRunId: row.run_id }
       : row.actor_id
         ? { actorId: row.actor_id }
-        : {},
+        : row.actor_task_id
+          ? { actorTaskId: row.actor_task_id }
+          : {},
     isAdHoc: row.run_id !== null,
     // Deliveries always verify TLS certificates (lib/safe-http.ts) ...
     ignoreSslErrors: false,

@@ -22,6 +22,7 @@ import { systemRoutes } from './system.js';
 import { storeRoutes } from './store.js';
 import { runStoragesRoutes } from './run-storages.js';
 import { lastRunRoutes } from './last-run.js';
+import { actorTasksRoutes, actorTaskLastRunRoutes } from './actor-tasks.js';
 
 export async function registerV2Routes(app: FastifyInstance): Promise<void> {
   // apify-client >= 2.23.4 uses /v2/actors; older clients and our own CLI and
@@ -48,4 +49,7 @@ export async function registerV2Routes(app: FastifyInstance): Promise<void> {
   await app.register(runStoragesRoutes, { prefix: '/v2' });
   await app.register(lastRunRoutes, { prefix: '/v2', actorsSegment: 'acts' });
   await app.register(lastRunRoutes, { prefix: '/v2', actorsSegment: 'actors' });
+  // Actor tasks (#148), and a task's last run (a forwarding plugin too).
+  await app.register(actorTasksRoutes, { prefix: '/v2' });
+  await app.register(actorTaskLastRunRoutes, { prefix: '/v2' });
 }

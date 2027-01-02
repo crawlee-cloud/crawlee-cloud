@@ -12,9 +12,8 @@ export const SUPPORTED_WEBHOOK_EVENTS = [
 ] as const;
 
 // Apify scopes a webhook with `condition`: exactly one of an actor, a task or
-// a single run. `actorId` accepts every form the actor routes accept (id,
-// name, `username~name`). Tasks don't exist here yet, so `actorTaskId` is
-// rejected in the route rather than stored as a webhook that never fires.
+// a single run. `actorId` and `actorTaskId` accept every form the actor and
+// task routes accept (id, name, `username~name`).
 // An empty `{}` is what GET returns for a global webhook (a Crawlee Cloud
 // extension; the spec requires an object), so it parses as `null` (global)
 // and a GET -> PUT round trip of the same object validates.

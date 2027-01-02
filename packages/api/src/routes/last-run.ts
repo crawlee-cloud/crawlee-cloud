@@ -23,7 +23,7 @@
  *
  * registerLastRunRoutes is the reusable part: actor tasks (#148) mount the
  * same group under /v2/actor-tasks/:actorTaskId/runs/last with their own
- * scope resolver.
+ * scope resolver (routes/actor-tasks.ts).
  */
 import type { FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { LastRunQuerySchema } from '@crawlee-cloud/contract';

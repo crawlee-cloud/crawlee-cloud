@@ -59,6 +59,12 @@ export interface RunRow {
    */
   origin?: string | null;
   /**
+   * The actor task the run was started from (#148), Apify's `actorTaskId`;
+   * NULL for a run started from the actor itself. Kept after the task is
+   * deleted (no FK, see migrate.ts).
+   */
+  actor_task_id?: string | null;
+  /**
    * Joined from `datasets.item_count` via LEFT JOIN on `default_dataset_id`.
    * Null when the run has no default dataset; otherwise the live count
    * maintained atomically by the dataset push endpoint (see
@@ -703,7 +709,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         };
       }
 
-      // Wake the runners — same signal run creation uses (actors.ts).
+      // Wake the runners — same signal run creation uses (lib/start-run.ts).
       // Without it the resurrected run waits for a runner's next poll.
       try {
         await redis.publish('run:new', runId);
@@ -793,7 +799,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         };
       }
 
-      // From here on, mirror the creation flow in actors.ts
+      // From here on, mirror the creation flow in lib/start-run.ts
       // POST /acts/:actorId/runs — fresh storages, INPUT, build stamp.
       const datasetId = nanoid();
       const kvStoreId = nanoid();
@@ -853,7 +859,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         }
 
         // KEEP-IN-SYNC: storage trio + INPUT + build stamp mirror the
-        // creation flow in actors.ts POST /acts/:actorId/runs.
+        // creation flow in lib/start-run.ts (createRun).
         await client.query('INSERT INTO datasets (id, user_id) VALUES ($1, $2)', [
           datasetId,
           request.user!.id,
@@ -888,8 +894,8 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         const result = await client.query<RunRow>(
           `
           WITH inserted AS (
-            INSERT INTO runs (id, actor_id, user_id, status, default_dataset_id, default_key_value_store_id, default_request_queue_id, timeout_secs, memory_mbytes, build_id, build_number, origin_run_id, origin)
-            VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8, $9, $10, $11, 'API')
+            INSERT INTO runs (id, actor_id, user_id, status, default_dataset_id, default_key_value_store_id, default_request_queue_id, timeout_secs, memory_mbytes, build_id, build_number, origin_run_id, origin, actor_task_id)
+            VALUES ($1, $2, $3, 'READY', $4, $5, $6, $7, $8, $9, $10, $11, 'API', $12)
             RETURNING *
           )
           SELECT r.*, d.item_count AS default_dataset_item_count
@@ -908,6 +914,8 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
             buildId,
             buildNumber,
             chainRootId,
+            // A rerun of a task's run is a run of the same task.
+            originRun.actor_task_id ?? null,
           ]
         );
 
@@ -968,7 +976,7 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
         // them (proxy credentials!) fails late instead of loud — the
         // caller can just retry the POST once Redis is back. That also
         // matches run creation, where the envVars SET is likewise
-        // unguarded (actors.ts POST /acts/:actorId/runs): a Redis outage
+        // unguarded (lib/start-run.ts createRun): a Redis outage
         // fails the request rather than producing a half-provisioned run.
         // Copied BEFORE COMMIT on purpose: the runner's poll loop can
         // claim the READY row the instant it's visible. On ROLLBACK the
@@ -1223,7 +1231,14 @@ export async function sendRun(
  * Returns the Apify-shaped page `{ total, count, offset, limit, desc, items }`
  * where total is the *real* count of matching rows (not the page size).
  */
-export async function listRuns(userId: string, q: ListRunsQuery, urls: PublicUrls) {
+export async function listRuns(
+  userId: string,
+  q: ListRunsQuery & {
+    /** A resolved `actor_tasks.id`: only runs started from that task (#148). */
+    actorTaskId?: string;
+  },
+  urls: PublicUrls
+) {
   const limit = q.limit ?? 50;
   const offset = q.offset ?? 0;
   const desc = q.desc;
@@ -1245,6 +1260,10 @@ export async function listRuns(userId: string, q: ListRunsQuery, urls: PublicUrl
   if (q.actorId !== undefined) {
     where.push(`r.actor_id = $${p++}`);
     params.push(q.actorId);
+  }
+  if (q.actorTaskId !== undefined) {
+    where.push(`r.actor_task_id = $${p++}`);
+    params.push(q.actorTaskId);
   }
   if (q.since !== undefined) {
     where.push(`r.created_at >= $${p++}`);
@@ -1334,8 +1353,9 @@ async function queueAbortedWebhooks(client: pg.PoolClient, run: RunRow): Promise
      WHERE is_enabled = true AND $1 = ANY(event_types)
        AND (actor_id IS NULL OR actor_id = $2)
        AND (run_id IS NULL OR run_id = $3)
-       AND user_id = $4`,
-    [eventType, run.actor_id, run.id, run.user_id]
+       AND user_id = $4
+       AND (actor_task_id IS NULL OR actor_task_id = $5)`,
+    [eventType, run.actor_id, run.id, run.user_id, run.actor_task_id ?? null]
   );
   for (const webhook of webhooks.rows) {
     await client.query(
@@ -1360,6 +1380,8 @@ export function formatRun(row: RunRow, urls: PublicUrls) {
     id: row.id,
     actId: row.actor_id,
     userId: row.user_id,
+    // The task the run was started from; null for a run of the actor itself.
+    actorTaskId: row.actor_task_id ?? null,
     status: row.status,
     statusMessage: row.status_message,
     // Required by the spec. Apify stamps startedAt when the run is created;
