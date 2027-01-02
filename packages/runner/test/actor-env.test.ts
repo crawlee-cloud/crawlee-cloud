@@ -3,6 +3,8 @@
  * a run's container receives. Pure given its options aside from
  * Date.now() (pinned with fake timers) and config defaults.
  */
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   buildActorEnv,
@@ -239,5 +241,13 @@ describe('assembleContainerEnv', () => {
     expect(env.APIFY_TOKEN).toBe('cpr_minted');
     expect(env.APIFY_USER_ID).toBe('user-9');
     expect(Object.values(env)).not.toContain('cp_runner-service-key');
+  });
+});
+
+describe('actor-env duplication', () => {
+  it('is byte-identical to packages/api/src/lib/actor-env.ts', () => {
+    const read = (rel: string) =>
+      readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+    expect(read('../src/actor-env.ts')).toBe(read('../../api/src/lib/actor-env.ts'));
   });
 });
