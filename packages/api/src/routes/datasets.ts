@@ -243,7 +243,15 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
       ]);
     }
 
-    const ds = dataset.rows[0]!;
+    if (!dataset.rows[0]) {
+      // The id exists under another user: the INSERT no-ops on conflict and
+      // the user-scoped re-SELECT comes back empty. Same 404 as the GET
+      // route (it used to be a TypeError, a 500 that told callers the id
+      // was taken).
+      reply.status(404);
+      return { error: { type: 'record-not-found', message: 'Dataset not found' } };
+    }
+    const ds = dataset.rows[0];
 
     // Handle single item or array
     const items = Array.isArray(body) ? body : [body];

@@ -5,7 +5,7 @@
  * Usage in test files:
  *   import { createTestApp, runMigrations, createTestUser } from './setup.js';
  */
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type RouteOptions } from 'fastify';
 import { MAX_PARAM_LENGTH } from '../../src/lib/resolve-actor.js';
 import { S3Client, CreateBucketCommand, HeadBucketCommand } from '@aws-sdk/client-s3';
 
@@ -23,8 +23,13 @@ export const TEST_CONFIG = {
 /**
  * Build a Fastify instance with all routes registered,
  * backed by real database/redis/s3.
+ *
+ * `onRoute` sees every route as it is registered (the permission tests use
+ * it to enumerate the app's routes).
  */
-export async function createTestApp(): Promise<FastifyInstance> {
+export async function createTestApp(
+  options: { onRoute?: (route: RouteOptions) => void } = {}
+): Promise<FastifyInstance> {
   // Set env vars that the app's config.ts reads
   process.env.DATABASE_URL = TEST_CONFIG.databaseUrl;
   process.env.REDIS_URL = TEST_CONFIG.redisUrl;
@@ -57,6 +62,8 @@ export async function createTestApp(): Promise<FastifyInstance> {
     bodyLimit: API_BODY_LIMIT,
     maxParamLength: MAX_PARAM_LENGTH,
   });
+
+  if (options.onRoute) app.addHook('onRoute', options.onRoute);
 
   // Same plugins, parsers, and error handler as production (src/index.ts).
   await configureHttp(app);
