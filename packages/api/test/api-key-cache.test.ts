@@ -185,7 +185,7 @@ describe('api-key auth cache', () => {
 
   it('sha256-indexed lookup authenticates with zero bcrypt compares', async () => {
     mockPoolQuery.mockImplementation(async (sql: string) => {
-      if (sql.startsWith('SELECT id, user_id FROM api_keys WHERE key_sha256')) {
+      if (sql.startsWith('SELECT id, user_id, name FROM api_keys WHERE key_sha256')) {
         return { rows: [{ id: 'key-1', user_id: 'user-1' }] };
       }
       return { rows: [] };

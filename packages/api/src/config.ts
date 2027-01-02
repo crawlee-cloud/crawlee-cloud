@@ -82,6 +82,42 @@ export interface Config {
    * resource's API URL instead.
    */
   dashboardUrl: string | undefined;
+
+  /**
+   * TRUST_PROXY: Fastify's `trustProxy`, i.e. whether `request.ip` (the
+   * per-IP rate-limit key, see src/rate-limit.ts) is read from
+   * X-Forwarded-For. Unset/`false`: never (the socket address), so the
+   * header cannot be spoofed. Comma-separated proxy addresses/CIDRs (or
+   * proxy-addr's names `loopback`, `linklocal`, `uniquelocal`) trust the
+   * header only when the connection comes from one of them. `true` trusts
+   * it from anyone: only for an API no client can reach except through the
+   * proxy.
+   */
+  trustProxy: boolean | string;
+
+  /** Rate limiting of /v2 (src/rate-limit.ts). */
+  rateLimit: RateLimitConfig;
+}
+
+/**
+ * Per-class request ceilings for /v2, each per fixed window of
+ * `windowSecs`. A class's limit of 0 means that class is not limited.
+ */
+export interface RateLimitConfig {
+  /** RATE_LIMIT_ENABLED: on by default (off under NODE_ENV=test). */
+  enabled: boolean;
+  /** RATE_LIMIT_WINDOW_SECS: window length, default 60. */
+  windowSecs: number;
+  /** RATE_LIMIT_LOGIN_MAX: POST /v2/auth/login per client IP. */
+  loginMax: number;
+  /** RATE_LIMIT_ANONYMOUS_MAX: other /v2 requests without credentials, per client IP. */
+  anonymousMax: number;
+  /** RATE_LIMIT_USER_MAX: authenticated non-storage requests, per user. */
+  userMax: number;
+  /** RATE_LIMIT_STORAGE_MAX: authenticated dataset / key-value store / request-queue requests, per user. */
+  storageMax: number;
+  /** RATE_LIMIT_RUN_MAX: requests made with a run's own token (cpr_), per run. */
+  runMax: number;
 }
 
 const isDevelopment = process.env.NODE_ENV !== 'production';
@@ -171,6 +207,25 @@ function envBaseUrl(key: string, opts: { stripV2?: boolean } = {}): string | und
   return base;
 }
 
+/**
+ * TRUST_PROXY: unset, empty or `false` → false; `true` → true; anything
+ * else → a comma-separated list of trusted proxy addresses/CIDRs (Fastify
+ * compiles it with proxy-addr, which rejects a malformed entry at startup).
+ * Fastify 5 no longer honours a hop count (it fails closed), so a number
+ * is refused here rather than silently trusting nothing.
+ */
+function envTrustProxy(key: string): boolean | string {
+  const raw = process.env[key]?.trim();
+  if (!raw || raw === 'false') return false;
+  if (raw === 'true') return true;
+  if (/^\d+$/.test(raw)) {
+    throw new Error(
+      `Invalid ${key}=${raw} — hop counts are not supported; list the proxy addresses or CIDRs (e.g. loopback,uniquelocal)`
+    );
+  }
+  return raw;
+}
+
 function envCron(key: string, defaultValue: string): string {
   const v = process.env[key] ?? defaultValue;
   if (!cron.validate(v)) {
@@ -234,4 +289,16 @@ export const config: Config = {
 
   publicApiUrl: envBaseUrl('PUBLIC_API_URL', { stripV2: true }),
   dashboardUrl: envBaseUrl('DASHBOARD_URL'),
+
+  trustProxy: envTrustProxy('TRUST_PROXY'),
+
+  rateLimit: {
+    enabled: envBool('RATE_LIMIT_ENABLED', process.env.NODE_ENV !== 'test'),
+    windowSecs: envIntPositive('RATE_LIMIT_WINDOW_SECS', 60),
+    loginMax: envIntPositive('RATE_LIMIT_LOGIN_MAX', 10, 0),
+    anonymousMax: envIntPositive('RATE_LIMIT_ANONYMOUS_MAX', 60, 0),
+    userMax: envIntPositive('RATE_LIMIT_USER_MAX', 1200, 0),
+    storageMax: envIntPositive('RATE_LIMIT_STORAGE_MAX', 30000, 0),
+    runMax: envIntPositive('RATE_LIMIT_RUN_MAX', 60000, 0),
+  },
 };

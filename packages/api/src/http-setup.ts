@@ -1,6 +1,7 @@
 /**
- * Shared HTTP plumbing: CORS, compression, content-type parsers, the global
- * error handler, and the platform 404 envelope for unknown routes.
+ * Shared HTTP plumbing: CORS, compression, content-type parsers, /v2 rate
+ * limiting, the global error handler, and the platform 404 envelope for
+ * unknown routes.
  *
  * Production (`src/index.ts`) and the integration test app
  * (`test/integration/setup.ts`) both call this, so tests accept and reject
@@ -12,13 +13,22 @@ import type { FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import compress from '@fastify/compress';
 import { ZodError } from 'zod';
-import { config } from './config.js';
+import { config, type RateLimitConfig } from './config.js';
 import { setPlatformNotFoundHandler } from './routes/not-found.js';
+import { registerRateLimit, RateLimitExceededError } from './rate-limit.js';
 
 // Increase body limit for batch requests (10MB)
 export const API_BODY_LIMIT = 10 * 1024 * 1024;
 
-export async function configureHttp(app: FastifyInstance): Promise<void> {
+export interface HttpSetupOptions {
+  /** Rate-limit settings; defaults to config.rateLimit (the environment). */
+  rateLimit?: RateLimitConfig;
+}
+
+export async function configureHttp(
+  app: FastifyInstance,
+  options: HttpSetupOptions = {}
+): Promise<void> {
   // CORS restricted to configured origins
   const allowedOrigins = config.corsOrigins
     .split(',')
@@ -66,8 +76,19 @@ export async function configureHttp(app: FastifyInstance): Promise<void> {
     }
   );
 
+  // Rate limiting for /v2 (src/rate-limit.ts). Registered before any route
+  // so its onRoute hook sees them all.
+  await registerRateLimit(app, options.rateLimit ?? config.rateLimit);
+
   // Global Error Handler
   app.setErrorHandler((error: any, request, reply) => {
+    // Apify's 429 envelope; Retry-After and X-RateLimit-* are already set.
+    if (error instanceof RateLimitExceededError) {
+      return reply.status(429).send({
+        error: { type: 'rate-limit-exceeded', message: error.message },
+      });
+    }
+
     if (error instanceof ZodError) {
       return reply.status(400).send({
         error: {

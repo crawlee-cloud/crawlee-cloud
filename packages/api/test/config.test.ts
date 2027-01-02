@@ -185,3 +185,70 @@ describe('config — PUBLIC_API_URL / DASHBOARD_URL', () => {
     await expect(import('../src/config.js')).rejects.toThrow(/DASHBOARD_URL/);
   });
 });
+
+describe('config — rate limiting and TRUST_PROXY', () => {
+  const RATE_LIMIT_VARS = [
+    'RATE_LIMIT_ENABLED',
+    'RATE_LIMIT_WINDOW_SECS',
+    'RATE_LIMIT_LOGIN_MAX',
+    'RATE_LIMIT_ANONYMOUS_MAX',
+    'RATE_LIMIT_USER_MAX',
+    'RATE_LIMIT_STORAGE_MAX',
+    'RATE_LIMIT_RUN_MAX',
+    'TRUST_PROXY',
+  ];
+  beforeEach(() => {
+    for (const v of RATE_LIMIT_VARS) delete process.env[v];
+  });
+
+  it('is on with the documented defaults outside NODE_ENV=test', async () => {
+    process.env.NODE_ENV = 'development';
+    const { config } = await import('../src/config.js');
+    expect(config.rateLimit).toEqual({
+      enabled: true,
+      windowSecs: 60,
+      loginMax: 10,
+      anonymousMax: 60,
+      userMax: 1200,
+      storageMax: 30000,
+      runMax: 60000,
+    });
+    expect(config.trustProxy).toBe(false);
+  });
+
+  it('is off by default under NODE_ENV=test, and RATE_LIMIT_ENABLED wins', async () => {
+    process.env.NODE_ENV = 'test';
+    expect((await import('../src/config.js')).config.rateLimit.enabled).toBe(false);
+    vi.resetModules();
+    process.env.RATE_LIMIT_ENABLED = 'true';
+    expect((await import('../src/config.js')).config.rateLimit.enabled).toBe(true);
+  });
+
+  it('reads per-class limits, accepts 0 (class off), rejects negatives', async () => {
+    process.env.RATE_LIMIT_LOGIN_MAX = '3';
+    process.env.RATE_LIMIT_RUN_MAX = '0';
+    process.env.RATE_LIMIT_WINDOW_SECS = '10';
+    const { config } = await import('../src/config.js');
+    expect(config.rateLimit).toMatchObject({ loginMax: 3, runMax: 0, windowSecs: 10 });
+    vi.resetModules();
+    process.env.RATE_LIMIT_USER_MAX = '-1';
+    await expect(import('../src/config.js')).rejects.toThrow(/RATE_LIMIT_USER_MAX/);
+    vi.resetModules();
+    delete process.env.RATE_LIMIT_USER_MAX;
+    process.env.RATE_LIMIT_WINDOW_SECS = '0';
+    await expect(import('../src/config.js')).rejects.toThrow(/RATE_LIMIT_WINDOW_SECS/);
+  });
+
+  it('parses TRUST_PROXY and refuses a hop count', async () => {
+    const trustProxy = async (value: string) => {
+      vi.resetModules();
+      process.env.TRUST_PROXY = value;
+      return (await import('../src/config.js')).config.trustProxy;
+    };
+    expect(await trustProxy('')).toBe(false);
+    expect(await trustProxy('false')).toBe(false);
+    expect(await trustProxy('true')).toBe(true);
+    expect(await trustProxy(' loopback, 10.0.0.0/8 ')).toBe('loopback, 10.0.0.0/8');
+    await expect(trustProxy('1')).rejects.toThrow(/TRUST_PROXY=1 — hop counts are not supported/);
+  });
+});

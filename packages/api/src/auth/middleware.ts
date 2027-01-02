@@ -7,6 +7,7 @@ import { pool } from '../db/index.js';
 import { extractToken, verifyToken, verifyApiKey, sha256ApiKey } from './index.js';
 import { getCachedApiKey, cacheApiKey, shouldTouchLastUsed } from './api-key-cache.js';
 import { RUN_TOKEN_PREFIX, validateRunToken, isRunTokenRouteAllowed } from './run-tokens.js';
+import { RUNNER_API_KEY_NAME } from './service-key.js';
 
 export interface AuthenticatedUser {
   id: string;
@@ -18,6 +19,12 @@ export interface AuthenticatedUser {
    * owner and `role` is always 'user'.
    */
   runId?: string;
+  /**
+   * Set when the request authenticated with the runner's own service API
+   * key (RUNNER_API_KEY_NAME): platform traffic, exempt from rate limiting.
+   * `id` is still the admin user the key belongs to.
+   */
+  serviceKey?: boolean;
 }
 
 declare module 'fastify' {
@@ -91,6 +98,7 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
         id: apiKey.user_id,
         email: '',
         role: 'user',
+        ...(apiKey.service ? { serviceKey: true } : {}),
       };
 
       // last_used_at is bookkeeping, not security — write it on every
@@ -155,6 +163,7 @@ export async function optionalAuth(request: FastifyRequest, _reply: FastifyReply
         id: apiKey.user_id,
         email: '',
         role: 'user',
+        ...(apiKey.service ? { serviceKey: true } : {}),
       };
     }
   }
@@ -185,10 +194,10 @@ export async function requireAdmin(request: FastifyRequest, reply: FastifyReply)
  */
 async function validateApiKey(
   key: string
-): Promise<{ id: string; user_id: string; cached: boolean } | null> {
+): Promise<{ id: string; user_id: string; service: boolean; cached: boolean } | null> {
   const cached = getCachedApiKey(key);
   if (cached) {
-    return { id: cached.id, user_id: cached.user_id, cached: true };
+    return { id: cached.id, user_id: cached.user_id, service: cached.service, cached: true };
   }
 
   // O(1) indexed lookup by SHA-256 fingerprint — the normal cold path.
@@ -196,30 +205,37 @@ async function validateApiKey(
   // bcrypt work is needed, and unknown/attacker keys are rejected in
   // one index probe instead of an O(active-keys) bcrypt sweep.
   const sha = sha256ApiKey(key);
-  const bySha = await pool.query<{ id: string; user_id: string }>(
-    'SELECT id, user_id FROM api_keys WHERE key_sha256 = $1 AND is_active = true',
+  const bySha = await pool.query<{ id: string; user_id: string; name: string | null }>(
+    'SELECT id, user_id, name FROM api_keys WHERE key_sha256 = $1 AND is_active = true',
     [sha]
   );
   const shaRow = bySha.rows[0];
   if (shaRow) {
-    cacheApiKey(key, shaRow.id, shaRow.user_id);
-    return { id: shaRow.id, user_id: shaRow.user_id, cached: false };
+    const service = shaRow.name === RUNNER_API_KEY_NAME;
+    cacheApiKey(key, shaRow.id, shaRow.user_id, service);
+    return { id: shaRow.id, user_id: shaRow.user_id, service, cached: false };
   }
 
   // Legacy rows created before key_sha256 existed: bcrypt sweep, then
   // backfill the fingerprint so each legacy key pays this exactly once.
   // Once every active row is backfilled this query returns nothing and
   // invalid keys cost zero bcrypt compares.
-  const result = await pool.query<{ id: string; key_hash: string; user_id: string }>(
-    'SELECT id, key_hash, user_id FROM api_keys WHERE is_active = true AND key_sha256 IS NULL'
+  const result = await pool.query<{
+    id: string;
+    key_hash: string;
+    user_id: string;
+    name: string | null;
+  }>(
+    'SELECT id, key_hash, user_id, name FROM api_keys WHERE is_active = true AND key_sha256 IS NULL'
   );
 
   for (const row of result.rows) {
     const isValid = await verifyApiKey(key, row.key_hash);
     if (isValid) {
       await pool.query('UPDATE api_keys SET key_sha256 = $1 WHERE id = $2', [sha, row.id]);
-      cacheApiKey(key, row.id, row.user_id);
-      return { id: row.id, user_id: row.user_id, cached: false };
+      const service = row.name === RUNNER_API_KEY_NAME;
+      cacheApiKey(key, row.id, row.user_id, service);
+      return { id: row.id, user_id: row.user_id, service, cached: false };
     }
   }
 

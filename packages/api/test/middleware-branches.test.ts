@@ -142,9 +142,39 @@ describe('authenticate', () => {
     const [shaSql, shaParams] = mockPoolQuery.mock.calls[0] as [string, unknown[]];
     expect(shaSql).toContain('key_sha256 = $1');
     expect(shaParams).toEqual(['sha-of-key']);
-    expect(cacheFns.cacheApiKey).toHaveBeenCalledWith('cp_fresh', 'key-9', 'u9');
+    expect(cacheFns.cacheApiKey).toHaveBeenCalledWith('cp_fresh', 'key-9', 'u9', false);
     // Fresh verification always stamps last_used_at.
     expect(mockPoolQuery.mock.calls[1]?.[0]).toContain('last_used_at');
+  });
+
+  it("marks the runner's service key (fresh and cached) so the rate limiter can exempt it", async () => {
+    mockPoolQuery
+      .mockResolvedValueOnce({
+        rows: [{ id: 'runner-key', user_id: 'admin-1', name: '__runner_service_key' }],
+      }) // sha hit
+      .mockResolvedValueOnce({ rows: [] }); // last_used stamp
+    const fresh = fakeRequest({ headers: { authorization: 'Bearer cp_runner' } });
+    await authenticate(fresh, fakeReply());
+    expect(fresh.user).toEqual({ id: 'admin-1', email: '', role: 'user', serviceKey: true });
+    expect(cacheFns.cacheApiKey).toHaveBeenCalledWith('cp_runner', 'runner-key', 'admin-1', true);
+
+    cacheFns.getCachedApiKey.mockReturnValue({
+      id: 'runner-key',
+      user_id: 'admin-1',
+      service: true,
+    });
+    const cached = fakeRequest({ headers: { authorization: 'Bearer cp_runner' } });
+    await authenticate(cached, fakeReply());
+    expect(cached.user?.serviceKey).toBe(true);
+  });
+
+  it('does not mark an ordinary API key as the service key', async () => {
+    mockPoolQuery
+      .mockResolvedValueOnce({ rows: [{ id: 'key-9', user_id: 'u9', name: 'ci' }] })
+      .mockResolvedValueOnce({ rows: [] });
+    const request = fakeRequest({ headers: { authorization: 'Bearer cp_fresh' } });
+    await authenticate(request, fakeReply());
+    expect(request.user).toEqual({ id: 'u9', email: '', role: 'user' });
   });
 
   it('falls back to the legacy bcrypt sweep and backfills the fingerprint', async () => {
@@ -170,7 +200,7 @@ describe('authenticate', () => {
     const backfill = mockPoolQuery.mock.calls[2] as [string, unknown[]];
     expect(backfill[0]).toContain('SET key_sha256 = $1');
     expect(backfill[1]).toEqual(['sha-of-key', 'legacy-1']);
-    expect(cacheFns.cacheApiKey).toHaveBeenCalledWith('cp_legacy', 'legacy-1', 'u3');
+    expect(cacheFns.cacheApiKey).toHaveBeenCalledWith('cp_legacy', 'legacy-1', 'u3', false);
   });
 
   it('rejects an unknown cp_ key after both lookup paths miss', async () => {
