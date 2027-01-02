@@ -17,6 +17,7 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:robustness": "vitest run --config vitest.robustness.config.ts",
     "db:migrate": "tsx src/db/migrate.ts"
   },
   "keywords": [
