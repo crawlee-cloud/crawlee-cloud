@@ -12,6 +12,8 @@ import { config } from './config.js';
 import constants from './security-constants.json' with { type: 'json' };
 import { parsePrivateAllowlist } from './lib/safe-http.js';
 import { imageOwnerPrefixProblem } from './lib/image-policy.js';
+import { isPlainId } from '@crawlee-cloud/runner-protocol';
+import { signingKeyFromSeed } from './runner-v2/crypto.js';
 
 const WEAK_SECRETS: string[] = constants.weakSecrets;
 const INSECURE_DB_PASSWORDS: string[] = constants.insecureDbPasswords;
@@ -63,6 +65,15 @@ export function validateSecurityConfig(): SecurityValidationResult {
     // so a 64-char garbage string would otherwise pass a naive .length === 64
     // check and break at runtime when the AES key buffer comes back < 32 bytes.
     report('PROXY_ENCRYPTION_KEY must be exactly 64 hex characters (32 bytes)');
+  }
+
+  // Runner protocol v2: the job-spec signing key is what runners trust to
+  // run a container. Outside production it may be generated and kept in
+  // the database (src/runner-v2/index.ts, loadSigningKey); production must set it.
+  if (isProduction && config.runnerProtocolV2 && !config.runnerV2JobSpecSigningKey) {
+    report(
+      'RUNNER_V2_JOBSPEC_SIGNING_KEY must be set in production when RUNNER_PROTOCOL_V2=true (base64 of a 32-byte Ed25519 seed)'
+    );
   }
 
   // Check database credentials
@@ -142,8 +153,31 @@ export function assertPlatformConfig(): void {
   }
   const prefixProblem = imageOwnerPrefixProblem(config.imageOwnerPrefix);
   if (prefixProblem) problems.push(prefixProblem);
+  problems.push(...runnerV2ConfigProblems());
   if (problems.length > 0) {
     for (const problem of problems) console.error(`[CONFIG ERROR] ${problem}`);
     throw new Error(`Invalid configuration: ${problems.join('; ')}`);
   }
+}
+
+/** What is wrong with the runner protocol v2 settings (none when v2 is off). */
+export function runnerV2ConfigProblems(): string[] {
+  if (!config.runnerProtocolV2) return [];
+  const problems: string[] = [];
+  if (!config.runnerV2ActorApiUrl) {
+    problems.push(
+      'RUNNER_PROTOCOL_V2=true needs RUNNER_V2_ACTOR_API_URL (or PUBLIC_API_URL): the API URL Actor containers on v2 runners use'
+    );
+  }
+  if (config.runnerV2JobSpecSigningKey) {
+    try {
+      signingKeyFromSeed(config.runnerV2JobSpecSigningKey);
+    } catch (err) {
+      problems.push(`RUNNER_V2_JOBSPEC_SIGNING_KEY ${(err as Error).message}`);
+    }
+  }
+  if (!isPlainId(config.runnerV2WorkspaceId)) {
+    problems.push('RUNNER_V2_WORKSPACE_ID must be 1 to 64 letters, digits, "_" or "-"');
+  }
+  return problems;
 }

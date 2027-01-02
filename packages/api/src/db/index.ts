@@ -101,6 +101,8 @@ export async function getClient(): Promise<pg.PoolClient> {
  *   0xC0DE0001  - admin/runner-key setup (packages/api/src/setup-gated.ts)
  *   0xC0DE0002  - scaler loop            (packages/api/src/scaler/index.ts)
  *   0xC0DE0003  - scheduler tick         (packages/api/src/scheduler.ts)
+ *   0xC0DE0004  - runner protocol v2 host (packages/api/src/runner-v2/index.ts;
+ *                 session lock held for as long as the instance hosts)
  *
  *   0xC0DE9000-0xC0DE9FFF — reserved for tests; never use in production code.
  *
@@ -119,6 +121,7 @@ export const LOCK_IDS = {
   setup: 0xc0de0001,
   scaler: 0xc0de0002,
   scheduler: 0xc0de0003,
+  runnerV2Host: 0xc0de0004,
 } as const;
 
 export type LockResult<T> = { acquired: true; result: T } | { acquired: false };

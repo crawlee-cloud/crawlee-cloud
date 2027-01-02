@@ -9,6 +9,9 @@ export default defineConfig({
       '@crawlee-cloud/contract': fileURLToPath(
         new URL('../contract/src/index.ts', import.meta.url)
       ),
+      '@crawlee-cloud/runner-protocol': fileURLToPath(
+        new URL('../runner-protocol/src/index.ts', import.meta.url)
+      ),
     },
   },
   test: {

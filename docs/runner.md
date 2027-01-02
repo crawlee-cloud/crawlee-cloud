@@ -87,6 +87,125 @@ docker run \
 
 ---
 
+## Runner v2 (preview)
+
+`packages/runner-v2` is a runner that needs **only HTTPS to the API**: no
+`DATABASE_URL`, no `REDIS_URL`, no API key. It enrolls once with a one-time
+token, then keeps one outbound WebSocket to the API, receives signed and
+sealed job specs and reports run status and logs over that socket. The API
+hosts it when `RUNNER_PROTOCOL_V2=true` (off by default: nothing changes for
+existing installs). The protocol is the state machine of
+`@crawlee-cloud/runner-protocol`; see the
+[runner-v2 README](../packages/runner-v2/README.md) for the runner's own
+settings.
+
+### Enable it on the API
+
+| Variable                        | Description                                                                                                                                                                                                                                                                                                                                    | Default                 |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| `RUNNER_PROTOCOL_V2`            | Host runner protocol v2: enrollment, the runners' WebSocket and the admin routes below.                                                                                                                                                                                                                                                        | `false`                 |
+| `RUNNER_V2_ACTOR_API_URL`       | The API URL Actor containers on v2 runners use (`APIFY_API_BASE_URL`), as seen from those machines. Required when v2 is on.                                                                                                                                                                                                                    | `PUBLIC_API_URL`        |
+| `RUNNER_V2_JOBSPEC_SIGNING_KEY` | Base64 of a 32-byte Ed25519 seed that signs job specs. Runners pin its public key at enrollment, so it must not change. **Required in production.** Outside production it is generated at first start and kept in the `runner_v2_host` table. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. | _(generated, dev only)_ |
+| `RUNNER_V2_WORKSPACE_ID`        | The workspace id runners enroll into (1 to 64 letters, digits, `_` or `-`).                                                                                                                                                                                                                                                                    | `default`               |
+
+### Enroll a runner
+
+```bash
+# 1. As an admin, mint a one-time token (valid 15 minutes by default, shown once).
+curl -X POST "$API/v2/runners/enrollment-tokens" -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"name":"box-1","expiresInSecs":900}'
+#    Optional "machineId": the token then enrolls only a runner started with that RUNNER_MACHINE_ID.
+
+# 2. Start the runner with it: no database, Redis or API key.
+docker run -d -v /var/run/docker.sock:/var/run/docker.sock -v runner-data:/data \
+  -e RUNNER_API_URL=https://api.example.com -e RUNNER_ENROLL_TOKEN=ccrt_... \
+  -e RUNNER_ALLOWED_IMAGES='ghcr.io/acme/*' <runner image built from docker/Dockerfile.runner-v2>
+```
+
+| Route                                     | Who    | What                                                                                                                                               |
+| ----------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v2/runners/enrollment-tokens`      | admin  | Mint a one-time token (`name`, `machineId`, `expiresInSecs` 60 to 604800).                                                                         |
+| `GET /v2/runners`                         | admin  | Enrolled runners with health (`ONLINE`, `DISCONNECTED`, `REMOVED`, ...), capacity and active runs.                                                 |
+| `DELETE /v2/runners/:runnerId`            | admin  | Remove a runner. `409` while it holds a run. The runner is told to stop for good (close `4403`) and cannot reconnect; enroll it again to reuse it. |
+| `POST /runners/enroll`                    | runner | Called by the runner with its token and public keys. A retry with the same keys after a lost answer gets the same runner.                          |
+| `GET /runners/connect?workspace=&runner=` | runner | The runner's WebSocket. Signed challenge (Ed25519) before anything else.                                                                           |
+
+### Which runs go to v2 runners
+
+Both runner kinds can serve one install. The API takes a `READY` run for v2
+only while a connected v2 runner has a free slot and enough memory for it;
+the run is marked (`runs.dispatch_protocol = 'v2'`) and v1 runners skip
+marked runs. With no v2 runner online, everything stays with v1 runners. **Upgrade
+v1 runners together with the API** when you turn v2 on: an older v1 runner
+does not know the mark and could claim a run the API already gave to a v2
+runner.
+
+A run on a v2 runner follows the usual lifecycle in `runs`: `RUNNING` when
+the container starts, then `SUCCEEDED` (exit code 0), `FAILED`, `TIMED-OUT`
+or `ABORTED`; its container gets the same environment as on a v1 runner
+(per-run token, `mergeActorEnv` rules), its output goes to the run log, and
+an abort reaches the runner at once.
+
+- **Webhooks.** With v2 on, the API sends due `webhook_deliveries` itself
+  (same payload, retries and SSRF guard as the v1 runner, every 10 s and at
+  once when a v2 run ends), so a v2-only install needs no v1 runner. v1
+  runners may keep their own processor: a delivery is claimed by one process
+  at a time (`FOR UPDATE SKIP LOCKED`). `WEBHOOK_ALLOW_PRIVATE_CIDRS` on the
+  API applies.
+- **Retries.** A v2 run that ends `FAILED` is retried under the Actor's
+  `maxRetries` / `retryDelaySecs`, like on v1 (one active retry per chain).
+  A run whose runner vanished for longer than the grace period (15 minutes)
+  ends `FAILED` and counts as an infrastructure failure: it gets at least 2
+  retries after at least 60 s, as a v1 run whose image pull failed. A retry
+  is an ordinary `READY` run, for whichever runner takes it.
+- **Images.** A v2 runner runs exactly the image its signed job spec names,
+  so the spec names a digest, never a tag that could move after signing
+  (the protocol's shared check refuses an unpinned image). `crc push` records
+  the digest (or the local image ID of a build that was never pushed), and
+  such runs go as they are. For any other image (set by hand, or the default
+  `<IMAGE_REGISTRY>/actor-<name>:latest` of an image-less Actor) the API asks
+  the registry for the tag's digest when it offers the run, and signs that.
+  Registries named by an Actor are reached over https, public addresses
+  only; the host of `IMAGE_REGISTRY` and the hosts in
+  `RUNNER_V2_INSECURE_REGISTRIES` are the operator's own and may be private
+  (the latter over plain http). `IMAGE_REGISTRY_USER` / `IMAGE_REGISTRY_TOKEN`
+  are sent to the host of `IMAGE_REGISTRY` only. A tag that can't be resolved
+  (unknown, a private registry without credentials, a local-only build) fails
+  the run with the reason. The image must also match the runner's
+  `RUNNER_ALLOWED_IMAGES`, and the runner needs its own pull access.
+- **Proxy.** The v1 resolution (Actor, then user, then the API's
+  `APIFY_PROXY_PASSWORD`) goes into the job spec as `proxy: { mode: "apify" }`.
+  The runner starts a per-run gateway, so the container gets the gateway's
+  address and a random password, never the account's. `APIFY_PROXY_HOSTNAME`
+  / `APIFY_PROXY_PORT` on the API are passed on; a runner accepts a host
+  other than `proxy.apify.com:8000` only when started with
+  `RUNNER_APIFY_PROXY_HOST` naming it. A password with `:`, `@`, spaces or
+  non-ASCII characters can't be used and the run goes without a proxy (the
+  run log says so).
+
+| Variable (API)                                                     | Description                                                                                                      | Default   |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- | --------- |
+| `RUNNER_V2_INSECURE_REGISTRIES`                                    | Comma-separated `host[:port]` registries the API may reach over http (and on a private network) to resolve tags. | _(empty)_ |
+| `APIFY_PROXY_PASSWORD`, `APIFY_PROXY_HOSTNAME`, `APIFY_PROXY_PORT` | The platform proxy tier for v2 runs (the v1 runner reads the same names).                                        | _(empty)_ |
+
+### Limits of the preview
+
+- **One hosting API instance.** The API instance that holds an advisory
+  lock hosts the protocol; other instances answer a runner's connection with
+  `503` and it retries until it reaches the host. Spreading the hosting over
+  several instances is future work.
+- **Not yet:** crawler statistics and failure-log archiving for v2 runs, the
+  dashboard page for runners, and the runner-side storage features (`linked`
+  / `private` buckets). The host state is saved after each step; an API crash
+  can lose the last few steps, which the runner's reconnect and the host's
+  reconcile loop repair.
+- **Rate limits.** `/runners/enroll` and `/runners/connect` are outside
+  `/v2`. Enrollment takes a 256-bit one-time token and a runner's connection
+  is signed, and each socket has its own frame budget (200, then 50 per
+  second).
+
+---
+
 ## Container Lifecycle
 
 | Phase   | Description                        |

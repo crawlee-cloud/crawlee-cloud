@@ -358,8 +358,11 @@ async function getQueueStats(): Promise<QueueStats> {
             SUM(1.0 / GREATEST(1, FLOOR($2::numeric / LEAST(COALESCE(memory_mbytes, $1), $2)))) as runner_shares,
             MIN(GREATEST(created_at, COALESCE(run_after, created_at))) as oldest_eligible
      FROM runs
-     WHERE status = 'RUNNING'
-        OR (status = 'READY' AND (run_after IS NULL OR run_after <= NOW()))
+     -- runs the runner protocol v2 host took (dispatch_protocol = 'v2') run
+     -- on v2 runners, which this scaler does not provision
+     WHERE dispatch_protocol IS NULL
+       AND (status = 'RUNNING'
+            OR (status = 'READY' AND (run_after IS NULL OR run_after <= NOW())))
      GROUP BY status`,
     [CLOUD_INIT_DEFAULT_MEMORY_MB, usableMb]
   );

@@ -24,7 +24,7 @@ export const TEST_CONFIG = {
  * Build a Fastify instance with all routes registered,
  * backed by real database/redis/s3.
  */
-export async function createTestApp(): Promise<FastifyInstance> {
+export async function createTestApp(opts: { runnerV2?: boolean } = {}): Promise<FastifyInstance> {
   // Set env vars that the app's config.ts reads
   process.env.DATABASE_URL = TEST_CONFIG.databaseUrl;
   process.env.REDIS_URL = TEST_CONFIG.redisUrl;
@@ -63,6 +63,11 @@ export async function createTestApp(): Promise<FastifyInstance> {
 
   await authRoutes(app);
   await registerV2Routes(app);
+  // Runner protocol v2 routes, as src/index.ts registers them when RUNNER_PROTOCOL_V2=true
+  if (opts.runnerV2) {
+    const { registerRunnerV2Routes } = await import('../../src/runner-v2/index.js');
+    await registerRunnerV2Routes(app);
+  }
 
   await app.ready();
   return app;

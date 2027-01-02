@@ -84,6 +84,8 @@ export interface SafeResponse {
   truncated: boolean;
   /** Final URL after redirects. */
   url: string;
+  /** Response headers of the final hop, lower-case names (repeated ones joined with ", "). */
+  headers: Record<string, string>;
   /**
    * True when any hop dialled an address that was only reachable through
    * allowPrivate. Callers must not show such a response body to tenants.
@@ -333,6 +335,15 @@ interface HopResult {
   location: string | undefined;
   body: string;
   truncated: boolean;
+  headers: Record<string, string>;
+}
+
+function flatHeaders(raw: http.IncomingHttpHeaders): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== undefined) out[k] = Array.isArray(v) ? v.join(', ') : v;
+  }
+  return out;
 }
 
 function sendOnce(
@@ -379,7 +390,13 @@ function sendOnce(
       const location = res.headers.location;
       if (status >= 300 && status < 400 && location) {
         res.destroy();
-        resolve({ status, location, body: '', truncated: false });
+        resolve({
+          status,
+          location,
+          body: '',
+          truncated: false,
+          headers: flatHeaders(res.headers),
+        });
         return;
       }
       const chunks: Buffer[] = [];
@@ -390,7 +407,13 @@ function sendOnce(
         if (settled) return;
         settled = true;
         const text = Buffer.concat(chunks).subarray(0, maxResponseBytes).toString('utf8');
-        resolve({ status, location: undefined, body: text.replaceAll('\u0000', ''), truncated });
+        resolve({
+          status,
+          location: undefined,
+          body: text.replaceAll('\u0000', ''),
+          truncated,
+          headers: flatHeaders(res.headers),
+        });
       };
       res.on('data', (chunk: Buffer) => {
         if (settled) return;
@@ -477,6 +500,7 @@ export async function safeRequest(
           body: result.body,
           truncated: result.truncated,
           url: current.url.toString(),
+          headers: result.headers,
           privateTarget,
         };
       }
