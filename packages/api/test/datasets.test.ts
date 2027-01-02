@@ -652,6 +652,40 @@ describe('Dataset Routes', () => {
       expect(JSON.parse(response.body)).toEqual([{ title: 't1' }]);
     });
 
+    // An item parsed from JSON can carry an own `__proto__` key (#180).
+    const protoItem = () =>
+      JSON.parse('{"__proto__":{"polluted":true},"title":"t"}') as Record<string, unknown>;
+
+    it.each([
+      ['paginated', '?limit=1&fields=__proto__'],
+      ['streaming', '?fields=__proto__'],
+      ['download', '?download=1&fields=__proto__'],
+    ])('?fields=__proto__ returns the own __proto__ key as data (%s branch)', async (_, qs) => {
+      mockQuery.mockResolvedValueOnce(datasetRow(1));
+      if (qs.includes('limit=')) {
+        mockListDatasetItems.mockResolvedValueOnce({ items: [protoItem()], total: 1 });
+      } else {
+        yieldAll([protoItem()]);
+      }
+
+      const response = await app.inject({ method: 'GET', url: `/v2/datasets/ds-1/items${qs}` });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.body.replace(/\s/g, '')).toBe('[{"__proto__":{"polluted":true}}]');
+    });
+
+    it('?omit=title keeps an own __proto__ key as data', async () => {
+      mockQuery.mockResolvedValueOnce(datasetRow(1));
+      mockListDatasetItems.mockResolvedValueOnce({ items: [protoItem()], total: 1 });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v2/datasets/ds-1/items?limit=1&omit=title',
+      });
+
+      expect(response.body.replace(/\s/g, '')).toBe('[{"__proto__":{"polluted":true}}]');
+    });
+
     it('?fields=&omit=&flatten= (apify-client / MCP empty arrays) returns full items', async () => {
       mockQuery.mockResolvedValueOnce(datasetRow(2));
       mockListDatasetItems.mockResolvedValueOnce({ items: rows(0, 2), total: 2 });

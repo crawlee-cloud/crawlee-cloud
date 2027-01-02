@@ -32,7 +32,7 @@ const REQUEST_BODY_STORAGE_CAP = 4096;
 const SECRET_KEY_PATTERN = /auth|token|password|secret|cookie|signature|hmac|key$/i;
 const MIN_REDACTED_VALUE_LEN = 8;
 
-function redactSecretsForStorage(jsonString: string): string {
+export function redactSecretsForStorage(jsonString: string): string {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonString);
@@ -52,14 +52,23 @@ function walkAndRedact(node: unknown): unknown {
         v.length > MIN_REDACTED_VALUE_LEN &&
         SECRET_KEY_PATTERN.test(k)
       ) {
-        out[k] = `••• ${v.slice(-4)}`;
+        setOwn(out, k, `••• ${v.slice(-4)}`);
       } else {
-        out[k] = walkAndRedact(v);
+        setOwn(out, k, walkAndRedact(v));
       }
     }
     return out;
   }
   return node;
+}
+
+/**
+ * Define, don't assign: an own `__proto__` key in the body (JSON.parse makes
+ * one) must stay a key, not replace `out`'s prototype and vanish from the
+ * stored copy.
+ */
+function setOwn(obj: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 interface WebhookRow {
