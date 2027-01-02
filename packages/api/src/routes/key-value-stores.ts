@@ -176,7 +176,8 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
     Querystring: { limit?: string; exclusiveStartKey?: string };
   }>('/key-value-stores/:storeId/keys', async (request, reply) => {
     const { storeId } = request.params;
-    const limit = parseInt(request.query.limit || '100', 10);
+    // Clamped like the other list limits: S3 refuses MaxKeys outside 1..1000.
+    const limit = Math.min(1000, Math.max(1, parseInt(request.query.limit || '100', 10) || 100));
     const { exclusiveStartKey } = request.query;
 
     const store = await query<KVStoreRow>(

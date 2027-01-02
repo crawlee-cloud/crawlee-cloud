@@ -718,7 +718,9 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
     const isLocked = existing.locked_until && new Date(existing.locked_until) > new Date();
     if (isLocked && existing.locked_by && clientKey !== existing.locked_by) {
       reply.status(409);
-      return { error: { message: 'Request is locked by another client' } };
+      return {
+        error: { type: 'request-locked', message: 'Request is locked by another client' },
+      };
     }
 
     const wasHandled = existing.handled_at !== null;

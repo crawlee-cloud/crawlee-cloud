@@ -55,7 +55,7 @@ function fakeReply() {
   };
   return reply as unknown as FastifyReply & {
     statusCode: number;
-    payload: { error?: { message: string } };
+    payload: { error?: { type?: string; message: string } };
     sent: boolean;
   };
 }
@@ -80,6 +80,8 @@ describe('authenticate', () => {
 
     expect(reply.statusCode).toBe(401);
     expect(reply.payload.error?.message).toBe('Authentication required');
+    // Every error carries the platform envelope's `type` (#217).
+    expect(reply.payload.error?.type).toBe('token-not-provided');
   });
 
   it('accepts a ?token= query fallback (dashboard download links)', async () => {
@@ -183,6 +185,8 @@ describe('authenticate', () => {
 
     expect(reply.statusCode).toBe(401);
     expect(reply.payload.error?.message).toBe('Invalid token');
+    // Every error carries the platform envelope's `type` (#217).
+    expect(reply.payload.error?.type).toBe('invalid-token');
   });
 
   it('rejects a non-JWT non-cp token', async () => {
@@ -258,6 +262,8 @@ describe('requireAdmin', () => {
 
     expect(reply.statusCode).toBe(401);
     expect(reply.payload.error?.message).toBe('Authentication required');
+    // Every error carries the platform envelope's `type` (#217).
+    expect(reply.payload.error?.type).toBe('token-not-provided');
   });
 
   it('rejects an authenticated non-admin with 403', async () => {
@@ -269,6 +275,8 @@ describe('requireAdmin', () => {
 
     expect(reply.statusCode).toBe(403);
     expect(reply.payload.error?.message).toBe('Admin access required');
+    // Every error carries the platform envelope's `type` (#217).
+    expect(reply.payload.error?.type).toBe('insufficient-permissions');
   });
 
   it('lets an admin through', async () => {

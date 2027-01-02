@@ -10,6 +10,11 @@ import { redis } from '../storage/redis.js';
 import { query } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
 import { zBoolQuery } from '@crawlee-cloud/contract';
+import { z } from 'zod';
+
+// Any JSON object. No body, `null`, an array or a scalar used to reach the
+// destructuring below and answer 500; now they are a 400.
+const AppendLogBodySchema = z.object({}).passthrough();
 
 export const logsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);
@@ -40,7 +45,15 @@ export const logsRoutes: FastifyPluginAsync = async (fastify) => {
       return { error: { type: 'record-not-found', message: 'Run not found' } };
     }
 
-    const { message, level = 'INFO', timestamp = new Date().toISOString() } = request.body;
+    const {
+      message,
+      level = 'INFO',
+      timestamp = new Date().toISOString(),
+    } = AppendLogBodySchema.parse(request.body) as {
+      message?: unknown;
+      level?: unknown;
+      timestamp?: unknown;
+    };
 
     const logEntry = JSON.stringify({ timestamp, level, message });
 
