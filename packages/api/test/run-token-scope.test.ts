@@ -40,6 +40,13 @@ describe('isRunTokenRouteAllowed', () => {
     ['GET', '/v2/actor-builds/:buildId'],
     ['GET', '/v2/users/me'],
     ['GET', '/v2/users/me/limits'],
+    ['GET', '/v2/acts/:actorId/runs/last'],
+    ['GET', '/v2/actors/:actorId/runs/last'],
+    ['POST', '/v2/acts/:actorId/runs/last/*'],
+    ['PUT', '/v2/actors/:actorId/runs/last/*'],
+    ['GET', '/v2/actor-runs/:runId/dataset'],
+    ['DELETE', '/v2/actor-runs/:runId/request-queue/*'],
+    ['PUT', '/v2/actor-runs/:runId/key-value-store/*'],
   ])('allows %s %s', (method, url) => {
     expect(allowed(method, url, { runId: 'some-child-run' })).toBe(true);
   });
@@ -69,6 +76,8 @@ describe('isRunTokenRouteAllowed', () => {
     ['POST', '/v2/actor-runs/:runId/rerun'],
     ['GET', '/v2/actor-runs/costs'],
     ['GET', '/v2/some-future-route'],
+    ['PUT', '/v2/acts/:actorId/runs/last'],
+    ['PATCH', '/v2/acts/:actorId/runs/last/*'],
   ])('denies %s %s', (method, url) => {
     expect(allowed(method, url, { runId: RUN })).toBe(false);
   });
@@ -91,6 +100,10 @@ describe('isRunTokenRouteAllowed', () => {
     expect(grace('GET', '/v2/actor-runs/:runId', 'other')).toBe(false);
     expect(grace('GET', '/v2/actor-runs/:runId/logs', 'other')).toBe(false);
     expect(grace('GET', '/v2/actor-runs/:runId')).toBe(true);
+    // Forwarding routes stay closed in the grace, even for its own run.
+    expect(grace('GET', '/v2/acts/:actorId/runs/last')).toBe(false);
+    expect(grace('GET', '/v2/acts/:actorId/runs/last/*')).toBe(false);
+    expect(grace('GET', '/v2/actor-runs/:runId/dataset/*')).toBe(false);
   });
 
   it('allows updating and logging to its own run only', () => {

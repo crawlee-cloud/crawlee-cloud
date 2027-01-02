@@ -37,17 +37,17 @@ Each Actor container receives its own token as `APIFY_TOKEN`. The runner creates
 
 - acts as the run's **owner** with the `user` role, so it sees only that user's datasets, key-value stores, request queues, runs and Actors, and storages it creates belong to the owner;
 - is accepted only while the run is `RUNNING`, and never after its hard expiry (run timeout + 1 hour). The runner deletes it as soon as the container exits; `Actor.fail()` and timeouts end it immediately. After an abort it keeps working for up to 30 seconds, while the container shuts down (SIGTERM, 10 s), so the actor can persist its state and flush its last writes. In that time it can only use storages and set its own run's status message and log: it can't change the `ABORTED` status, start or abort runs, or add webhooks;
-- is limited to the routes an Actor needs. Everything else returns `403`:
+- is limited to the routes an Actor needs. Everything else returns `403`. The routes that only name another resource (a run's storages under `/v2/actor-runs/{id}/...`, an actor's `runs/last/...`) are checked again for the route they are served by, so `runs/last/resurrect` is refused like `resurrect`:
 
-| Allowed                                                                                                                                                                                                                                        | Notes                                                     |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `/v2/datasets/**`, `/v2/key-value-stores/**`, `/v2/request-queues/**`                                                                                                                                                                          | All storage operations, within the owner's storages       |
-| `GET /v2/actor-runs`, `GET /v2/actor-runs/{id}` (and its `log`, `logs`, `dataset/items`, `key-value-store/records/{key}`)                                                                                                                      | The owner's runs (for example child runs of `Actor.call`) |
-| `POST /v2/actor-runs/{id}/abort`                                                                                                                                                                                                               | The owner's runs                                          |
-| `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`                                                                                                                                                                                     | The token's own run only                                  |
-| `GET /v2/acts/{id}`, `GET`/`POST /v2/acts/{id}/runs`, `POST /v2/acts/{id}/run-sync`, `GET /v2/acts/{id}/builds/default`, `GET /v2/acts/{id}/builds/{buildId}`, `GET /v2/actor-builds/{buildId}` (same under `/v2/actors`; not the builds list) | Read and start the owner's Actors                         |
-| `GET /v2/users/me`, `GET /v2/users/me/limits`                                                                                                                                                                                                  | The owner's profile without `email` (SDK proxy fallback)  |
-| `POST /v2/webhooks` with `condition.actorRunId` of the token's own run                                                                                                                                                                         | `Actor.addWebhook()`                                      |
+| Allowed                                                                                                                                                                                                                                                                      | Notes                                                     |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `/v2/datasets/**`, `/v2/key-value-stores/**`, `/v2/request-queues/**`                                                                                                                                                                                                        | All storage operations, within the owner's storages       |
+| `GET /v2/actor-runs`, `GET /v2/actor-runs/{id}` (and its `log`, `logs`, `dataset/**`, `key-value-store/**`, `request-queue/**`)                                                                                                                                              | The owner's runs (for example child runs of `Actor.call`) |
+| `POST /v2/actor-runs/{id}/abort`                                                                                                                                                                                                                                             | The owner's runs                                          |
+| `PUT /v2/actor-runs/{id}`, `POST /v2/actor-runs/{id}/logs`                                                                                                                                                                                                                   | The token's own run only                                  |
+| `GET /v2/acts/{id}`, `GET`/`POST /v2/acts/{id}/runs`, `POST /v2/acts/{id}/run-sync`, `GET /v2/acts/{id}/builds/default`, `GET /v2/acts/{id}/builds/{buildId}`, `GET /v2/actor-builds/{buildId}`, `/v2/acts/{id}/runs/last/**` (same under `/v2/actors`; not the builds list) | Read and start the owner's Actors                         |
+| `GET /v2/users/me`, `GET /v2/users/me/limits`                                                                                                                                                                                                                                | The owner's profile without `email` (SDK proxy fallback)  |
+| `POST /v2/webhooks` with `condition.actorRunId` of the token's own run                                                                                                                                                                                                       | `Actor.addWebhook()`                                      |
 
 Refused: `/v2/auth/*` (API keys), `PUT /v2/users/me`, schedules, every other webhook operation, creating/updating/deleting Actors, versions and builds, `resurrect`/`rerun`, cost and stats endpoints, `ingest-crawler-stats`, system, scaler and `/metrics`.
 
@@ -231,20 +231,38 @@ Manage source versions and Docker image builds for an Actor.
 
 Monitor Actor executions.
 
-| Method | Endpoint                                            | Description                                           |
-| ------ | --------------------------------------------------- | ----------------------------------------------------- |
-| `GET`  | `/v2/actor-runs`                                    | List all runs                                         |
-| `GET`  | `/v2/actor-runs/{id}`                               | Get run status (`?waitForFinish=N` long-polls ≤ 55 s) |
-| `PUT`  | `/v2/actor-runs/{id}`                               | Update run status                                     |
-| `POST` | `/v2/actor-runs/{id}/abort`                         | Abort a run (a finished run is returned unchanged)    |
-| `POST` | `/v2/actor-runs/{id}/resurrect`                     | Resurrect a failed run                                |
-| `GET`  | `/v2/actor-runs/{id}/logs`                          | Get run logs                                          |
-| `POST` | `/v2/actor-runs/{id}/logs`                          | Append log entry                                      |
-| `GET`  | `/v2/actor-runs/{id}/logs/raw`                      | Download raw log text                                 |
-| `GET`  | `/v2/actor-runs/{id}/log`                           | Apify-compatible alias for `/logs/raw`                |
-| `POST` | `/v2/actor-runs/{id}/ingest-crawler-stats`          | Ingest the run's Crawlee statistics blob into `stats` |
-| `GET`  | `/v2/actor-runs/{id}/dataset/items`                 | Get run's dataset items                               |
-| `GET`  | `/v2/actor-runs/{id}/key-value-store/records/{key}` | Get run's KV store record                             |
+| Method | Endpoint                                                                     | Description                                                                                                                                                      |
+| ------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/v2/actor-runs`                                                             | List all runs                                                                                                                                                    |
+| `GET`  | `/v2/actor-runs/{id}`                                                        | Get run status (`?waitForFinish=N` long-polls ≤ 55 s)                                                                                                            |
+| `PUT`  | `/v2/actor-runs/{id}`                                                        | Update run status                                                                                                                                                |
+| `POST` | `/v2/actor-runs/{id}/abort`                                                  | Abort a run (a finished run is returned unchanged)                                                                                                               |
+| `POST` | `/v2/actor-runs/{id}/resurrect`                                              | Resurrect a failed run                                                                                                                                           |
+| `GET`  | `/v2/actor-runs/{id}/logs`                                                   | Get run logs                                                                                                                                                     |
+| `POST` | `/v2/actor-runs/{id}/logs`                                                   | Append log entry                                                                                                                                                 |
+| `GET`  | `/v2/actor-runs/{id}/logs/raw`                                               | Download raw log text                                                                                                                                            |
+| `GET`  | `/v2/actor-runs/{id}/log`                                                    | Apify-compatible alias for `/logs/raw`                                                                                                                           |
+| `POST` | `/v2/actor-runs/{id}/ingest-crawler-stats`                                   | Ingest the run's Crawlee statistics blob into `stats`                                                                                                            |
+| `GET`  | `/v2/actor-runs/{id}/dataset/items`                                          | Get run's dataset items                                                                                                                                          |
+| `GET`  | `/v2/actor-runs/{id}/key-value-store/records/{key}`                          | Get run's KV store record                                                                                                                                        |
+| any    | `/v2/actor-runs/{id}/dataset/**`, `/key-value-store/**`, `/request-queue/**` | The run's default storage: every dataset, key-value store and request queue endpoint, as on Apify (e.g. `GET /v2/actor-runs/{id}/dataset` is the dataset object) |
+
+### Last run
+
+`/v2/acts/{actorId}/runs/last` (also under `/v2/actors`) is the actor's newest run, and everything under it is that run's endpoint, as on Apify (`client.actor(id).lastRun({ status })`):
+
+| Method | Endpoint                                                                              | Serves                                                                               |
+| ------ | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `GET`  | `/v2/acts/{actorId}/runs/last`                                                        | The run object, like `GET /v2/actor-runs/{id}` (`waitForFinish` included)            |
+| any    | `/v2/acts/{actorId}/runs/last/dataset/**`, `/key-value-store/**`, `/request-queue/**` | Its default storages, with every method and query parameter of the storage endpoints |
+| `GET`  | `/v2/acts/{actorId}/runs/last/log`                                                    | Its log                                                                              |
+| `POST` | `/v2/acts/{actorId}/runs/last/abort`, `/resurrect`                                    | The run actions (`resurrect` is an extension; Apify has none under `runs/last`)      |
+
+- `?status=SUCCEEDED` picks the newest run with that status, `?origin=API` (or `SCHEDULER`, `ACTOR`, ...) the newest started that way; both can be combined. Other query parameters go to the endpoint that serves the run.
+- Newest means most recently created (the order of `GET /v2/acts/{actorId}/runs?desc=1`): Apify orders by `startedAt`, which it stamps at creation, while here `startedAt` is when a runner picked the run up.
+- No matching run: `404 record-not-found` (`Run not found`); an unknown actor: `404 record-not-found` (`Actor not found`).
+- `metamorph` and `reboot` answer `404 page-not-found` until the run endpoints exist (#150 for metamorph).
+- Each request is served by the run's own route, with the same authentication, scoping and run-token rules.
 
 ### Platform extensions (not part of the Apify v2 surface)
 
