@@ -11,11 +11,14 @@
  * to keep a test green.
  */
 import { spawnSync } from 'node:child_process';
+import { randomBytes, randomInt } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { parse as parseYaml } from 'yaml';
+import securityConstants from '../src/security-constants.json' with { type: 'json' };
 
 const read = (p: string) =>
   readFileSync(fileURLToPath(new URL(`../../../${p}`, import.meta.url)), 'utf8');
@@ -304,24 +307,304 @@ describe('deploy/runner/deploy-runner.sh', () => {
 });
 
 describe('PaaS blueprints (Railway, Render)', () => {
-  // Health routes are registered outside the /v2 prefix (packages/api/src/index.ts).
-  const HEALTH_PATHS = ['/health', '/health/live', '/health/ready'];
+  // A blueprint deploys only if the API's production startup accepts the env
+  // it produces. These tests build that env the way each platform would
+  // (generated values, references between services, values asked for at
+  // deploy time), run the real start command against a stub `node`, and load
+  // the real config and config-validator with the result.
+  type Env = Record<string, string>;
+  type RenderEnvVar = {
+    key: string;
+    value?: string | number | boolean;
+    generateValue?: boolean;
+    sync?: boolean;
+    fromDatabase?: { name: string; property: string };
+    fromService?: { name: string; type: string; property?: string; envVarKey?: string };
+  };
+  type RenderService = {
+    type: string;
+    name: string;
+    dockerCommand?: string;
+    healthCheckPath?: string;
+    envVars?: RenderEnvVar[];
+  };
+  type Render = {
+    databases: { name: string; plan: string; databaseName: string; user: string }[];
+    services: RenderService[];
+  };
+  type RailwayService = {
+    deploy?: { startCommand?: string; healthcheckPath?: string };
+    variables: Record<string, string | { generator: string }>;
+  };
 
-  it('probes health paths the API serves and defines every service render.yaml references', () => {
-    const railway = JSON.parse(read('railway.json'));
-    expect(HEALTH_PATHS).toContain(railway.services.api.deploy.healthcheckPath);
+  const render = parseYaml(read('render.yaml')) as Render;
+  const railway = JSON.parse(read('railway.json')) as { services: Record<string, RailwayService> };
+  const renderService = (name: string) => {
+    const s = render.services.find((x) => x.name === name);
+    expect(s, `render.yaml service ${name}`).toBeDefined();
+    return s;
+  };
+  const renderApi = renderService('crawlee-api');
+  const railwayApi = railway.services.api;
 
-    const render = read('render.yaml');
-    expect(HEALTH_PATHS).toContain(render.match(/^ {4}healthCheckPath: (\S+)$/m)?.[1]);
+  const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const randomString = (length: number, alphabet = ALNUM) =>
+    Array.from({ length }, () => alphabet[randomInt(alphabet.length)]).join('');
+  // Render documents generateValue as a base64-encoded 256-bit value. The
+  // alphabet of Railway's `generator: secret` is not pinned here, so it gets
+  // the same worst case (+, / and =).
+  const generated = () => randomBytes(32).toString('base64');
 
-    const refs = [...render.matchAll(/fromService:\n\s+name: (\S+)\n\s+type: (\S+)/g)].map(
-      (m) => `${m[2]}/${m[1]}`
-    );
-    const defined = [...render.matchAll(/^ {2}- type: (\S+)\n {4}name: (\S+)$/gm)].map(
-      (m) => `${m[1]}/${m[2]}`
-    );
-    expect(refs.length).toBeGreaterThan(0);
-    for (const ref of refs) expect(defined).toContain(ref);
+  // What the operator types at Render's deploy-time prompts (sync: false).
+  const RENDER_PROMPTS: Env = {
+    PROXY_ENCRYPTION_KEY: randomBytes(32).toString('hex'), // openssl rand -hex 32
+    CORS_ORIGINS: 'https://crawlee-dashboard.onrender.com',
+  };
+
+  /** The env Render gives `service`. Shared memo: one generated value per variable. */
+  function renderEnv(service: RenderService, memo = new Map<string, Env>()): Env {
+    const cached = memo.get(service.name);
+    if (cached) return cached;
+    const env: Env = {};
+    memo.set(service.name, env);
+    for (const v of service.envVars ?? []) {
+      if (v.value !== undefined) env[v.key] = String(v.value);
+      else if (v.generateValue) env[v.key] = generated();
+      else if (v.sync === false) {
+        expect(RENDER_PROMPTS, `${service.name}.${v.key} is asked for`).toHaveProperty(v.key);
+        env[v.key] = RENDER_PROMPTS[v.key];
+      } else if (v.fromDatabase) {
+        const ref = v.fromDatabase;
+        const db = render.databases.find((d) => d.name === ref.name);
+        expect(db, `${service.name}.${v.key} references database ${ref.name}`).toBeDefined();
+        expect(ref.property).toBe('connectionString');
+        env[v.key] = `postgresql://${db?.user}:${randomString(32)}@dpg-test-a/${db?.databaseName}`;
+      } else if (v.fromService) {
+        const ref = v.fromService;
+        const target = render.services.find((s) => s.name === ref.name && s.type === ref.type);
+        expect(target, `${service.name}.${v.key} references ${ref.type}/${ref.name}`).toBeDefined();
+        if (ref.envVarKey === 'RENDER_EXTERNAL_URL') {
+          env[v.key] = `https://${ref.name}.onrender.com`; // set by Render, not the blueprint
+        } else if (ref.envVarKey) {
+          const value = renderEnv(target, memo)[ref.envVarKey];
+          expect(value, `${service.name}.${v.key} = ${ref.name}.${ref.envVarKey}`).toBeDefined();
+          env[v.key] = value;
+        } else if (ref.type === 'redis' && ref.property === 'connectionString') {
+          env[v.key] = 'redis://red-test:6379';
+        } else {
+          throw new Error(`unsimulated fromService ${JSON.stringify(ref)}`);
+        }
+      } else {
+        throw new Error(`unsimulated env var ${JSON.stringify(v)}`);
+      }
+    }
+    return env;
+  }
+
+  /** The env Railway gives service `name`, resolving template functions and references. */
+  function railwayEnv(name: string, memo = new Map<string, Env>()): Env {
+    const cached = memo.get(name);
+    if (cached) return cached;
+    const env: Env = {};
+    memo.set(name, env);
+    const plugins: Env = {
+      'Postgres.DATABASE_URL': `postgresql://postgres:${randomString(32)}@postgres.railway.internal:5432/railway`,
+      'Redis.REDIS_URL': `redis://default:${randomString(32)}@redis.railway.internal:6379`,
+      RAILWAY_PUBLIC_DOMAIN: `${name}-production.up.railway.app`,
+    };
+    for (const [key, raw] of Object.entries(railway.services[name].variables)) {
+      if (typeof raw !== 'string') {
+        expect(raw, `${name}.${key}`).toEqual({ generator: 'secret' });
+        env[key] = generated();
+        continue;
+      }
+      env[key] = raw.replace(/\$\{\{\s*(.+?)\s*\}\}/g, (_, expr: string) => {
+        const secret = expr.match(/^secret\((?:(\d+)(?:,\s*"([^"]+)")?)?\)$/);
+        if (secret) return randomString(secret[1] ? Number(secret[1]) : 32, secret[2] ?? ALNUM);
+        if (expr in plugins) return plugins[expr];
+        const [svc, variable] = expr.split('.');
+        expect(railway.services, `${name}.${key} references ${expr}`).toHaveProperty(svc);
+        if (variable === 'RAILWAY_PRIVATE_DOMAIN') return `${svc}.railway.internal`;
+        const value = railwayEnv(svc, memo)[variable];
+        expect(value, `${name}.${key} references ${expr}`).toBeDefined();
+        return value;
+      });
+    }
+    return env;
+  }
+
+  /**
+   * Runs a start command through sh (as the platform does: it parses the
+   * command line) with a stub `node` on PATH that records each call.
+   */
+  function start(command: string, env: Env, failMigration = false) {
+    const dir = mkdtempSync(join(tmpdir(), 'paas-start-'));
+    try {
+      const log = join(dir, 'calls.log');
+      writeFileSync(
+        join(dir, 'node'),
+        [
+          '#!/bin/sh',
+          `printf '%s\\t%s\\n' "$*" "\${S3_ACCESS_KEY-unset}" >> "${log}"`,
+          'if [ "$1" = packages/api/dist/db/migrate.js ] && [ -n "$FAIL_MIGRATION" ]; then exit 3; fi',
+          '',
+        ].join('\n')
+      );
+      chmodSync(join(dir, 'node'), 0o755);
+      const r = spawnSync('sh', ['-c', command], {
+        encoding: 'utf8',
+        env: {
+          ...env,
+          PATH: `${dir}:${process.env.PATH}`,
+          ...(failMigration ? { FAIL_MIGRATION: '1' } : {}),
+        },
+      });
+      let lines: string[] = [];
+      try {
+        lines = readFileSync(log, 'utf8').trim().split('\n');
+      } catch {
+        // node was never called
+      }
+      const calls = lines.map((l) => {
+        const [argv, s3AccessKey] = l.split('\t');
+        return { argv, s3AccessKey };
+      });
+      return { status: r.status, calls };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  /** Loads the real config and validator with exactly `env` as process.env. */
+  async function validate(env: Env) {
+    const saved = process.env;
+    process.env = { ...env };
+    try {
+      vi.resetModules();
+      const { config } = await import('../src/config.js');
+      const { validateSecurityConfig, assertPlatformConfig } =
+        await import('../src/config-validator.js');
+      assertPlatformConfig();
+      return { config, result: validateSecurityConfig() };
+    } finally {
+      process.env = saved;
+      vi.resetModules();
+    }
+  }
+
+  const MIGRATE = 'packages/api/dist/db/migrate.js';
+  const SERVE = 'packages/api/dist/index.js';
+  const blueprints = {
+    'render.yaml': {
+      command: () => renderApi.dockerCommand ?? '',
+      env: () => renderEnv(renderApi),
+    },
+    'railway.json': {
+      command: () => railwayApi.deploy?.startCommand ?? '',
+      env: () => railwayEnv('api'),
+    },
+  };
+  const names = Object.keys(blueprints) as (keyof typeof blueprints)[];
+
+  it('probes /health/ready, which answers only once PostgreSQL, Redis and S3 do', () => {
+    // Health routes are registered outside the /v2 prefix (packages/api/src/index.ts).
+    expect(renderApi.healthCheckPath).toBe('/health/ready');
+    expect(railwayApi.deploy?.healthcheckPath).toBe('/health/ready');
+  });
+
+  it('render.yaml uses a current Postgres plan (legacy ones are refused for new databases)', () => {
+    expect(render.databases.map((d) => d.plan)).toEqual(['basic-256mb']);
+  });
+
+  it('render.yaml defines every service and database it references', () => {
+    const memo = new Map<string, Env>();
+    for (const s of render.services) renderEnv(s, memo); // throws on a dangling reference
+    expect(memo.size).toBe(render.services.length);
+  });
+
+  it.each(names)('%s migrates, then execs the API with the same env', (name) => {
+    const bp = blueprints[name];
+    const env = bp.env();
+    const r = start(bp.command(), env);
+    expect(r.status).toBe(0);
+    expect(r.calls).toEqual([
+      { argv: MIGRATE, s3AccessKey: env.S3_ACCESS_KEY },
+      { argv: SERVE, s3AccessKey: env.S3_ACCESS_KEY },
+    ]);
+    // exec: node is the signalled process, so a redeploy's SIGTERM reaches it.
+    expect(bp.command()).toBe(`sh -c "node ${MIGRATE} && exec node ${SERVE}"`);
+  });
+
+  it.each(names)('%s does not start the API when the migration fails', (name) => {
+    const bp = blueprints[name];
+    const r = start(bp.command(), bp.env(), true);
+    expect(r.status).toBe(3);
+    expect(r.calls.map((c) => c.argv)).toEqual([MIGRATE]);
+  });
+
+  it.each(names)('%s produces an env the API accepts in production', async (name) => {
+    const env = blueprints[name].env();
+    const { config, result } = await validate(env);
+    expect(result).toEqual({ valid: true, errors: [], warnings: [] });
+    expect(config.nodeEnv).toBe('production');
+    expect(env.PROXY_ENCRYPTION_KEY).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('render.yaml asks for PROXY_ENCRYPTION_KEY, because a Render-generated value is refused', async () => {
+    expect(renderApi.envVars?.find((v) => v.key === 'PROXY_ENCRYPTION_KEY')).toEqual({
+      key: 'PROXY_ENCRYPTION_KEY',
+      sync: false,
+    });
+    const { result } = await validate({
+      ...renderEnv(renderApi),
+      PROXY_ENCRYPTION_KEY: generated(),
+    });
+    expect(result.errors).toEqual([
+      'PROXY_ENCRYPTION_KEY must be exactly 64 hex characters (32 bytes)',
+    ]);
+  });
+
+  it('railway.json generates PROXY_ENCRYPTION_KEY as 64 hex characters', () => {
+    expect(railwayApi.variables.PROXY_ENCRYPTION_KEY).toBe('${{secret(64, "abcdef0123456789")}}');
+  });
+
+  it('generates both S3 keys and hands the storage service the same ones', () => {
+    for (const key of ['S3_ACCESS_KEY', 'S3_SECRET_KEY']) {
+      expect(renderApi.envVars?.find((v) => v.key === key)).toEqual({ key, generateValue: true });
+      expect(railwayApi.variables[key]).toEqual({ generator: 'secret' });
+    }
+    const renderMemo = new Map<string, Env>();
+    const renderApiEnv = renderEnv(renderApi, renderMemo);
+    const renderS3 = renderEnv(renderService('crawlee-minio'), renderMemo);
+    const railwayMemo = new Map<string, Env>();
+    const railwayApiEnv = railwayEnv('api', railwayMemo);
+    const railwayS3 = railwayEnv('minio', railwayMemo);
+    for (const [apiEnv, s3Env] of [
+      [renderApiEnv, renderS3],
+      [railwayApiEnv, railwayS3],
+    ]) {
+      expect([s3Env.MINIO_ROOT_USER, s3Env.MINIO_ROOT_PASSWORD]).toEqual([
+        apiEnv.S3_ACCESS_KEY,
+        apiEnv.S3_SECRET_KEY,
+      ]);
+      const insecure = [
+        ...securityConstants.insecureS3Credentials,
+        ...securityConstants.weakSecrets,
+      ];
+      for (const value of [...Object.values(apiEnv), ...Object.values(s3Env)]) {
+        expect(insecure).not.toContain(value);
+      }
+    }
+  });
+
+  // The deploy buttons read the repository root; deploy/ keeps copies for
+  // people who deploy from there. #189 fixed only the root, so the copies
+  // still probed /v2/health.
+  it.each([
+    ['deploy/render/render.yaml', 'render.yaml'],
+    ['deploy/railway/railway.json', 'railway.json'],
+  ])('%s is identical to %s', (copy, root) => {
+    expect(read(copy)).toBe(read(root));
   });
 });
 

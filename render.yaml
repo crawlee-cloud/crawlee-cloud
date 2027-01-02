@@ -3,7 +3,8 @@
 
 databases:
   - name: crawlee-db
-    plan: starter
+    # Legacy plans (starter, standard, ...) are refused for new databases.
+    plan: basic-256mb
     databaseName: crawlee_cloud
     user: crawlee
 
@@ -14,7 +15,11 @@ services:
     dockerfilePath: docker/Dockerfile.api
     dockerContext: .
     plan: starter
-    healthCheckPath: /health
+    # Migrate, then start. A failed migration stops the container (and the
+    # deploy) instead of serving an empty database.
+    dockerCommand: sh -c "node packages/api/dist/db/migrate.js && exec node packages/api/dist/index.js"
+    # Green only once PostgreSQL, Redis and S3 all answer.
+    healthCheckPath: /health/ready
     envVars:
       - key: NODE_ENV
         value: production
@@ -32,7 +37,7 @@ services:
       - key: S3_ENDPOINT
         value: http://crawlee-minio:9000
       - key: S3_ACCESS_KEY
-        value: minioadmin
+        generateValue: true
       - key: S3_SECRET_KEY
         generateValue: true
       - key: S3_BUCKET
@@ -43,6 +48,11 @@ services:
         value: 'true'
       - key: API_SECRET
         generateValue: true
+      # Must be exactly 64 hex characters (openssl rand -hex 32). Render's
+      # generateValue makes base64, which the API rejects, so this is asked
+      # for at deploy time. Keep it: the Runner needs the same value.
+      - key: PROXY_ENCRYPTION_KEY
+        sync: false
       - key: ADMIN_EMAIL
         value: admin@crawlee.cloud
       - key: ADMIN_PASSWORD
@@ -87,7 +97,10 @@ services:
       sizeGB: 10
     envVars:
       - key: MINIO_ROOT_USER
-        value: minioadmin
+        fromService:
+          name: crawlee-api
+          type: web
+          envVarKey: S3_ACCESS_KEY
       - key: MINIO_DEFAULT_BUCKETS
         value: crawlee-cloud
       - key: MINIO_ROOT_PASSWORD
