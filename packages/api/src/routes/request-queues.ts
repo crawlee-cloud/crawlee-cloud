@@ -29,6 +29,16 @@ import {
   BatchAddRequestSchema,
   UpdateRequestSchema,
   LockSecsSchema,
+  listPage,
+  type AddedRequest,
+  type BatchAddResult,
+  type LockedRequestQueueHead,
+  type QueueRequest,
+  type RequestLock,
+  type RequestQueue,
+  type RequestQueueHead,
+  type RequestRegistration,
+  type UnprocessedRequest,
 } from '@crawlee-cloud/contract';
 
 interface QueueRow {
@@ -96,15 +106,11 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
     const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
 
     return {
-      data: {
-        total,
-        count: pageResult.rows.length,
-        offset,
-        limit,
-        // Newest first, always (see ORDER BY above).
-        desc: true,
-        items: pageResult.rows.map((row) => formatQueue(row, publicUrls(request))),
-      },
+      // Newest first, always (see ORDER BY above).
+      data: listPage(
+        pageResult.rows.map((row) => formatQueue(row, publicUrls(request))),
+        { total, offset, limit, desc: true }
+      ),
     };
   });
 
@@ -227,7 +233,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
         queueModifiedAt: queue.rows[0].modified_at,
         hadMultipleClients: queue.rows[0].had_multiple_clients,
         items: requests.rows.map(formatRequest),
-      },
+      } satisfies RequestQueueHead<Date>,
     };
   });
 
@@ -338,7 +344,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
           ...formatRequest(req),
           lockExpiresAt,
         })),
-      },
+      } satisfies LockedRequestQueueHead<Date | string>,
     };
   });
 
@@ -440,7 +446,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
             requestId: existing.rows[0].id,
             wasAlreadyPresent: true,
             wasAlreadyHandled: existing.rows[0].handled_at !== null,
-          },
+          } satisfies RequestRegistration,
         };
       }
       // Vanishingly rare: row neither inserted nor existing. Treat as a
@@ -472,7 +478,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
         requestId: id,
         wasAlreadyPresent: false,
         wasAlreadyHandled: false,
-      },
+      } satisfies RequestRegistration,
     };
   });
 
@@ -524,13 +530,8 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const qId = queue.rows[0]!.id;
-    const processedRequests: {
-      requestId: string;
-      uniqueKey: string;
-      wasAlreadyPresent: boolean;
-      wasAlreadyHandled: boolean;
-    }[] = [];
-    const unprocessedRequests: { url: string; uniqueKey: string }[] = [];
+    const processedRequests: AddedRequest[] = [];
+    const unprocessedRequests: UnprocessedRequest[] = [];
 
     // Process requests in parallel chunks to improve performance
     const CHUNK_SIZE = 20;
@@ -648,7 +649,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
       data: {
         processedRequests,
         unprocessedRequests,
-      },
+      } satisfies BatchAddResult,
     };
   });
 
@@ -790,7 +791,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
         requestId,
         wasAlreadyPresent: true,
         wasAlreadyHandled: wasHandled,
-      },
+      } satisfies RequestRegistration,
     };
   });
 
@@ -840,7 +841,11 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
       [lockSecs, requestId, queue.rows[0].id]
     );
 
-    return { data: { lockExpiresAt: new Date(Date.now() + lockSecs * 1000).toISOString() } };
+    return {
+      data: {
+        lockExpiresAt: new Date(Date.now() + lockSecs * 1000).toISOString(),
+      } satisfies RequestLock,
+    };
   });
 
   /**
@@ -923,7 +928,7 @@ function computeUniqueKey(url: string, method: string, payload?: string): string
   return normalizedUrl;
 }
 
-function formatQueue(row: QueueRow, urls: PublicUrls) {
+function formatQueue(row: QueueRow, urls: PublicUrls): RequestQueue<Date> {
   return {
     id: row.id,
     name: row.name,
@@ -939,7 +944,7 @@ function formatQueue(row: QueueRow, urls: PublicUrls) {
   };
 }
 
-function formatRequest(row: RequestRow) {
+function formatRequest(row: RequestRow): QueueRequest<Date> {
   return {
     id: row.id,
     uniqueKey: row.unique_key,

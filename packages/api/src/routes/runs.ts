@@ -13,7 +13,11 @@ import {
   TERMINAL_RUN_STATUSES,
   ListRunsQuerySchema,
   RunsHistogramQuerySchema,
+  listPage,
   type ListRunsQuery,
+  type Run,
+  type RunList,
+  type RunStatus,
 } from '@crawlee-cloud/contract';
 import { config } from '../config.js';
 import { computeYourCostUsd, hasRecordedPrice, type CostWindow } from '../lib/run-cost.js';
@@ -1205,7 +1209,11 @@ export const runsRoutes: FastifyPluginAsync = async (fastify) => {
  * Returns the Apify-shaped page `{ total, count, offset, limit, desc, items }`
  * where total is the *real* count of matching rows (not the page size).
  */
-export async function listRuns(userId: string, q: ListRunsQuery, urls: PublicUrls) {
+export async function listRuns(
+  userId: string,
+  q: ListRunsQuery,
+  urls: PublicUrls
+): Promise<RunList<Date>> {
   const limit = q.limit ?? 50;
   const offset = q.offset ?? 0;
   const desc = q.desc;
@@ -1281,14 +1289,10 @@ export async function listRuns(userId: string, q: ListRunsQuery, urls: PublicUrl
 
   const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
 
-  return {
-    total,
-    count: pageResult.rows.length,
-    offset,
-    limit,
-    desc,
-    items: pageResult.rows.map((row) => formatRun(row, urls)),
-  };
+  return listPage(
+    pageResult.rows.map((row) => formatRun(row, urls)),
+    { total, offset, limit, desc }
+  );
 }
 
 /**
@@ -1337,12 +1341,13 @@ const APIFY_BUILD_NUMBER = /^([0-9]|[1-9][0-9])\.([0-9]|[1-9][0-9])(\.[1-9][0-9]
  * a value Crawlee Cloud has no exact equivalent for, the closest truthful one
  * is used; each is commented below.
  */
-export function formatRun(row: RunRow, urls: PublicUrls) {
+export function formatRun(row: RunRow, urls: PublicUrls): Run<Date> {
   return {
     id: row.id,
     actId: row.actor_id,
     userId: row.user_id,
-    status: row.status,
+    // Written only from RUN_STATUSES (the runner and PUT validate it).
+    status: row.status as RunStatus,
     statusMessage: row.status_message,
     // Required by the spec. Apify stamps startedAt when the run is created;
     // here started_at is set when a runner claims the run, so a READY run

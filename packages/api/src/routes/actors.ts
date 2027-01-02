@@ -11,6 +11,10 @@ import {
   DeleteActorQuerySchema,
   type ActorDefinition,
   ListRunsQuerySchema,
+  listPage,
+  type Actor,
+  type ActorBase,
+  type ActorListItem,
 } from '@crawlee-cloud/contract';
 import { listRuns, loadRun, formatRun, type RunRow } from './runs.js';
 import {
@@ -461,21 +465,20 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
 
     return {
-      data: {
-        total,
-        count: pageResult.rows.length,
-        offset,
-        limit,
+      data: listPage(
+        pageResult.rows.map(
+          (row) =>
+            ({
+              ...formatActorBase(row),
+              // A list item's title is typed as a string, so no null.
+              title: row.title ?? undefined,
+              // Likewise a date: omitted for an actor that never ran.
+              stats: row.last_run_started_at ? { lastRunStartedAt: row.last_run_started_at } : {},
+            }) satisfies ActorListItem<Date>
+        ),
         // Newest first, always (see ORDER BY above).
-        desc: true,
-        items: pageResult.rows.map((row) => ({
-          ...formatActor(row),
-          // A list item's title is typed as a string, so no null.
-          title: row.title ?? undefined,
-          // Likewise a date: omitted for an actor that never ran.
-          stats: row.last_run_started_at ? { lastRunStartedAt: row.last_run_started_at } : {},
-        })),
-      },
+        { total, offset, limit, desc: true }
+      ),
     };
   });
 
@@ -1204,9 +1207,10 @@ export const actorsRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
  * their next write, and an echoed pin would keep runs on the previous build
  * after the tag moved. The pin is shown on the build (imageDigest) instead.
  */
-function publicRunOptions(options: unknown): unknown {
-  if (!options || typeof options !== 'object') return options;
-  const { imageDigest: _digest, imageId: _id, ...rest } = options as Record<string, unknown>;
+function publicRunOptions(options: Record<string, unknown> | null): Record<string, unknown> {
+  // Required to be an object: `{}` when the actor has no defaults.
+  if (!options || typeof options !== 'object') return {};
+  const { imageDigest: _digest, imageId: _id, ...rest } = options;
   return rest;
 }
 
@@ -1249,20 +1253,19 @@ async function loadActorDetails(actorId: string, userId: string | null): Promise
 
 /**
  * The actor object: the dashboard's fields plus Apify's (apify-client 3
- * validates single-actor responses against the spec). `details` is given
- * for single-actor responses; list items carry no versions.
+ * validates single-actor responses against the spec). List items carry the
+ * base fields only (no versions); a single actor adds its title, versions
+ * and stats.
  */
-function formatActor(row: ActorRowWithUsername, details?: ActorDetails) {
+function formatActorBase(row: ActorRowWithUsername): ActorBase<Date> {
   return {
     id: row.id,
     name: row.name,
     // apify-client / the Apify MCP server address actors as `username/name`.
     username: row.username,
     userId: row.user_id,
-    title: row.title,
     description: row.description,
-    // Required to be an object: `{}` when the actor has no defaults.
-    defaultRunOptions: publicRunOptions(row.default_run_options) ?? {},
+    defaultRunOptions: publicRunOptions(row.default_run_options),
     maxRetries: row.max_retries,
     retryDelaySecs: row.retry_delay_secs,
     hasProxyOverride: row.proxy_password_encrypted !== null,
@@ -1270,17 +1273,20 @@ function formatActor(row: ActorRowWithUsername, details?: ActorDetails) {
     isPublic: false,
     createdAt: row.created_at,
     modifiedAt: row.modified_at,
-    ...(details
-      ? {
-          versions: details.versions.map(formatVersion),
-          stats: {
-            totalBuilds: details.totalBuilds,
-            totalRuns: details.totalRuns,
-            // Omitted, not null, for an actor that never ran: the spec
-            // types it as a date.
-            ...(details.lastRunStartedAt ? { lastRunStartedAt: details.lastRunStartedAt } : {}),
-          },
-        }
-      : {}),
+  };
+}
+
+function formatActor(row: ActorRowWithUsername, details: ActorDetails): Actor<Date> {
+  return {
+    ...formatActorBase(row),
+    title: row.title,
+    versions: details.versions.map(formatVersion),
+    stats: {
+      totalBuilds: details.totalBuilds,
+      totalRuns: details.totalRuns,
+      // Omitted, not null, for an actor that never ran: the spec
+      // types it as a date.
+      ...(details.lastRunStartedAt ? { lastRunStartedAt: details.lastRunStartedAt } : {}),
+    },
   };
 }

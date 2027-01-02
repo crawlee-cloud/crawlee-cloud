@@ -44,10 +44,12 @@ const OWN_ACTOR = {
 
 const mockRedisRpush = vi.fn();
 const mockRedisLrange = vi.fn();
+const mockRedisLlen = vi.fn();
 vi.mock('../src/storage/redis.js', () => ({
   redis: {
     rpush: (...args: unknown[]) => mockRedisRpush(...args),
     lrange: (...args: unknown[]) => mockRedisLrange(...args),
+    llen: (...args: unknown[]) => mockRedisLlen(...args),
   },
 }));
 
@@ -103,6 +105,7 @@ describe('Registry Routes', () => {
     mockResolveActor.mockResolvedValue({ rows: [OWN_ACTOR] });
     mockRedisRpush.mockReset();
     mockRedisLrange.mockReset();
+    mockRedisLlen.mockReset();
   });
 
   describe('GET /v2/acts/:actorId/versions', () => {
@@ -466,6 +469,7 @@ describe('Registry Routes', () => {
         JSON.stringify({ line: 'step 1' }),
         JSON.stringify({ line: 'step 2' }),
       ]);
+      mockRedisLlen.mockResolvedValueOnce(40);
 
       const response = await app.inject({
         method: 'GET',
@@ -478,13 +482,16 @@ describe('Registry Routes', () => {
       expect(buildSql).toContain('FROM actor_builds WHERE id = $1 AND actor_id = $2');
       expect(buildParams).toEqual(['build-1', 'actor-1']);
       const body = response.json();
-      expect(body.data).toMatchObject({ offset: 10, limit: 2, count: 2 });
+      // The shared list envelope: total from the list's length, oldest first.
+      expect(body.data).toMatchObject({ total: 40, offset: 10, limit: 2, count: 2, desc: false });
+      expect(mockRedisLlen).toHaveBeenCalledWith('build_logs:build-1');
       expect(body.data.items[1].line).toBe('step 2');
     });
 
     it('defaults to offset 0 and limit 100', async () => {
       mockQuery.mockResolvedValueOnce({ rows: [{ '?column?': 1 }] });
       mockRedisLrange.mockResolvedValueOnce([]);
+      mockRedisLlen.mockResolvedValueOnce(0);
 
       const response = await app.inject({
         method: 'GET',

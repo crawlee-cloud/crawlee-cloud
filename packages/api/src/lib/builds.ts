@@ -10,7 +10,7 @@
  * pass an actor ID must have authorized access to that actor already.
  */
 
-import type { ActorDefinition } from '@crawlee-cloud/contract';
+import type { ActorDefinition, Build, RunStatus } from '@crawlee-cloud/contract';
 import { query } from '../db/index.js';
 import type { Queryable } from './resolve-actor.js';
 
@@ -250,7 +250,7 @@ export async function loadBuild(buildId: string, userId: string): Promise<BuildR
  * is present only when the query selected it, so lists don't claim builds
  * have no definition.
  */
-export function formatBuild(row: BuildRow) {
+export function formatBuild(row: BuildRow): Build<Date> {
   return {
     id: row.id,
     actorId: row.actor_id,
@@ -259,7 +259,9 @@ export function formatBuild(row: BuildRow) {
     // They're null for builds whose version was deleted.
     versionNumber: row.version_number ?? null,
     buildTag: row.build_tag ?? null,
-    status: row.status,
+    // The column holds Apify job statuses only (READY, RUNNING, SUCCEEDED,
+    // FAILED, ABORTED).
+    status: row.status as RunStatus,
     // Required by the spec; every insert sets started_at, so the fallback
     // only covers rows written without it.
     startedAt: row.started_at ?? row.created_at,

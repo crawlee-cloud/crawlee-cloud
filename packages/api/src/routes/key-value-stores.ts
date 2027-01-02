@@ -16,7 +16,12 @@ import {
 } from '../storage/s3.js';
 import { authenticate } from '../auth/middleware.js';
 import { publicUrls, consoleUrl, recordUrl, type PublicUrls } from '../lib/public-urls.js';
-import { CreateKeyValueStoreSchema } from '@crawlee-cloud/contract';
+import {
+  CreateKeyValueStoreSchema,
+  listPage,
+  type KeyValueStore,
+  type KeyValueStoreKeys,
+} from '@crawlee-cloud/contract';
 
 interface KVStoreRow {
   id: string;
@@ -61,15 +66,11 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
     const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
 
     return {
-      data: {
-        total,
-        count: pageResult.rows.length,
-        offset,
-        limit,
-        // Newest first, always (see ORDER BY above).
-        desc: true,
-        items: pageResult.rows.map((row) => formatStore(row, publicUrls(request))),
-      },
+      // Newest first, always (see ORDER BY above).
+      data: listPage(
+        pageResult.rows.map((row) => formatStore(row, publicUrls(request))),
+        { total, offset, limit, desc: true }
+      ),
     };
   });
 
@@ -206,7 +207,7 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
           ...k,
           recordPublicUrl: recordUrl(urls, storeIdCanonical, k.key),
         })),
-      },
+      } satisfies KeyValueStoreKeys,
     };
   });
 
@@ -352,7 +353,7 @@ export const keyValueStoresRoutes: FastifyPluginAsync = async (fastify) => {
   );
 };
 
-function formatStore(row: KVStoreRow, urls: PublicUrls) {
+function formatStore(row: KVStoreRow, urls: PublicUrls): KeyValueStore<Date> {
   return {
     id: row.id,
     name: row.name,

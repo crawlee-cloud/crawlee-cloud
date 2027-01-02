@@ -25,6 +25,7 @@ import { loadConfig, type Capability, type ContractConfig } from './config.js';
 import { readGolden, writeGolden } from './goldens.js';
 import { formatMismatches, matchGolden } from './match.js';
 import { normalize } from './normalize.js';
+import { shapeMismatches } from './shapes.js';
 
 export interface CapturedError {
   statusCode: number | null;
@@ -383,6 +384,12 @@ export function defineContractSuite(
           const ctx = createContext(config, client, observation, cleanups, knownIds);
           try {
             await s.run(ctx);
+            // Objects the scenario observed must have every key apify-client 3
+            // requires (see shapes.ts), on the target and on Apify alike.
+            const mismatches = shapeMismatches(resource, s.id, observation);
+            if (mismatches.length > 0) {
+              throw new Error(`Lacks keys apify-client 3 requires:\n${mismatches.join('\n')}`);
+            }
             state.observation = observation;
             state.completed = true;
             // expect.soft failures do not throw; they are collected on the task.

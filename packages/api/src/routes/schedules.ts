@@ -4,7 +4,12 @@
 
 import type { FastifyPluginAsync } from 'fastify';
 import { nanoid } from 'nanoid';
-import { CreateScheduleSchema, UpdateScheduleSchema } from '@crawlee-cloud/contract';
+import {
+  CreateScheduleSchema,
+  UpdateScheduleSchema,
+  listPage,
+  type Schedule,
+} from '@crawlee-cloud/contract';
 import { query } from '../db/index.js';
 import { appendSearchCondition } from '../db/search.js';
 import { authenticate } from '../auth/middleware.js';
@@ -118,15 +123,8 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
     const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
 
     return {
-      data: {
-        total,
-        count: pageResult.rows.length,
-        offset,
-        limit,
-        // Newest first, always (see ORDER BY above).
-        desc: true,
-        items: pageResult.rows.map(formatSchedule),
-      },
+      // Newest first, always (see ORDER BY above).
+      data: listPage(pageResult.rows.map(formatSchedule), { total, offset, limit, desc: true }),
     };
   });
 
@@ -298,7 +296,7 @@ export const schedulesRoutes: FastifyPluginAsync = async (fastify) => {
  * schedule) plus Apify's, which apify-client 3 requires: `isExclusive` and
  * `actions`.
  */
-function formatSchedule(row: ScheduleRow) {
+function formatSchedule(row: ScheduleRow): Schedule<Date> {
   return {
     id: row.id,
     userId: row.user_id,

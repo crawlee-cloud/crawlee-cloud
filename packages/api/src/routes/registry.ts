@@ -30,7 +30,13 @@ import { query, getClient } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
 import { redis } from '../storage/redis.js';
 import { resolveActor, ACTOR_NOT_FOUND, type ResolvedActor } from '../lib/resolve-actor.js';
-import { CreateBuildSchema, CreateVersionSchema, isTrueQuery } from '@crawlee-cloud/contract';
+import {
+  CreateBuildSchema,
+  CreateVersionSchema,
+  isTrueQuery,
+  listPage,
+  type ActorVersion,
+} from '@crawlee-cloud/contract';
 import {
   BUILD_COLUMNS,
   BUILD_COLUMNS_B,
@@ -307,14 +313,12 @@ export const registryRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     ]);
 
     return {
-      data: {
+      data: listPage(result.rows.map(formatBuild), {
         total: parseInt(countResult.rows[0]?.total ?? '0', 10),
-        count: result.rows.length,
         offset,
         limit,
         desc,
-        items: result.rows.map(formatBuild),
-      },
+      }),
     };
   });
 
@@ -486,15 +490,18 @@ export const registryRoutes: FastifyPluginAsync<ActorsSegmentOptions> = async (
     const offset = parseInt(request.query.offset || '0', 10);
     const limit = parseInt(request.query.limit || '100', 10);
 
-    const logs = await redis.lrange(`build_logs:${buildId}`, offset, offset + limit - 1);
+    const key = `build_logs:${buildId}`;
+    const [total, logs] = await Promise.all([
+      redis.llen(key),
+      redis.lrange(key, offset, offset + limit - 1),
+    ]);
 
+    // Oldest line first.
     return {
-      data: {
-        offset,
-        limit,
-        count: logs.length,
-        items: logs.map((l) => JSON.parse(l)),
-      },
+      data: listPage(
+        logs.map((l) => JSON.parse(l) as unknown),
+        { total, offset, limit, desc: false }
+      ),
     };
   });
 };
@@ -535,7 +542,7 @@ export const actorBuildsRoutes: FastifyPluginAsync = async (fastify) => {
   });
 };
 
-export function formatVersion(row: VersionRow) {
+export function formatVersion(row: VersionRow): ActorVersion<Date> {
   return {
     id: row.id,
     actorId: row.actor_id,

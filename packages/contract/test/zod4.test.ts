@@ -112,6 +112,9 @@ describe('@crawlee-cloud/contract/helpers', () => {
       'encoding.ts',
       'helpers.ts',
       'limits.ts',
+      'pagination.ts',
+      'responses.ts',
+      'run-status.ts',
     ]);
     for (const file of files) {
       expect(readFileSync(file, 'utf8')).not.toMatch(/from\s+'(?!\.)/);
@@ -137,6 +140,9 @@ describe('@crawlee-cloud/contract/helpers', () => {
     expect(helpers.parseKeyList('a, b')).toEqual(['a', 'b']);
     expect(helpers.buildItemProjection(['a'], undefined)?.({ a: 1, b: 2 })).toEqual({ a: 1 });
     expect(helpers.utf8ByteLength('é')).toBe(2);
+    expect(helpers.listPage([1], { total: 1, offset: 0, limit: 1, desc: false }).count).toBe(1);
+    expect(helpers.toApifyRunStatus('LEASED')).toBe('READY');
+    expect(helpers.APIFY_REQUIRED_KEYS.run).toContain('buildId');
     expect(Object.keys(helpers).filter((k) => k.endsWith('Schema') || k.startsWith('z'))).toEqual(
       []
     );

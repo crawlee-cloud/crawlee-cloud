@@ -9,7 +9,7 @@ import type { FastifyPluginAsync, RouteHandler } from 'fastify';
 import { redis } from '../storage/redis.js';
 import { query } from '../db/index.js';
 import { authenticate } from '../auth/middleware.js';
-import { zBoolQuery } from '@crawlee-cloud/contract';
+import { zBoolQuery, listPage } from '@crawlee-cloud/contract';
 
 export const logsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', authenticate);
@@ -98,14 +98,12 @@ export const logsRoutes: FastifyPluginAsync = async (fastify) => {
     // lrange returns [] when start > stop — guard so we don't issue a useless call
     const logs = stop < offset ? [] : await redis.lrange(key, offset, stop);
 
+    // Oldest line first, in tail mode too (it only moves the offset).
     return {
-      data: {
-        offset,
-        limit,
-        total,
-        count: logs.length,
-        items: logs.map((l) => JSON.parse(l)),
-      },
+      data: listPage(
+        logs.map((l) => JSON.parse(l) as unknown),
+        { total, offset, limit, desc: false }
+      ),
     };
   });
 

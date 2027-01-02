@@ -10,6 +10,9 @@ The request schemas (Zod) and pure helpers of Crawlee Cloud's Apify-compatible A
 - `dataset-items.ts`: list-items parameter parsing (`fields`, `omit`, boolean flags) and the item projection.
 - `encoding.ts`: UTF-8 byte length and lenient base64 decoding with Node's `Buffer` rules; input containing a character at or above U+0100, which `Buffer` handles differently across Node releases, is rejected.
 - `constants.ts`: run statuses, webhook event types, store page sizes and the actor definition size caps.
+- `responses.ts`: the response types of each resource (below).
+- `pagination.ts`: `listPage`, the list envelope.
+- `run-status.ts`: the runner protocol's run statuses and their Apify status.
 
 The package is runtime-neutral: it uses no Node built-ins and compiles without Node types, so it runs on Node, in browsers and on edge runtimes.
 
@@ -31,7 +34,45 @@ The constants and pure helpers are also exported without the schemas. Nothing be
 import { RUN_STATUSES, parseKeyList, buildItemProjection } from '@crawlee-cloud/contract/helpers';
 ```
 
-It exports `constants.ts`, `limits.ts`, `encoding.ts` and the list-items helpers `parseKeyList` and `buildItemProjection`. `isTrueQuery` validates with zod, so it is only in the main entry point, which also exports everything listed here. The package is ESM only and ships its TypeScript source next to `dist/`, so source maps and go-to-definition resolve.
+It exports `constants.ts`, `limits.ts`, `encoding.ts`, `responses.ts`, `pagination.ts`, `run-status.ts` and the list-items helpers `parseKeyList` and `buildItemProjection`. `isTrueQuery` validates with zod, so it is only in the main entry point, which also exports everything listed here. The package is ESM only and ships its TypeScript source next to `dist/`, so source maps and go-to-definition resolve.
+
+### Response shapes
+
+Types for the `data` of each response: `Actor`, `ActorListItem`, `ActorVersion`, `Build`, `Run`, `Dataset`, `KeyValueStore`, `KeyValueStoreKeys`, `RequestQueue`, `QueueRequest`, `RequestQueueHead`, `LockedRequestQueueHead`, `RequestRegistration`, `BatchAddResult`, `RequestLock`, `Webhook`, `WebhookDelivery`, `Schedule`, `UserMe` and `StoreActor`, plus a `*List` page type for each list. They are what Crawlee Cloud's API returns: Apify's fields and Crawlee Cloud's own (marked as extensions in the doc comments). A key that is sometimes left out is optional; one that is always there but may be null says `| null`.
+
+Timestamps are ISO strings on the wire. A server that builds responses from `Date` objects passes its date type, so the compiler checks its serializers:
+
+```ts
+import { listPage, type Run, type RunList } from '@crawlee-cloud/contract/helpers';
+
+function formatRun(row: RunRow): Run<Date> {
+  return { id: row.id, startedAt: row.started_at /* ... */ };
+}
+
+const page: RunList<Date> = listPage(rows.map(formatRun), { total, offset, limit, desc: true });
+// { total, count: rows.length, offset, limit, desc, items }
+```
+
+apify-client 3 validates responses against Apify's OpenAPI spec and throws when a required key is missing. `APIFY_REQUIRED_KEYS` lists those keys per shape (the compiler checks each list against the type), and `missingApifyKeys(shape, value)` returns the ones a value lacks (absent or `undefined`; `null` counts as present):
+
+```ts
+missingApifyKeys('run', body.data); // [] when it conforms
+```
+
+### Run statuses
+
+`RUN_STATUSES` are Apify's (`READY`, `RUNNING`, `SUCCEEDED`, `FAILED`, `TIMING-OUT`, `TIMED-OUT`, `ABORTING`, `ABORTED`). A control plane running the runner protocol v2 ([`@crawlee-cloud/runner-protocol`](../runner-protocol)) keeps its own lifecycle, `PROTOCOL_RUN_STATUSES`, and maps it for the API:
+
+| Internal                         | API          |
+| -------------------------------- | ------------ |
+| `QUEUED`, `LEASED`, `STARTING`   | `READY`      |
+| `RUNNING`, `LOST`                | `RUNNING`    |
+| `ABORTING`                       | `ABORTING`   |
+| `TIMING_OUT`                     | `TIMING-OUT` |
+| `SUCCEEDED`, `FAILED`, `ABORTED` | the same     |
+| `TIMED_OUT`                      | `TIMED-OUT`  |
+
+`toApifyRunStatus(status)` maps one; `protocolRunStatusesFor('READY')` gives the internal statuses behind an API status (for a list filter); `isRunStatus` and `isTerminalRunStatus` check a string. The protocol package has no dependencies, so the mapping is also kept there (`APIFY_STATUS`); a test here checks the two agree.
 
 ## Versioning
 

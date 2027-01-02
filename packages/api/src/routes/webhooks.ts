@@ -9,7 +9,10 @@ import {
   CreateWebhookSchema,
   UpdateWebhookSchema,
   TERMINAL_RUN_STATUSES,
+  listPage,
   type RunStatus,
+  type Webhook,
+  type WebhookDelivery,
 } from '@crawlee-cloud/contract';
 import { resolveActor, ACTOR_NOT_FOUND } from '../lib/resolve-actor.js';
 import { query } from '../db/index.js';
@@ -385,15 +388,8 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
     const total = parseInt(countResult.rows[0]?.total ?? '0', 10);
 
     return {
-      data: {
-        total,
-        count: pageResult.rows.length,
-        offset,
-        limit,
-        // Newest first, always (see ORDER BY above).
-        desc: true,
-        items: pageResult.rows.map(formatWebhook),
-      },
+      // Newest first, always (see ORDER BY above).
+      data: listPage(pageResult.rows.map(formatWebhook), { total, offset, limit, desc: true }),
     };
   });
 
@@ -572,13 +568,8 @@ export const webhooksRoutes: FastifyPluginAsync = async (fastify) => {
     const total = parseInt(countResult.rows[0]?.count ?? '0', 10);
 
     return {
-      data: {
-        total,
-        count: result.rows.length,
-        offset,
-        limit,
-        items: result.rows.map(formatDelivery),
-      },
+      // Newest first (see ORDER BY above).
+      data: listPage(result.rows.map(formatDelivery), { total, offset, limit, desc: true }),
     };
   });
 
@@ -865,7 +856,7 @@ async function deliverTestWebhook(
   return updated.rows[0] ?? initial;
 }
 
-function formatWebhook(row: WebhookRow) {
+function formatWebhook(row: WebhookRow): Webhook<Date> {
   return {
     id: row.id,
     userId: row.user_id,
@@ -899,7 +890,7 @@ function formatWebhook(row: WebhookRow) {
   };
 }
 
-function formatDelivery(row: DeliveryRow) {
+function formatDelivery(row: DeliveryRow): WebhookDelivery<Date> {
   return {
     id: row.id,
     webhookId: row.webhook_id,
