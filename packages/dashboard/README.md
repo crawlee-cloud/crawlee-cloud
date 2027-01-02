@@ -32,9 +32,15 @@ npm run dev --workspace=@crawlee-cloud/dashboard
 
 ## Configuration
 
-| Variable              | Description                              |
-| --------------------- | ---------------------------------------- |
-| `NEXT_PUBLIC_API_URL` | Base URL of the Crawlee Cloud API server |
+| Variable                   | Description                                                                                               |
+| -------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `NEXT_PUBLIC_API_URL`      | Base URL of the Crawlee Cloud API server                                                                  |
+| `NEXT_PUBLIC_ROUTE_PREFIX` | Path the dashboard is served under behind a proxy that strips it (e.g. `/dashboard`); links and redirects |
+| `NEXT_PUBLIC_ASSET_PREFIX` | Same prefix for `/_next` assets, so the proxy sends them to the dashboard and not the API                 |
+
+All three are inlined at build time (`next build`), not read at runtime. The
+DigitalOcean spec (`deploy/digitalocean/app.yaml`) serves the dashboard at
+`/dashboard` this way. `tests/dashboard-e2e` tests both setups in a browser.
 
 Authentication is a simple token cookie checked in the Next.js middleware — there is no NextAuth dependency and no extra auth configuration.
 

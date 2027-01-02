@@ -1,0 +1,16 @@
+{
+  "name": "crawlee-cloud-dashboard-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Browser test of the built dashboard (root and path-prefixed) against the built API",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}
