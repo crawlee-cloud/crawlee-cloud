@@ -117,7 +117,10 @@ const docker = new Docker({
 });
 
 // Redis for log streaming
-const redis = logClientErrors(new Redis(config.redisUrl), 'redis-logs');
+// lazyConnect: connects at the first log write, not when this module is
+// imported (tests that import it opened a connection per worker, whose error
+// logs could outlive the worker and fail the run with EnvironmentTeardownError)
+const redis = logClientErrors(new Redis(config.redisUrl, { lazyConnect: true }), 'redis-logs');
 
 /**
  * Minimal Redis surface the log writer needs — lets tests inject a mock
