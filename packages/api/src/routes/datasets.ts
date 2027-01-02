@@ -13,6 +13,7 @@ import { sendDatasetItems, type DatasetItemsQuery } from '../lib/dataset-items.j
 import { authenticate } from '../auth/middleware.js';
 import { config } from '../config.js';
 import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
+import { getOrCreateNamedStorage, findOrAutoCreateStorage } from '../lib/storage-lookup.js';
 import { CreateDatasetSchema } from '@crawlee-cloud/contract';
 
 interface DatasetRow {
@@ -81,21 +82,27 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
       const name = request.query.name || body.name;
 
       if (name) {
-        // Try to get existing for this user
-        const existing = await query<DatasetRow>(
-          'SELECT * FROM datasets WHERE name = $1 AND user_id = $2',
-          [name, request.user!.id]
-        );
-        if (existing.rows[0]) {
-          return { data: formatDataset(existing.rows[0], publicUrls(request)) };
+        // Names are per owner: another user's dataset of this name is
+        // neither returned nor an obstacle.
+        const got = await getOrCreateNamedStorage<DatasetRow>('datasets', name, request.user!.id);
+        if (!got) {
+          reply.status(409);
+          return {
+            error: {
+              type: 'record-conflict',
+              message: 'The dataset was modified concurrently, retry',
+            },
+          };
         }
+        if (got.created) reply.status(201);
+        return { data: formatDataset(got.row, publicUrls(request)) };
       }
 
       // Create new with user ownership
       const id = nanoid();
       const result = await query<DatasetRow>(
         `INSERT INTO datasets (id, name, user_id) VALUES ($1, $2, $3) RETURNING *`,
-        [id, name || null, request.user!.id]
+        [id, null, request.user!.id]
       );
 
       reply.status(201);
@@ -224,26 +231,13 @@ export const datasetsRoutes: FastifyPluginAsync = async (fastify) => {
       }
     }
 
-    // Get or create dataset (user-scoped)
-    let dataset = await query<DatasetRow>(
-      'SELECT * FROM datasets WHERE (id = $1 OR name = $2) AND user_id = $3',
-      [datasetId, datasetId, request.user!.id]
-    );
-
-    if (!dataset.rows[0]) {
-      // Auto-create if "default" or specific ID, with user ownership
-      const id = datasetId === 'default' ? nanoid() : datasetId;
-      await query(
-        `INSERT INTO datasets (id, name, user_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-        [id, datasetId === 'default' ? null : datasetId, request.user!.id]
-      );
-      dataset = await query<DatasetRow>('SELECT * FROM datasets WHERE id = $1 AND user_id = $2', [
-        id,
-        request.user!.id,
-      ]);
+    // Get or auto-create the dataset (user-scoped). Null: the id is another
+    // user's; pre-fix the non-null assertion here turned that into a 500.
+    const ds = await findOrAutoCreateStorage<DatasetRow>('datasets', datasetId, request.user!.id);
+    if (!ds) {
+      reply.status(404);
+      return { error: { type: 'record-not-found', message: 'Dataset not found' } };
     }
-
-    const ds = dataset.rows[0]!;
 
     // Handle single item or array
     const items = Array.isArray(body) ? body : [body];

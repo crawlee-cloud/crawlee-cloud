@@ -22,6 +22,7 @@ import {
 } from '../storage/redis.js';
 import { authenticate } from '../auth/middleware.js';
 import { publicUrls, consoleUrl, type PublicUrls } from '../lib/public-urls.js';
+import { getOrCreateNamedStorage, findOrAutoCreateStorage } from '../lib/storage-lookup.js';
 import { zBoolQuery } from '@crawlee-cloud/contract';
 import {
   CreateQueueSchema,
@@ -118,19 +119,30 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
       const name = request.query.name ?? body.name;
 
       if (name) {
-        const existing = await query<QueueRow>(
-          'SELECT * FROM request_queues WHERE name = $1 AND user_id = $2',
-          [name, request.user!.id]
+        // Names are per owner: another user's queue of this name is
+        // neither returned nor an obstacle.
+        const got = await getOrCreateNamedStorage<QueueRow>(
+          'request_queues',
+          name,
+          request.user!.id
         );
-        if (existing.rows[0]) {
-          return { data: formatQueue(existing.rows[0], publicUrls(request)) };
+        if (!got) {
+          reply.status(409);
+          return {
+            error: {
+              type: 'record-conflict',
+              message: 'The queue was modified concurrently, retry',
+            },
+          };
         }
+        if (got.created) reply.status(201);
+        return { data: formatQueue(got.row, publicUrls(request)) };
       }
 
       const id = nanoid();
       const result = await query<QueueRow>(
         `INSERT INTO request_queues (id, name, user_id) VALUES ($1, $2, $3) RETURNING *`,
-        [id, name ?? null, request.user!.id]
+        [id, null, request.user!.id]
       );
 
       reply.status(201);
@@ -364,25 +376,18 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
     const forefront = zBoolQuery.parse(request.query.forefront) ?? false;
     const body = AddRequestSchema.parse(request.body);
 
-    // Get or create queue (user-scoped)
-    let queue = await query<QueueRow>(
-      'SELECT * FROM request_queues WHERE (id = $1 OR name = $2) AND user_id = $3',
-      [queueId, queueId, request.user!.id]
+    // Get or auto-create the queue (user-scoped). Null: the id is another
+    // user's; pre-fix the non-null assertion here turned that into a 500.
+    const queue = await findOrAutoCreateStorage<QueueRow>(
+      'request_queues',
+      queueId,
+      request.user!.id
     );
-
-    if (!queue.rows[0]) {
-      const id = queueId === 'default' ? nanoid() : queueId;
-      await query(
-        `INSERT INTO request_queues (id, name, user_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-        [id, queueId === 'default' ? null : queueId, request.user!.id]
-      );
-      queue = await query<QueueRow>('SELECT * FROM request_queues WHERE id = $1 AND user_id = $2', [
-        id,
-        request.user!.id,
-      ]);
+    if (!queue) {
+      reply.status(404);
+      return { error: { type: 'record-not-found', message: 'Request queue not found' } };
     }
-
-    const qId = queue.rows[0]!.id;
+    const qId = queue.id;
 
     // Generate uniqueKey from URL if not provided
     const uniqueKey =
@@ -483,7 +488,7 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
     Params: { queueId: string };
     Body: unknown;
     Querystring: { forefront?: string };
-  }>('/request-queues/:queueId/requests/batch', async (request, _reply) => {
+  }>('/request-queues/:queueId/requests/batch', async (request, reply) => {
     const { queueId } = request.params;
     const forefront = zBoolQuery.parse(request.query.forefront) ?? false;
     // Same sign trick as the single-add route: forefront rows take a negated
@@ -505,25 +510,18 @@ export const requestQueuesRoutes: FastifyPluginAsync = async (fastify) => {
 
     const requests = BatchAddRequestSchema.parse(Array.isArray(body) ? body : []);
 
-    // Get or create queue (user-scoped)
-    let queue = await query<QueueRow>(
-      'SELECT * FROM request_queues WHERE (id = $1 OR name = $2) AND user_id = $3',
-      [queueId, queueId, request.user!.id]
+    // Get or auto-create the queue (user-scoped). Null: the id is another
+    // user's; pre-fix the non-null assertion here turned that into a 500.
+    const queue = await findOrAutoCreateStorage<QueueRow>(
+      'request_queues',
+      queueId,
+      request.user!.id
     );
-
-    if (!queue.rows[0]) {
-      const id = queueId === 'default' ? nanoid() : queueId;
-      await query(
-        `INSERT INTO request_queues (id, name, user_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-        [id, queueId === 'default' ? null : queueId, request.user!.id]
-      );
-      queue = await query<QueueRow>('SELECT * FROM request_queues WHERE id = $1 AND user_id = $2', [
-        id,
-        request.user!.id,
-      ]);
+    if (!queue) {
+      reply.status(404);
+      return { error: { type: 'record-not-found', message: 'Request queue not found' } };
     }
-
-    const qId = queue.rows[0]!.id;
+    const qId = queue.id;
     const processedRequests: {
       requestId: string;
       uniqueKey: string;
