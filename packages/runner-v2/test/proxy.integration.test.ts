@@ -168,6 +168,9 @@ result.networksLeft = (await docker.listNetworks(labels)).length;
 if (h) {
   result.afterClose = await new Promise((res) => {
     const s = net.connect(result.port, h.host);
+    // bounded: where the removed network's address is dropped rather than refused (GitHub's runners),
+    // an unbounded connect waits out the kernel's SYN retries (about 130 s)
+    s.setTimeout(5000, () => { s.destroy(); res('timeout'); });
     s.on('connect', () => { s.destroy(); res('open'); });
     s.on('error', (e) => res(e.code || 'error'));
   });
