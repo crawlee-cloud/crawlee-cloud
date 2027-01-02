@@ -7,6 +7,7 @@
  */
 import Fastify, { type FastifyInstance } from 'fastify';
 import { MAX_PARAM_LENGTH } from '../../src/lib/resolve-actor.js';
+import type { RateLimitConfig } from '../../src/config.js';
 import { S3Client, CreateBucketCommand, HeadBucketCommand } from '@aws-sdk/client-s3';
 
 export const TEST_CONFIG = {
@@ -20,11 +21,29 @@ export const TEST_CONFIG = {
   apiSecret: process.env.API_SECRET || 'integration-test-secret-at-least-32-characters',
 };
 
+export interface TestAppOptions {
+  /**
+   * Rate-limit overrides on top of the environment's config.rateLimit,
+   * which is off under NODE_ENV=test so suites that send many requests as
+   * one user or log in repeatedly are not throttled. Rate-limit tests pass
+   * `{ enabled: true, ... }`.
+   */
+  rateLimit?: Partial<RateLimitConfig>;
+  /** Fastify `trustProxy`; defaults to config.trustProxy, like production. */
+  trustProxy?: boolean | string;
+  /**
+   * Connect the database, S3 and Redis clients (default true). Pass false
+   * for a further app in a file that already built one, so each app does
+   * not open its own pool and Redis connection.
+   */
+  init?: boolean;
+}
+
 /**
  * Build a Fastify instance with all routes registered,
  * backed by real database/redis/s3.
  */
-export async function createTestApp(): Promise<FastifyInstance> {
+export async function createTestApp(options: TestAppOptions = {}): Promise<FastifyInstance> {
   // Set env vars that the app's config.ts reads
   process.env.DATABASE_URL = TEST_CONFIG.databaseUrl;
   process.env.REDIS_URL = TEST_CONFIG.redisUrl;
@@ -45,21 +64,27 @@ export async function createTestApp(): Promise<FastifyInstance> {
   const { authRoutes } = await import('../../src/routes/auth.js');
   const { registerV2Routes } = await import('../../src/routes/index.js');
   const { API_BODY_LIMIT, configureHttp } = await import('../../src/http-setup.js');
+  const { config } = await import('../../src/config.js');
 
-  await initDatabase();
-  await initS3();
-  await initRedis();
+  if (options.init !== false) {
+    await initDatabase();
+    await initS3();
+    await initRedis();
+  }
 
-  // Mirror production's maxParamLength (src/index.ts) so long
-  // `username~name` actor IDs route the same way in tests.
+  // Mirror production's maxParamLength and trustProxy (src/index.ts) so
+  // long `username~name` actor IDs route, and client IPs resolve, the same
+  // way in tests.
   const app = Fastify({
     logger: false,
     bodyLimit: API_BODY_LIMIT,
     maxParamLength: MAX_PARAM_LENGTH,
+    trustProxy: options.trustProxy ?? config.trustProxy,
   });
 
-  // Same plugins, parsers, and error handler as production (src/index.ts).
-  await configureHttp(app);
+  // Same plugins, parsers, rate limiter and error handler as production
+  // (src/index.ts).
+  await configureHttp(app, { rateLimit: { ...config.rateLimit, ...options.rateLimit } });
 
   await authRoutes(app);
   await registerV2Routes(app);

@@ -107,6 +107,8 @@ Create a `.env` file with your production settings:
 | `LOG_LEVEL`           | Log verbosity                                                                                                                                                  | No (default: info)                                   |
 | `PUBLIC_API_URL`      | Public base URL of the API (e.g. `https://api.example.com`), used for `recordPublicUrl` and other URLs in API responses. Set it behind a TLS-terminating proxy | No (default: the request's own protocol and `Host`)  |
 | `DASHBOARD_URL`       | Public base URL of the dashboard, used for `consoleUrl` in API responses                                                                                       | No (default: `consoleUrl` is the resource's API URL) |
+| `TRUST_PROXY`         | Proxies allowed to set `X-Forwarded-For` (addresses/CIDRs, `loopback`, `uniquelocal`, or `true`); see [below](#rate-limiting-and-reverse-proxies)              | Behind a reverse proxy (default: not trusted)        |
+| `RATE_LIMIT_ENABLED`  | `/v2` rate limiting; per-class limits `RATE_LIMIT_*_MAX` and `RATE_LIMIT_WINDOW_SECS` are in the [API reference](./api.md#rate-limits)                         | No (default: true)                                   |
 
 > **Note:** `ADMIN_EMAIL` and `ADMIN_PASSWORD` are required for the initial setup. Without them, no admin user is created and you will not be able to authenticate.
 
@@ -126,6 +128,25 @@ CORS_ORIGINS=https://your-domain.com
 ADMIN_EMAIL=admin@your-domain.com
 ADMIN_PASSWORD=your-secure-admin-password
 ```
+
+### Rate limiting and reverse proxies
+
+The API rate limits `/v2` out of the box ([classes and defaults](./api.md#rate-limits)), with its counters in the same Redis as everything else, so replicas share them. Login and other unauthenticated requests are limited per client IP, and the client IP is the connection's address unless `TRUST_PROXY` is set: `X-Forwarded-For` is ignored by default, so a client cannot pick a fresh IP per request.
+
+Behind a reverse proxy (the VPS setup's Caddy, a load balancer, an ingress), every connection comes from the proxy, so without `TRUST_PROXY` all clients share one per-IP budget and a burst of failed logins from anyone holds up everyone's login for the rest of the window. Set `TRUST_PROXY` to the proxy's addresses so the API reads the client IP the proxy forwards:
+
+```bash
+# Proxy on a private network (e.g. Caddy in the same Docker Compose network)
+TRUST_PROXY=uniquelocal
+# Proxy on the same host
+TRUST_PROXY=loopback
+# A specific load balancer subnet
+TRUST_PROXY=10.20.0.0/16
+```
+
+Only trust addresses that clients cannot connect from directly. `TRUST_PROXY=true` trusts the header from anyone, which is safe only if the API port is reachable through the proxy alone. Hop counts (`TRUST_PROXY=1`) are refused at startup: Fastify 5 no longer honours them.
+
+Authenticated traffic is limited per user, and actor containers per run, with ceilings far above what a crawler normally sends; the runner's own service key is not limited. If Redis becomes unreachable, the limiter lets requests through and logs a warning instead of failing them.
 
 ### Security Validation
 

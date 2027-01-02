@@ -30,9 +30,13 @@ const app = Fastify({
   // Also used by createTestApp (test/integration/setup.ts). Fastify's default
   // (100) is too short for `username~name` actor IDs.
   maxParamLength: MAX_PARAM_LENGTH,
+  // Whether request.ip (the per-IP rate-limit key) comes from
+  // X-Forwarded-For; off unless TRUST_PROXY is set. Also used by
+  // createTestApp.
+  trustProxy: config.trustProxy,
 });
 
-// CORS, compression, content-type parsers, global error handler
+// CORS, compression, content-type parsers, rate limiting, global error handler
 await configureHttp(app);
 
 // Metrics collection hooks

@@ -32,6 +32,7 @@
     "@crawlee-cloud/contract": "*",
     "@fastify/compress": "^8.3.1",
     "@fastify/cors": "^10.0.0",
+    "@fastify/rate-limit": "^11.3.1",
     "@fastify/websocket": "^11.0.1",
     "bcryptjs": "^2.4.3",
     "cron-parser": "^5.5.0",

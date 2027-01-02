@@ -12,11 +12,11 @@ import {
   sha256ApiKey,
   verifyApiKey,
 } from './auth/index.js';
+import { RUNNER_API_KEY_NAME } from './auth/service-key.js';
 import { insertWithGeneratedUsername } from './auth/username.js';
 import { config } from './config.js';
 import { redis } from './storage/redis.js';
 
-const RUNNER_API_KEY_NAME = '__runner_service_key';
 const RUNNER_API_KEY_REDIS_KEY = 'runner:api-key';
 
 /**

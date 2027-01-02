@@ -25,6 +25,8 @@ import { createHash } from 'node:crypto';
 interface CacheEntry {
   apiKeyId: string;
   userId: string;
+  /** The runner's service key (RUNNER_API_KEY_NAME, src/auth/service-key.ts). */
+  service: boolean;
   /** ms epoch of the last successful bcrypt verification */
   verifiedAt: number;
   /** ms epoch of the last last_used_at DB write for this key */
@@ -66,7 +68,9 @@ export function clearApiKeyCache(): void {
  * Return the cached identity for a token, or null when disabled, unknown,
  * or expired. Expired entries are deleted so the map only holds live ones.
  */
-export function getCachedApiKey(token: string): { id: string; user_id: string } | null {
+export function getCachedApiKey(
+  token: string
+): { id: string; user_id: string; service: boolean } | null {
   if (ttlMs === 0) return null;
 
   const key = fingerprint(token);
@@ -78,11 +82,16 @@ export function getCachedApiKey(token: string): { id: string; user_id: string } 
     return null;
   }
 
-  return { id: entry.apiKeyId, user_id: entry.userId };
+  return { id: entry.apiKeyId, user_id: entry.userId, service: entry.service };
 }
 
 /** Record a successful verification. No-op while the cache is disabled. */
-export function cacheApiKey(token: string, apiKeyId: string, userId: string): void {
+export function cacheApiKey(
+  token: string,
+  apiKeyId: string,
+  userId: string,
+  service = false
+): void {
   if (ttlMs === 0) return;
 
   const key = fingerprint(token);
@@ -97,6 +106,7 @@ export function cacheApiKey(token: string, apiKeyId: string, userId: string): vo
   entries.set(key, {
     apiKeyId,
     userId,
+    service,
     verifiedAt: now,
     lastTouchAt: now,
   });

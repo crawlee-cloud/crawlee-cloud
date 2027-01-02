@@ -366,6 +366,37 @@ The `/health*` and `/metrics` endpoints are served at the root, outside the `/v2
 
 ---
 
+## Rate Limits
+
+Every `/v2` route is rate limited per class, with counters in Redis so all API replicas share them. Limits are per fixed window of `RATE_LIMIT_WINDOW_SECS` (default 60 s):
+
+| Class       | Applies to                                                                                                                                                     | Keyed by  | Default (`env`)                   |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | --------------------------------- |
+| `login`     | `POST /v2/auth/login`                                                                                                                                          | client IP | 10 (`RATE_LIMIT_LOGIN_MAX`)       |
+| `anonymous` | other `/v2` requests that reach their handler without credentials (e.g. `GET /v2/users/me`)                                                                    | client IP | 60 (`RATE_LIMIT_ANONYMOUS_MAX`)   |
+| `user`      | requests with a JWT or API key, outside the storage routes                                                                                                     | user      | 1,200 (`RATE_LIMIT_USER_MAX`)     |
+| `storage`   | requests with a JWT or API key to `/v2/datasets*`, `/v2/key-value-stores*`, `/v2/request-queues*`, `/v2/actor-runs/:runId/dataset/*` and `…/key-value-store/*` | user      | 30,000 (`RATE_LIMIT_STORAGE_MAX`) |
+| `run`       | any request made with a [run token](#run-tokens) (`cpr_`, an actor container's `APIFY_TOKEN`)                                                                  | run       | 60,000 (`RATE_LIMIT_RUN_MAX`)     |
+
+- A user's API keys and dashboard sessions share one budget per class. Each run has its own `run` budget, apart from its owner's.
+- The runner's own service key is never limited, nor is anything outside `/v2` (`/health*`, `/metrics`). A class set to `0` is not limited; `RATE_LIMIT_ENABLED=false` turns the limiter off (it is off by default only under `NODE_ENV=test`).
+- A request that authentication rejects (`401`/`403`) is answered before the limiter and is not counted.
+- The client IP is the connection's address unless `TRUST_PROXY` says which proxies may set `X-Forwarded-For` (see [Deployment](./deployment.md#rate-limiting-and-reverse-proxies)). IPv6 clients are keyed by `/64`.
+- If Redis cannot be reached (or does not answer within 500 ms), requests are let through and the API logs a warning at most once a minute.
+
+Limited responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the window resets). Over the limit the API answers `429` with `Retry-After` (seconds) and the same error type Apify uses; `apify-client` retries `429` with exponential backoff:
+
+```json
+{
+  "error": {
+    "type": "rate-limit-exceeded",
+    "message": "You have exceeded the rate limit of 10 login attempts from this IP address per 60 seconds. Retry in 42 seconds."
+  }
+}
+```
+
+---
+
 ## Response Format
 
 All successful responses wrap data in a `data` field:
@@ -409,10 +440,11 @@ Error types are lowercase kebab-case (e.g. `record-not-found`, `actor-has-runs`)
 
 A route that does not exist returns `404` with type `page-not-found` (`"message": "Route GET /v2/nope not found"`), not `record-not-found`, so `apify-client` reports it as an error instead of a missing record.
 
-| HTTP Code | Description                     |
-| --------- | ------------------------------- |
-| `400`     | Bad request / validation error  |
-| `401`     | Authentication required         |
-| `404`     | Resource not found              |
-| `409`     | Conflict (e.g., locked request) |
-| `500`     | Internal server error           |
+| HTTP Code | Description                         |
+| --------- | ----------------------------------- |
+| `400`     | Bad request / validation error      |
+| `401`     | Authentication required             |
+| `404`     | Resource not found                  |
+| `409`     | Conflict (e.g., locked request)     |
+| `429`     | [Rate limit](#rate-limits) exceeded |
+| `500`     | Internal server error               |
