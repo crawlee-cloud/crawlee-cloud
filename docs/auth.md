@@ -55,7 +55,7 @@ The provider must send an email (`email` scope). The email and name stored for a
 
 Roles, with `OIDC_ADMIN_GROUP` set: every SSO sign-in makes members admins and demotes everyone else, including users that were made admins another way. The exception is the `ADMIN_EMAIL` account: an admin group change never demotes it, so the bootstrap admin keeps working if the group is misconfigured. Without `OIDC_ADMIN_GROUP`, SSO never changes a role and new users are users.
 
-A role change applies to the next session: a session already issued keeps its role until it expires (7 days), and there is no sign-out at the provider (signing out of the dashboard ends only the dashboard session). API keys always act with the `user` role.
+An SSO sign-in updates the user's role in the database, and every session acts with the role the user has **now**: the API reads it from the user's row on each request instead of trusting the role written into the session token. So when someone is removed from `OIDC_ADMIN_GROUP`, their existing dashboard sessions lose admin as soon as the role is updated, without waiting for them to expire (7 days). The same goes for a role changed directly in the database (`UPDATE users SET role = 'user' WHERE email = …`), and deleting a user ends their sessions. The provider is consulted only at sign-in, so removing someone from the group at the provider changes nothing until they sign in again or an operator updates the role; to cut off access at once, update or delete the user. There is no sign-out at the provider (signing out of the dashboard ends only the dashboard session). API keys always act with the `user` role.
 
 ## Provider examples
 

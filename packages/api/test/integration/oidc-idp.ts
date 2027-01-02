@@ -156,8 +156,12 @@ export async function startTestIdp(opts: TestIdpOptions): Promise<TestIdp> {
           { mergeWithLastSubmission: true }
         );
       } catch (err) {
+        // Log the failure for whoever reads the test output; the client
+        // (the test's fetch) gets a fixed message, never the error text or
+        // stack.
+        console.error('test IdP interaction failed', err);
         res.statusCode = 500;
-        res.end(String(err));
+        res.end('interaction failed');
       }
     })();
   };

@@ -1,5 +1,6 @@
 /**
- * Auth middleware branch tests: authenticate's API-key paths (cache hit,
+ * Auth middleware branch tests: the JWT path (role and email read from the
+ * user's current row), authenticate's API-key paths (cache hit,
  * sha256 index hit, legacy bcrypt sweep + fingerprint backfill),
  * optionalAuth's never-fail contract, and requireAdmin's gate.
  */
@@ -36,6 +37,11 @@ function fakeRequest(overrides: Record<string, unknown> = {}) {
     log: { error: vi.fn() },
     ...overrides,
   } as unknown as FastifyRequest;
+}
+
+/** The users row the JWT path reads: `SELECT email, role FROM users WHERE id = $1`. */
+function userRowIs(row: { email: string; role: string } | null) {
+  mockPoolQuery.mockResolvedValueOnce({ rows: row ? [row] : [] });
 }
 
 function fakeReply() {
@@ -84,6 +90,7 @@ describe('authenticate', () => {
 
   it('accepts a ?token= query fallback (dashboard download links)', async () => {
     authFns.verifyToken.mockReturnValue({ userId: 'u1', email: 'a@b.c', role: 'user' });
+    userRowIs({ email: 'a@b.c', role: 'user' });
     const request = fakeRequest({ headers: {}, query: { token: 'jwt-from-url' } });
     const reply = fakeReply();
 
@@ -94,15 +101,65 @@ describe('authenticate', () => {
     expect(authFns.verifyToken).toHaveBeenCalledWith('jwt-from-url');
   });
 
-  it('authenticates a valid JWT without touching the database', async () => {
+  it("authenticates a valid JWT with the role the user's row has now", async () => {
     authFns.verifyToken.mockReturnValue({ userId: 'u1', email: 'a@b.c', role: 'admin' });
+    userRowIs({ email: 'a@b.c', role: 'admin' });
     const request = fakeRequest();
     const reply = fakeReply();
 
     await authenticate(request, reply);
 
+    expect(reply.sent).toBe(false);
+    expect(request.user).toEqual({ id: 'u1', email: 'a@b.c', role: 'admin' });
+    expect(mockPoolQuery).toHaveBeenCalledTimes(1);
+    expect(mockPoolQuery).toHaveBeenCalledWith('SELECT email, role FROM users WHERE id = $1', [
+      'u1',
+    ]);
+  });
+
+  it('demotes an admin JWT whose user is no longer an admin (no wait for expiry)', async () => {
+    // Issued while the user was an admin; the row has since been demoted
+    // (SSO sign-in outside OIDC_ADMIN_GROUP, or an operator's UPDATE).
+    authFns.verifyToken.mockReturnValue({ userId: 'u1', email: 'old@b.c', role: 'admin' });
+    userRowIs({ email: 'new@b.c', role: 'user' });
+    const request = fakeRequest();
+
+    await authenticate(request, fakeReply());
+
+    expect(request.user).toEqual({ id: 'u1', email: 'new@b.c', role: 'user' });
+  });
+
+  it('promotes a user JWT whose user has since been made an admin', async () => {
+    authFns.verifyToken.mockReturnValue({ userId: 'u1', email: 'a@b.c', role: 'user' });
+    userRowIs({ email: 'a@b.c', role: 'admin' });
+    const request = fakeRequest();
+
+    await authenticate(request, fakeReply());
+
     expect(request.user?.role).toBe('admin');
-    expect(mockPoolQuery).not.toHaveBeenCalled();
+  });
+
+  it('treats an unknown role value as a plain user', async () => {
+    authFns.verifyToken.mockReturnValue({ userId: 'u1', email: 'a@b.c', role: 'admin' });
+    userRowIs({ email: 'a@b.c', role: 'superuser' });
+    const request = fakeRequest();
+
+    await authenticate(request, fakeReply());
+
+    expect(request.user?.role).toBe('user');
+  });
+
+  it('rejects a valid JWT whose user has been deleted', async () => {
+    authFns.verifyToken.mockReturnValue({ userId: 'gone', email: 'a@b.c', role: 'admin' });
+    userRowIs(null);
+    const request = fakeRequest();
+    const reply = fakeReply();
+
+    await authenticate(request, reply);
+
+    expect(reply.statusCode).toBe(401);
+    expect(reply.payload.error?.message).toBe('Invalid token');
+    expect(request.user).toBeUndefined();
   });
 
   it('serves a cached API key without any DB read, skipping last_used bookkeeping', async () => {
@@ -221,12 +278,26 @@ describe('optionalAuth', () => {
   });
 
   it('attaches the user for a valid JWT', async () => {
-    authFns.verifyToken.mockReturnValue({ userId: 'u1', email: '', role: 'user' });
+    authFns.verifyToken.mockReturnValue({ userId: 'u1', email: '', role: 'admin' });
+    userRowIs({ email: 'a@b.c', role: 'user' });
 
     const request = fakeRequest();
     await optionalAuth(request, fakeReply());
 
-    expect(request.user?.id).toBe('u1');
+    expect(request.user).toEqual({ id: 'u1', email: 'a@b.c', role: 'user' });
+  });
+
+  it('keeps the id but drops the claimed role for a JWT whose user has been deleted', async () => {
+    authFns.verifyToken.mockReturnValue({ userId: 'gone', email: 'a@b.c', role: 'admin' });
+    userRowIs(null);
+    const request = fakeRequest();
+    const reply = fakeReply();
+
+    await optionalAuth(request, reply);
+
+    // GET /v2/users/me then answers 404 record-not-found, not anonymous.
+    expect(request.user).toEqual({ id: 'gone', email: '', role: 'user' });
+    expect(reply.sent).toBe(false);
   });
 
   it('attaches the user for a valid API key', async () => {
@@ -262,6 +333,7 @@ describe('requireAdmin', () => {
 
   it('rejects an authenticated non-admin with 403', async () => {
     authFns.verifyToken.mockReturnValue({ userId: 'u1', email: '', role: 'user' });
+    userRowIs({ email: 'a@b.c', role: 'user' });
     const request = fakeRequest();
     const reply = fakeReply();
 
@@ -271,8 +343,20 @@ describe('requireAdmin', () => {
     expect(reply.payload.error?.message).toBe('Admin access required');
   });
 
+  it('refuses a JWT still claiming admin once the user has been demoted', async () => {
+    authFns.verifyToken.mockReturnValue({ userId: 'u1', email: '', role: 'admin' });
+    userRowIs({ email: 'a@b.c', role: 'user' });
+    const reply = fakeReply();
+
+    await requireAdmin(fakeRequest(), reply);
+
+    expect(reply.statusCode).toBe(403);
+    expect(reply.payload.error?.message).toBe('Admin access required');
+  });
+
   it('lets an admin through', async () => {
     authFns.verifyToken.mockReturnValue({ userId: 'u1', email: '', role: 'admin' });
+    userRowIs({ email: 'a@b.c', role: 'admin' });
     const request = fakeRequest();
     const reply = fakeReply();
 

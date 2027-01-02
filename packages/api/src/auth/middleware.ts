@@ -75,11 +75,12 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
   // Try JWT token first
   const jwtPayload = verifyToken(token);
   if (jwtPayload) {
-    request.user = {
-      id: jwtPayload.userId,
-      email: jwtPayload.email || '',
-      role: jwtPayload.role,
-    };
+    const user = await currentJwtUser(jwtPayload.userId);
+    if (!user) {
+      reply.status(401).send({ error: { message: 'Invalid token' } });
+      return;
+    }
+    request.user = user;
     return;
   }
 
@@ -140,10 +141,13 @@ export async function optionalAuth(request: FastifyRequest, _reply: FastifyReply
 
   const jwtPayload = verifyToken(token);
   if (jwtPayload) {
-    request.user = {
+    // A user deleted since the token was issued keeps its id but no role
+    // (and no email), so a route can still tell "authenticated, but the
+    // user is gone" (GET /v2/users/me answers 404) from anonymous.
+    request.user = (await currentJwtUser(jwtPayload.userId)) ?? {
       id: jwtPayload.userId,
-      email: jwtPayload.email || '',
-      role: jwtPayload.role,
+      email: '',
+      role: 'user',
     };
     return;
   }
@@ -158,6 +162,30 @@ export async function optionalAuth(request: FastifyRequest, _reply: FastifyReply
       };
     }
   }
+}
+
+/**
+ * The user a valid JWT belongs to, with the role and email their row has
+ * NOW, or null when the user no longer exists.
+ *
+ * A JWT lives for 7 days, and its `role` claim is only what the user was
+ * when it was issued. Reading the role from the row on every request means
+ * a demotion takes effect on the user's next request, not when their token
+ * expires: an SSO user removed from OIDC_ADMIN_GROUP (demoted at their next
+ * sign-in, or by an operator's UPDATE), or any user whose role is changed
+ * in the database. Deleting the user also ends their sessions. The cost is
+ * one primary-key read per JWT request; JWTs are the dashboard's sessions,
+ * while ingest traffic uses API keys and run tokens, which never take this
+ * path. Nothing is cached, so no replica can serve a stale role.
+ */
+async function currentJwtUser(userId: string): Promise<AuthenticatedUser | null> {
+  const result = await pool.query<{ email: string; role: string | null }>(
+    'SELECT email, role FROM users WHERE id = $1',
+    [userId]
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  return { id: userId, email: row.email, role: row.role === 'admin' ? 'admin' : 'user' };
 }
 
 /**

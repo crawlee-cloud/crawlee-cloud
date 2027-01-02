@@ -222,7 +222,7 @@ describe('OIDC single sign-on (integration)', () => {
     expect((await me(first.token)).role).toBe('admin');
     const adminOnly = await app.inject({
       method: 'GET',
-      url: '/v2/system/info',
+      url: '/v2/system/retention/status',
       headers: { authorization: `Bearer ${first.token}` },
     });
     expect(adminOnly.statusCode).toBe(200);
@@ -230,6 +230,47 @@ describe('OIDC single sign-on (integration)', () => {
     idp.accounts.set('ops-1', { ...idp.accounts.get('ops-1'), groups: ['other'] });
     const second = await signInToken();
     expect((await me(second.token)).role).toBe('user');
+
+    // The JWT issued while ops-1 was an admin still claims role=admin and
+    // has days left, but the middleware reads the role from the user's row:
+    // the demotion applies to it on its very next request.
+    const oldTokenAfterDemotion = await app.inject({
+      method: 'GET',
+      url: '/v2/system/retention/status',
+      headers: { authorization: `Bearer ${first.token}` },
+    });
+    expect(oldTokenAfterDemotion.statusCode).toBe(403);
+  });
+
+  it("applies a role change made in the database to a password user's existing JWT", async () => {
+    const { pool } = await import('../../src/db/index.js');
+    const { hashPassword } = await import('../../src/auth/index.js');
+    await pool.query(
+      `INSERT INTO users (id, email, username, password_hash, role)
+       VALUES ('pwadmin00000000000001', 'pw-admin@example.com', 'pwadmin', $1, 'admin')`,
+      [await hashPassword('correct horse battery')]
+    );
+    const login = await app.inject({
+      method: 'POST',
+      url: '/v2/auth/login',
+      payload: { email: 'pw-admin@example.com', password: 'correct horse battery' },
+    });
+    expect(login.statusCode).toBe(200);
+    const token = (JSON.parse(login.body) as { data: { token: string } }).data.token;
+    const adminOnly = () =>
+      app.inject({
+        method: 'GET',
+        url: '/v2/system/retention/status',
+        headers: { authorization: `Bearer ${token}` },
+      });
+    expect((await adminOnly()).statusCode).toBe(200);
+
+    await pool.query(`UPDATE users SET role = 'user' WHERE id = 'pwadmin00000000000001'`);
+    expect((await adminOnly()).statusCode).toBe(403);
+
+    // Deleting the user ends the session too.
+    await pool.query(`DELETE FROM users WHERE id = 'pwadmin00000000000001'`);
+    expect((await adminOnly()).statusCode).toBe(401);
   });
 
   it('never demotes the ADMIN_EMAIL bootstrap admin', async () => {
