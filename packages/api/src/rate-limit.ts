@@ -86,6 +86,9 @@ const STORAGE_ROUTE =
 
 export const LOGIN_ROUTE = '/v2/auth/login';
 
+/** Runner protocol v2 enrollment, outside /v2 (see classifyRequest). */
+export const RUNNER_ENROLL_ROUTE = '/runners/enroll';
+
 /** Routes in the login class (see the class table above). */
 export const LOGIN_ROUTES: ReadonlySet<string> = new Set([
   LOGIN_ROUTE,
@@ -102,6 +105,10 @@ export function classifyRequest(
   request: Pick<FastifyRequest, 'ip' | 'user'> & { routeOptions?: { url?: string } }
 ): { cls: RateLimitClass; subject: string } | null {
   const url = request.routeOptions?.url;
+  // Runner protocol v2 enrollment (#162) lives outside /v2 and takes a
+  // one-time token with no other credentials: count it per IP like any
+  // other credential-less request. The runner WebSocket stays exempt.
+  if (url === RUNNER_ENROLL_ROUTE) return { cls: 'anonymous', subject: normalizeIP(request.ip) };
   if (!url?.startsWith('/v2/')) return null;
 
   const user = request.user;

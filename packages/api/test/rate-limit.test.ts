@@ -54,6 +54,15 @@ describe('classifyRequest', () => {
     expect(classifyRequest(req('/v2/auth/config'))?.cls).toBe('anonymous');
   });
 
+  it('counts runner enrollment per IP and leaves other non-/v2 routes exempt', () => {
+    expect(classifyRequest(req('/runners/enroll'))).toEqual({
+      cls: 'anonymous',
+      subject: '203.0.113.9',
+    });
+    expect(classifyRequest(req('/runners/connect'))).toBeNull();
+    expect(classifyRequest(req('/health/ready'))).toBeNull();
+  });
+
   it('keys IPv6 clients by /64 and IPv4-mapped clients as IPv4', () => {
     expect(classifyRequest(req('/v2/users/me', undefined, '2001:db8:1:2:aaaa::1'))?.subject).toBe(
       '2001:db8:1:2::'
