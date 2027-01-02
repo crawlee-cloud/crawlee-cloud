@@ -81,7 +81,7 @@ Not committed to a version yet — each has an open discussion gathering input b
 | Runner heartbeat        | ✅ Shipped — CPU/memory/disk metrics via Redis                         |
 | Dashboard path routing  | ✅ Shipped — works behind path-stripping reverse proxies               |
 | SSL for managed DBs     | ✅ Shipped — auto-enables for production Postgres                      |
-| Auto-migrations         | ✅ Shipped — `run_command` runs migrations before API starts           |
+| Auto-migrations         | ✅ Shipped — the API image migrates on start (`MIGRATE_ON_START`)      |
 
 ## v0.7.0 ✅ — Image Registry & Runner Cleanup
 

@@ -184,6 +184,22 @@ Deploy your own instance in minutes:
 
 See [deploy/](deploy/) for detailed instructions.
 
+### Published images
+
+Each release publishes multi-arch (`amd64`, `arm64`) images to GHCR: `ghcr.io/crawlee-cloud/api`, `dashboard`, `runner`, `runner-v2` and `actor-base`, tagged `X.Y.Z`, `X.Y`, `X` and `latest`. Pin them by digest for a reproducible install:
+
+```yaml
+services:
+  api:
+    image: ghcr.io/crawlee-cloud/api:2.0.0@sha256:<digest of api 2.0.0>
+  dashboard:
+    image: ghcr.io/crawlee-cloud/dashboard:2.0.0@sha256:<digest of dashboard 2.0.0>
+    environment:
+      - CRAWLEE_CLOUD_API_URL=https://api.example.com # read at runtime, no rebuild
+```
+
+The API image runs the database migrations on start (`MIGRATE_ON_START=false` to skip). See [Using published images](docs/deployment.md#using-published-images).
+
 ---
 
 ## Architecture
