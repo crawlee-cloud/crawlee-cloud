@@ -1,0 +1,14 @@
+# =====================================
+# Bundled S3 storage (SeaweedFS) for the Render and Railway templates
+# =====================================
+# The compose files and CI mount docker/seaweedfs/start.sh into the same
+# official image instead; PaaS services cannot mount repository files, so this
+# bakes it in. Keep the tag equal to the one in the compose files.
+FROM chrislusf/seaweedfs:4.60
+
+COPY docker/seaweedfs/start.sh /crawlee/seaweedfs.sh
+
+EXPOSE 9000
+
+ENTRYPOINT ["/bin/sh", "/crawlee/seaweedfs.sh"]
+CMD []

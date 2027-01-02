@@ -37,7 +37,7 @@ services:
       - PORT=3000
       - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379
-      - S3_ENDPOINT=http://minio:9000
+      - S3_ENDPOINT=http://seaweedfs:9000
       - S3_ACCESS_KEY=${S3_ACCESS_KEY}
       - S3_SECRET_KEY=${S3_SECRET_KEY}
       - S3_BUCKET=crawlee-cloud
@@ -64,7 +64,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      minio:
+      seaweedfs:
         condition: service_healthy
     networks:
       - crawlee-network
@@ -158,28 +158,26 @@ services:
       - crawlee-network
     restart: unless-stopped
 
-  minio:
-    # minio/minio and minio/mc can no longer be pulled (#121). This pins the
-    # Bitnami legacy archive as a stopgap; it creates MINIO_DEFAULT_BUCKETS at
-    # startup, so no separate mc init job is needed.
-    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+  seaweedfs:
+    # S3-compatible storage (SeaweedFS, #130). docker/seaweedfs/start.sh takes
+    # the keys from S3_ACCESS_KEY/S3_SECRET_KEY on every start, creates the
+    # bucket and serves S3 on :9000 (not published). Upgrading from the old
+    # bundled MinIO: see "Migrating from MinIO" in docs/deployment.md.
+    image: chrislusf/seaweedfs:4.60
+    entrypoint: ['/bin/sh', '/crawlee/seaweedfs.sh']
     environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY}
-      MINIO_DEFAULT_BUCKETS: crawlee-cloud
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_BUCKET: crawlee-cloud
     volumes:
-      - minio_data:/bitnami/minio/data
+      - ../../docker/seaweedfs/start.sh:/crawlee/seaweedfs.sh:ro
+      - seaweedfs_data:/data
     healthcheck:
-      # Healthy only once the default bucket exists: Bitnami answers on :9000
-      # during its setup phase, before MINIO_DEFAULT_BUCKETS is created.
-      test:
-        [
-          'CMD-SHELL',
-          'curl -f http://localhost:9000/minio/health/live && test -d /bitnami/minio/data/crawlee-cloud',
-        ]
+      # Healthy only once S3 accepts the keys and the bucket exists.
+      test: ['CMD', 'sh', '/crawlee/seaweedfs.sh', 'check']
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 12
     networks:
       - crawlee-network
     restart: unless-stopped
@@ -194,6 +192,6 @@ networks:
 volumes:
   postgres_data:
   redis_data:
-  minio_data:
+  seaweedfs_data:
   caddy_data:
   caddy_config:

@@ -82,7 +82,7 @@ npm run security:validate-config
 ### Docker Infrastructure
 
 ```bash
-# Start dev infrastructure (PostgreSQL, Redis, MinIO)
+# Start dev infrastructure (PostgreSQL, Redis, SeaweedFS for S3)
 npm run docker:dev
 
 # Stop all containers
@@ -157,7 +157,7 @@ Built with Fastify, implements Apify v2 API endpoints:
   - `webhooks/apply-template.ts` - Apify-compatible webhook payload templating (kept in sync with the runner's copy)
 
 - **Storage Layer** (`src/storage/`):
-  - `s3.ts` - S3-compatible object storage (MinIO, AWS S3, etc.)
+  - `s3.ts` - S3-compatible object storage (the bundled SeaweedFS, AWS S3, MinIO, etc.)
   - `redis.ts` - Redis for caching, queues, and logs
 
 - **Database** (`src/db/`):

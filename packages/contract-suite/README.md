@@ -46,7 +46,7 @@ Every resource the suite creates is named `contract-<tag>-...` (one random tag p
 
 ### Against a local Crawlee Cloud API
 
-`scripts/start-core.sh` is what CI runs: it migrates the database, starts the built API with a throwaway admin, creates an API key and writes `CONTRACT_BASE_URL`/`CONTRACT_TOKEN` to an env file. `scripts/local-infra.sh` starts PostgreSQL, Redis and MinIO in containers on non-default ports.
+`scripts/start-core.sh` is what CI runs: it migrates the database, starts the built API with a throwaway admin, creates an API key and writes `CONTRACT_BASE_URL`/`CONTRACT_TOKEN` to an env file. `scripts/local-infra.sh` starts PostgreSQL, Redis and SeaweedFS (S3) in containers on non-default ports.
 
 ```bash
 eval "$(packages/contract-suite/scripts/local-infra.sh up)"

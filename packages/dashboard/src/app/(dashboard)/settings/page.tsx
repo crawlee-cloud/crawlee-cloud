@@ -658,7 +658,7 @@ const STORAGE_BACKENDS: { key: keyof SystemInfo['storage']; label: string; descr
   [
     { key: 'db', label: 'PostgreSQL', description: 'Primary metadata store' },
     { key: 'redis', label: 'Redis', description: 'Job queue · log buffer · cache' },
-    { key: 's3', label: 'MinIO / S3', description: 'Dataset items + KV store records' },
+    { key: 's3', label: 'S3 storage', description: 'Dataset items + KV store records' },
   ];
 
 function ReadonlyValue({ value }: { value: number | undefined }) {
