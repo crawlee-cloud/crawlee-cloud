@@ -10,6 +10,7 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "contract": "vitest run --config vitest.contract.config.ts",
+    "contract:ci": "tsx src/known-failures.ts",
     "record": "tsx src/record.ts"
   },
   "license": "MIT",
